@@ -15,6 +15,7 @@
 #include "iree/vm/sync.h"
 #include "loom/serve/service/text/adapter_pool.h"
 #include "loom/serve/service/text/chat_fields.h"
+#include "loom/serve/service/text/ks_grammar.h"
 #include "loom/serve/service/text/tool_schemas.h"
 #include "loom/util/json.h"
 
@@ -1294,6 +1295,79 @@ static iree_status_t loom_serve_text_chat_tool_limit(
   return iree_ok_status();
 }
 
+// KS structured: reads structured_outputs.grammar (validated by compiling it;
+// the compiled form is discarded, the model caches its own) and the sampling
+// options. Defaults mirror the package card's sampling (T 1, top_p 1, top_k 0).
+static iree_status_t loom_serve_text_chat_ks_structured_read(
+    loom_serve_text_chat_t* chat, iree_string_view_t structured,
+    iree_string_view_t temperature, iree_string_view_t top_p,
+    iree_string_view_t top_k, iree_string_view_t seed) {
+  iree_string_builder_reset(&chat->grammar);
+  chat->ks_sampling.temperature = 1.0f;
+  chat->ks_sampling.top_p = 1.0f;
+  chat->ks_sampling.top_k = 0;
+  chat->ks_sampling.has_seed = false;
+  chat->ks_sampling.seed = 0;
+  double number = 0;
+  if (temperature.data) {
+    IREE_RETURN_IF_ERROR(iree_json_parse_double(temperature, &number));
+    chat->ks_sampling.temperature = (float)number;
+  }
+  if (top_p.data) {
+    IREE_RETURN_IF_ERROR(iree_json_parse_double(top_p, &number));
+    chat->ks_sampling.top_p = (float)number;
+  }
+  if (top_k.data) {
+    IREE_RETURN_IF_ERROR(iree_json_parse_double(top_k, &number));
+    chat->ks_sampling.top_k = number > 0 ? (int32_t)number : 0;
+  }
+  if (seed.data) {
+    IREE_RETURN_IF_ERROR(iree_json_parse_double(seed, &number));
+    chat->ks_sampling.has_seed = true;
+    chat->ks_sampling.seed = (uint64_t)(int64_t)number;
+  }
+  if (!structured.data) return iree_ok_status();
+  // vLLM's StructuredOutputsParams fields; only grammar is implemented here,
+  // and a request naming another constraint is refused rather than ignored.
+  loom_serve_text_chat_field_t options[] = {
+      {"grammar", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"json", LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_STRING |
+                   LOOM_SERVE_TEXT_CHAT_NULL},
+      {"regex", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"choice", LOOM_SERVE_TEXT_CHAT_ARRAY | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"json_object", LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"structural_tag",
+       LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL}};
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
+      structured, IREE_ARRAYSIZE(options), options));
+  for (iree_host_size_t i = 1; i < IREE_ARRAYSIZE(options); ++i) {
+    if (options[i].value.data && options[i].type != IREE_JSON_VALUE_TYPE_FALSE) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "structured_outputs.%s is not supported on this server (only "
+          "structured_outputs.grammar)",
+          options[i].name);
+    }
+  }
+  if (!options[0].value.data) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "structured_outputs supports only 'grammar' on this server");
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_chat_append_decoded(&chat->grammar, options[0].value));
+  iree_string_view_t text = iree_string_builder_view(&chat->grammar);
+  ksg_grammar_t* grammar = NULL;
+  char error[256];
+  if (!ksg_compile(text.data, text.size, &grammar, error, sizeof(error))) {
+    iree_string_builder_reset(&chat->grammar);
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "structured_outputs.grammar: %s", error);
+  }
+  ksg_free(grammar);
+  return iree_ok_status();
+}
+
 static iree_status_t loom_serve_text_chat_request_render(
     iree_string_view_t body, loom_serve_text_chat_history_t* history) {
   if (!iree_unicode_utf8_validate(body)) {
@@ -1327,7 +1401,15 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"adapter", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
       // continue_final_message (vLLM): continue a prefilled assistant answer.
       {"continue_final_message",
-       LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL}};
+       LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL},
+      // KS structured (vLLM's request shape) and the sampling options the
+      // host resampler mirrors.
+      {"structured_outputs",
+       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"temperature", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"top_p", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"top_k", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"seed", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1391,6 +1473,9 @@ static iree_status_t loom_serve_text_chat_request_render(
     IREE_RETURN_IF_ERROR(iree_json_array_length(fields[1].value, &count));
     history->continue_index = count - 1;  // messages is nonempty (checked)
   }
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_ks_structured_read(
+      history->chat, fields[12].value, fields[13].value, fields[14].value,
+      fields[15].value, fields[16].value));
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;
   if (limit.data) {
@@ -1448,6 +1533,28 @@ static iree_status_t loom_serve_text_chat_request_render(
     }
     IREE_RETURN_IF_ERROR(iree_string_builder_append_string(
         &history->chat->prompt, iree_string_builder_view(&history->continued)));
+    // KS structured: the continued text is the start of the constrained
+    // answer, so it must itself be a prefix the grammar allows.
+    if (iree_string_builder_size(&history->chat->grammar)) {
+      iree_string_view_t text = iree_string_builder_view(&history->chat->grammar);
+      iree_string_view_t continued =
+          iree_string_builder_view(&history->continued);
+      ksg_grammar_t* grammar = NULL;
+      char error[256];
+      if (!ksg_compile(text.data, text.size, &grammar, error, sizeof(error))) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "structured_outputs.grammar: %s", error);
+      }
+      const int state = ksg_walk(grammar, ksg_start(grammar),
+                                 (const uint8_t*)continued.data, continued.size);
+      ksg_free(grammar);
+      if (state < 0) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "structured_outputs.grammar: the continued assistant text is not "
+            "a prefix the grammar allows");
+      }
+    }
   }
   history->chat->output.state = history->chat->output.initial_state;
   return iree_ok_status();
@@ -1475,7 +1582,7 @@ static iree_status_t loom_serve_text_chat_resolve_options(
   // options carry "logits": true; append that key to the options input.
   iree_string_builder_t flagged;
   iree_string_builder_initialize(chat->prompt.allocator, &flagged);
-  if (chat->logprobs) {
+  if (chat->logprobs || iree_string_builder_size(&chat->grammar)) {
     iree_host_size_t end = body.size;
     while (end && body.data[end - 1] != '}') --end;
     if (end) {
@@ -1533,6 +1640,7 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_initialize(host_allocator, &out_chat->output.content);
   iree_string_builder_initialize(host_allocator, &out_chat->output.reasoning);
   iree_string_builder_initialize(host_allocator, &out_chat->logprobs_content);
+  iree_string_builder_initialize(host_allocator, &out_chat->grammar);
   iree_string_builder_initialize(host_allocator, &out_chat->adapter_body);
   loom_serve_text_chat_history_t history = {.model_name = model_name,
                                             .chat = out_chat,
@@ -1575,6 +1683,7 @@ void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat) {
   iree_allocator_free(chat->host_allocator, chat->projections.values);
   iree_vm_buffer_release(chat->options);
   iree_string_builder_deinitialize(&chat->logprobs_content);
+  iree_string_builder_deinitialize(&chat->grammar);
   iree_string_builder_deinitialize(&chat->output.reasoning);
   iree_string_builder_deinitialize(&chat->output.content);
   iree_string_builder_deinitialize(&chat->prompt);

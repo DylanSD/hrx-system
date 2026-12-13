@@ -174,6 +174,17 @@ typedef struct loom_serve_text_chat_t {
   uint32_t adapter_slot;
   iree_string_view_t adapter_value;
   iree_string_builder_t adapter_body;
+  // KS structured: the request's structured_outputs.grammar (empty when absent),
+  // validated at render, plus the sampling options the host needs to resample
+  // a token the grammar rejects (source keeps its own copy for the device).
+  iree_string_builder_t grammar;
+  struct {
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    bool has_seed;
+    uint64_t seed;
+  } ks_sampling;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;

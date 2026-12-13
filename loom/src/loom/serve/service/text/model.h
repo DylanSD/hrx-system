@@ -324,6 +324,15 @@ iree_status_t loom_serve_text_row_bind_request(loom_serve_text_row_t* row,
 void loom_serve_text_row_set_logprobs(loom_serve_text_row_t* row,
                                       uint32_t logprobs);
 
+// KS structured: binds the request's structured_outputs.grammar (or clears it
+// when chat is NULL or has none). Compiles or reuses the cached grammar; the
+// constrained phase starts at the answer message (immediately when the prompt
+// already opened it, i.e. thinking off). serial seeds the resampler when the
+// request has no seed.
+iree_status_t loom_serve_text_row_set_structured(
+    loom_serve_text_row_t* row, const loom_serve_text_chat_t* chat,
+    uint64_t serial);
+
 // Synchronous outer-thread wrapper over reservation submission/completion.
 iree_status_t loom_serve_text_row_try_reserve(
     loom_serve_text_row_t* row, loom_serve_text_reserve_mode_t mode,

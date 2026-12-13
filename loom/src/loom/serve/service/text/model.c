@@ -14,6 +14,7 @@
 
 #include "iree/async/operations/semaphore.h"
 #include "iree/tokenizer/vocab/vocab.h"
+#include "loom/serve/service/text/ks_grammar.h"
 #include "iree/vm/buffer.h"
 #include "iree/vm/sync.h"
 #include "loom/runtime/device/device.h"
@@ -756,6 +757,8 @@ bool loom_serve_text_model_is_retired(loom_serve_text_model_t* model) {
   return retired && loom_serve_text_state_is_retired(&model->state);
 }
 
+static void loom_serve_text_ks_free(loom_serve_text_model_t* model);
+
 iree_status_t loom_serve_text_model_free_retired(
     loom_serve_text_model_t* model) {
   if (!model) {
@@ -798,6 +801,7 @@ iree_status_t loom_serve_text_model_free_retired(
   iree_allocator_free(model->host_allocator, model->invocation.grants);
   iree_allocator_free(model->host_allocator, model->checkpoints);
   iree_allocator_free(model->host_allocator, model->logprobs.rows);
+  loom_serve_text_ks_free(model);
   loom_runtime_execution_release(model->execution);
   loom_serve_text_source_deinitialize(&model->source);
   iree_allocator_free(model->host_allocator, model);
@@ -1209,6 +1213,341 @@ void loom_serve_text_row_set_logprobs(loom_serve_text_row_t* row,
   row->logprobs = logprobs;
 }
 
+// ---------------------------------------------------------------------------
+// KS structured outputs (ks-loom structured/). A row with a grammar has its
+// logits row exported on every constrained step (the same download as
+// logprobs). At epoch completion the device's token is kept when the grammar
+// allows it; otherwise it is replaced by a token drawn from the grammar-masked
+// distribution of that row (the allowed argmax at T <= 0). Keeping allowed
+// tokens and redrawing rejected ones from the masked distribution samples the
+// masked distribution exactly, and leaves the output unchanged whenever the
+// model already complies. The replacement is what the row publishes, appends
+// to its transcript and feeds back as its next decode anchor.
+typedef struct loom_serve_text_ks_grammar_entry_t {
+  uint64_t hash;
+  char* text;
+  iree_host_size_t length;
+  ksg_grammar_t* grammar;
+  iree_host_size_t references;
+} loom_serve_text_ks_grammar_entry_t;
+
+// Compiled grammars kept for reuse; referenced entries are never evicted.
+#define KS_GRAMMAR_CACHE 64
+#define KS_STRUCTURED_OFF 0
+#define KS_STRUCTURED_WAITING 1
+#define KS_STRUCTURED_ACTIVE 2
+#define KS_STRUCTURED_CLOSED 3
+
+static void loom_serve_text_ks_entry_free(loom_serve_text_ks_grammar_entry_t* e) {
+  if (!e) return;
+  ksg_free(e->grammar);
+  free(e->text);
+  free(e);
+}
+
+static void loom_serve_text_ks_free(loom_serve_text_model_t* model) {
+  for (iree_host_size_t i = 0; i < model->ks.count; ++i) {
+    loom_serve_text_ks_entry_free(model->ks.entries[i]);
+  }
+  free(model->ks.entries);
+  free(model->ks.bytes);
+  free(model->ks.offsets);
+  free(model->ks.special);
+  free(model->ks.candidates);
+  free(model->ks.zeros);
+  memset(&model->ks, 0, sizeof(model->ks));
+}
+
+static iree_status_t loom_serve_text_ks_vocab(loom_serve_text_model_t* model) {
+  if (model->ks.vocab) return iree_ok_status();
+  const iree_tokenizer_t* tokenizer = loom_serve_text_model_tokenizer(model);
+  const iree_tokenizer_vocab_t* vocab = iree_tokenizer_vocab(tokenizer);
+  const int32_t count = (int32_t)iree_tokenizer_vocab_capacity(vocab);
+  uint32_t* offsets = (uint32_t*)malloc(sizeof(uint32_t) * ((size_t)count + 1));
+  uint8_t* special = (uint8_t*)calloc((size_t)count, 1);
+  iree_host_size_t capacity = (iree_host_size_t)count * 8 + 1024, used = 0;
+  uint8_t* bytes = (uint8_t*)malloc(capacity);
+  void* candidates = malloc(sizeof(ksg_cand_t) * (size_t)count);
+  float* zeros = (float*)calloc((size_t)count, sizeof(float));
+  if (!offsets || !special || !bytes || !candidates || !zeros) {
+    free(offsets); free(special); free(bytes); free(candidates); free(zeros);
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "ks vocab");
+  }
+  int32_t end_message = -1;
+  char storage[512];
+  for (int32_t t = 0; t < count; ++t) {
+    offsets[t] = (uint32_t)used;
+    iree_string_view_t raw = iree_tokenizer_vocab_token_text(vocab, t);
+    const iree_tokenizer_token_attr_t attrs =
+        iree_tokenizer_vocab_token_attrs(vocab, t);
+    // Control/special ids and the added "<|...|>" framing ids (Inkling marks
+    // several of them non-special) never occur inside grammar text.
+    if (iree_any_bit_set(attrs, IREE_TOKENIZER_TOKEN_ATTR_CONTROL |
+                                    IREE_TOKENIZER_TOKEN_ATTR_SPECIAL |
+                                    IREE_TOKENIZER_TOKEN_ATTR_UNUSED |
+                                    IREE_TOKENIZER_TOKEN_ATTR_UNKNOWN) ||
+        (raw.size > 4 && raw.data[0] == '<' && raw.data[1] == '|' &&
+         raw.data[raw.size - 2] == '|' && raw.data[raw.size - 1] == '>')) {
+      special[t] = 1;
+      if (iree_string_view_equal(raw, IREE_SV("<|end_message|>"))) {
+        end_message = t;
+      }
+      continue;
+    }
+    iree_host_size_t length = 0;
+    iree_status_t status = iree_tokenizer_decode(
+        tokenizer, iree_tokenizer_make_token_id_list(&t, 1),
+        IREE_TOKENIZER_DECODE_FLAG_NONE,
+        iree_make_mutable_string_view(storage, sizeof(storage)),
+        model->host_allocator, &length);
+    if (!iree_status_is_ok(status)) {
+      iree_status_free(status);
+      special[t] = 1;
+      continue;
+    }
+    if (used + length > capacity) {
+      capacity = (used + length) * 2;
+      uint8_t* grown = (uint8_t*)realloc(bytes, capacity);
+      if (!grown) {
+        free(offsets); free(special); free(bytes); free(candidates); free(zeros);
+        return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "ks vocab");
+      }
+      bytes = grown;
+    }
+    memcpy(bytes + used, storage, length);
+    used += length;
+  }
+  offsets[count] = (uint32_t)used;
+  model->ks.vocab = count;
+  model->ks.bytes = bytes;
+  model->ks.offsets = offsets;
+  model->ks.special = special;
+  model->ks.candidates = candidates;
+  model->ks.zeros = zeros;
+  model->ks.end_message = end_message;
+  fprintf(stderr, "[ks-structured] vocab %d ids, %zu bytes, end_message %d\n",
+          count, (size_t)used, end_message);
+  return iree_ok_status();
+}
+
+static ksg_vocab_t loom_serve_text_ks_vocab_view(
+    const loom_serve_text_model_t* model) {
+  return (ksg_vocab_t){.vocab = model->ks.vocab,
+                       .bytes = model->ks.bytes,
+                       .off = model->ks.offsets,
+                       .special = model->ks.special};
+}
+
+static void loom_serve_text_ks_release(loom_serve_text_row_t* row) {
+  if (row->ks.entry && row->ks.entry->references) --row->ks.entry->references;
+  row->ks.entry = NULL;
+  row->ks.phase = KS_STRUCTURED_OFF;
+}
+
+static iree_status_t loom_serve_text_ks_lookup(
+    loom_serve_text_model_t* model, iree_string_view_t text,
+    loom_serve_text_ks_grammar_entry_t** out_entry) {
+  uint64_t hash = UINT64_C(1469598103934665603);
+  for (iree_host_size_t i = 0; i < text.size; ++i) {
+    hash ^= (uint8_t)text.data[i];
+    hash *= UINT64_C(1099511628211);
+  }
+  for (iree_host_size_t i = 0; i < model->ks.count; ++i) {
+    loom_serve_text_ks_grammar_entry_t* e = model->ks.entries[i];
+    if (e->hash == hash && e->length == text.size &&
+        memcmp(e->text, text.data, text.size) == 0 && !e->grammar->failed) {
+      // Most recently used entries move to the back (evicted last).
+      memmove(&model->ks.entries[i], &model->ks.entries[i + 1],
+              (model->ks.count - i - 1) * sizeof(*model->ks.entries));
+      model->ks.entries[model->ks.count - 1] = e;
+      *out_entry = e;
+      return iree_ok_status();
+    }
+  }
+  if (!model->ks.entries) {
+    model->ks.entries = calloc(KS_GRAMMAR_CACHE, sizeof(*model->ks.entries));
+    if (!model->ks.entries) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "ks cache");
+    }
+    model->ks.capacity = KS_GRAMMAR_CACHE;
+  }
+  if (model->ks.count == model->ks.capacity) {
+    // Evict the least recently used unreferenced entry.
+    iree_host_size_t victim = model->ks.count;
+    for (iree_host_size_t i = 0; i < model->ks.count && victim == model->ks.count; ++i) {
+      if (!model->ks.entries[i]->references) victim = i;
+    }
+    if (victim == model->ks.count) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "structured_outputs: every cached grammar is in use");
+    }
+    loom_serve_text_ks_entry_free(model->ks.entries[victim]);
+    memmove(&model->ks.entries[victim], &model->ks.entries[victim + 1],
+            (model->ks.count - victim - 1) * sizeof(*model->ks.entries));
+    --model->ks.count;
+  }
+  char error[256];
+  ksg_grammar_t* grammar = NULL;
+  if (!ksg_compile(text.data, text.size, &grammar, error, sizeof(error))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "structured_outputs.grammar: %s", error);
+  }
+  loom_serve_text_ks_grammar_entry_t* e = calloc(1, sizeof(*e));
+  char* copy = (char*)malloc(text.size + 1);
+  if (!e || !copy) {
+    free(e); free(copy); ksg_free(grammar);
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "ks cache");
+  }
+  memcpy(copy, text.data, text.size);
+  copy[text.size] = 0;
+  *e = (loom_serve_text_ks_grammar_entry_t){
+      .hash = hash, .text = copy, .length = text.size, .grammar = grammar};
+  model->ks.entries[model->ks.count++] = e;
+  *out_entry = e;
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_row_set_structured(
+    loom_serve_text_row_t* row, const loom_serve_text_chat_t* chat,
+    uint64_t serial) {
+  loom_serve_text_ks_release(row);
+  if (!chat || !iree_string_builder_size(&chat->grammar)) return iree_ok_status();
+  loom_serve_text_model_t* model = row->model;
+  IREE_RETURN_IF_ERROR(loom_serve_text_ks_vocab(model));
+  if (model->ks.end_message < 0) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "structured_outputs: tokenizer has no <|end_message|>");
+  }
+  loom_serve_text_ks_grammar_entry_t* entry = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_ks_lookup(
+      model, iree_string_builder_view(&chat->grammar), &entry));
+  ++entry->references;
+  row->ks.entry = entry;
+  // Thinking off: the prompt already opened the answer message, possibly
+  // followed by continue_final_message text (no framing token after the
+  // header), which the grammar has already consumed (checked at render).
+  const iree_string_view_t prompt = iree_string_builder_view(&chat->prompt);
+  const iree_string_view_t header = IREE_SV("<|message_model|><|content_text|>");
+  row->ks.phase = KS_STRUCTURED_WAITING;
+  row->ks.state = ksg_start(entry->grammar);
+  for (iree_host_size_t at = prompt.size >= header.size ? prompt.size - header.size + 1 : 0;
+       at-- > 0;) {
+    if (memcmp(prompt.data + at, header.data, header.size) != 0) continue;
+    const iree_string_view_t tail =
+        iree_string_view_remove_prefix(prompt, at + header.size);
+    if (iree_string_view_find(tail, IREE_SV("<|"), 0) == IREE_STRING_VIEW_NPOS) {
+      row->ks.phase = KS_STRUCTURED_ACTIVE;
+      row->ks.state = ksg_walk(entry->grammar, row->ks.state,
+                               (const uint8_t*)tail.data, tail.size);
+      if (row->ks.state < 0) {
+        loom_serve_text_ks_release(row);
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "structured_outputs.grammar: the continued "
+                                "assistant text is not a prefix the grammar "
+                                "allows");
+      }
+    }
+    break;
+  }
+  row->ks.previous = -1;
+  row->ks.temperature = chat->ks_sampling.temperature;
+  row->ks.top_p = chat->ks_sampling.top_p;
+  row->ks.top_k = chat->ks_sampling.top_k;
+  row->ks.seed = chat->ks_sampling.has_seed
+                     ? chat->ks_sampling.seed
+                     : ksg_mix64(serial ^ (uint64_t)iree_time_now());
+  row->ks.step = 0;
+  row->ks.steps = row->ks.overrides = row->ks.unexported = 0;
+  row->ks.check_ns = row->ks.redraw_ns = 0;
+  return iree_ok_status();
+}
+
+static bool loom_serve_text_ks_wants_row(const loom_serve_text_row_t* row) {
+  return row->ks.phase == KS_STRUCTURED_ACTIVE;
+}
+
+static bool loom_serve_text_ks_token_is(loom_serve_text_model_t* model,
+                                        int32_t token, iree_string_view_t text) {
+  const iree_tokenizer_vocab_t* vocab =
+      iree_tokenizer_vocab(loom_serve_text_model_tokenizer(model));
+  return token >= 0 && token < model->ks.vocab &&
+         iree_string_view_equal(iree_tokenizer_vocab_token_text(vocab, token), text);
+}
+
+// Applies the grammar to the span's selected token (tokens[0]); logits is the
+// span's exported row or NULL when the package exported none for it.
+static void loom_serve_text_ks_apply(loom_serve_text_model_t* model,
+                                     loom_serve_text_row_t* row,
+                                     const float* logits,
+                                     loom_serve_text_result_t* result) {
+  int32_t token = result->tokens[0];
+  const int32_t end_message = model->ks.end_message;
+  switch (row->ks.phase) {
+    case KS_STRUCTURED_WAITING:
+      // Thinking on: the answer message opens with
+      // <|message_model|><|content_text|>; constrain from the next token.
+      if (loom_serve_text_ks_token_is(model, row->ks.previous,
+                                      IREE_SV("<|message_model|>")) &&
+          loom_serve_text_ks_token_is(model, token, IREE_SV("<|content_text|>"))) {
+        row->ks.phase = KS_STRUCTURED_ACTIVE;
+        row->ks.state = ksg_start(row->ks.entry->grammar);
+      }
+      row->ks.previous = token;
+      return;
+    case KS_STRUCTURED_ACTIVE: {
+      ksg_grammar_t* g = row->ks.entry->grammar;
+      const ksg_vocab_t vocab = loom_serve_text_ks_vocab_view(model);
+      ++row->ks.steps;
+      const iree_time_t check_start = iree_time_now();
+      const bool allowed =
+          ksg_token_ok(g, &vocab, row->ks.state, token, end_message);
+      row->ks.check_ns += iree_time_now() - check_start;
+      if (!allowed) {
+        const iree_time_t redraw_start = iree_time_now();
+        const float* x = logits ? logits : model->ks.zeros;
+        if (!logits) ++row->ks.unexported;  // lowest-id allowed token
+        const int32_t chosen = ksg_select(
+            g, &vocab, row->ks.state, end_message, x,
+            logits ? row->ks.temperature : 0.0f, row->ks.top_p, row->ks.top_k,
+            row->ks.seed + row->ks.step, (ksg_cand_t*)model->ks.candidates);
+        if (chosen >= 0) {
+          token = chosen;
+          ++row->ks.overrides;
+        }
+        row->ks.redraw_ns += iree_time_now() - redraw_start;
+      }
+      ++row->ks.step;
+      if (token == end_message) {
+        row->ks.phase = KS_STRUCTURED_CLOSED;
+      } else if (token >= 0 && token < vocab.vocab && !vocab.special[token]) {
+        row->ks.state =
+            ksg_walk(g, row->ks.state, vocab.bytes + vocab.off[token],
+                     vocab.off[token + 1] - vocab.off[token]);
+        if (row->ks.state < 0) loom_serve_text_ks_release(row);  // DFA limit
+      } else {
+        loom_serve_text_ks_release(row);
+      }
+      break;
+    }
+    case KS_STRUCTURED_CLOSED:
+      // The answer message is closed: the turn ends here.
+      token = model->source.eos_token;
+      fprintf(stderr,
+              "[ks-structured] done: %u constrained steps, %u replaced, %u "
+              "without an exported row, check %.1f us/step, redraw %.3f "
+              "ms/replacement\n",
+              row->ks.steps, row->ks.overrides, row->ks.unexported,
+              row->ks.steps ? row->ks.check_ns / 1e3 / row->ks.steps : 0.0,
+              row->ks.overrides ? row->ks.redraw_ns / 1e6 / row->ks.overrides
+                                : 0.0);
+      loom_serve_text_ks_release(row);
+      break;
+    default:
+      return;
+  }
+  result->tokens[0] = token;
+}
+
 // KS logprobs: the package's logits export (loom-skills LOGITS.md) writes one
 // full-vocabulary f32 row per selecting span i < slots into state allocation 5
 // at 32768 + i * row_bytes, row_bytes = ceil(vocab / 128) * 512. Downloads the
@@ -1222,7 +1561,8 @@ static iree_status_t loom_serve_text_logprobs_submit(
   iree_hal_buffer_t* outputs = model->state.epoch.buffers[5];
   bool wanted = false;
   for (iree_host_size_t i = 0; i < span_count && !wanted; ++i) {
-    wanted = model->rows[spans[i].row_index]->logprobs &&
+    wanted = (model->rows[spans[i].row_index]->logprobs ||
+              loom_serve_text_ks_wants_row(model->rows[spans[i].row_index])) &&
              iree_any_bit_set(spans[i].flags,
                               LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT);
   }
@@ -1254,7 +1594,8 @@ static iree_status_t loom_serve_text_logprobs_submit(
   iree_host_size_t count = 0;
   uint64_t pending = 0;
   for (iree_host_size_t i = 0; i < span_count && i < slots; ++i) {
-    if (!model->rows[spans[i].row_index]->logprobs ||
+    if (!(model->rows[spans[i].row_index]->logprobs ||
+          loom_serve_text_ks_wants_row(model->rows[spans[i].row_index])) ||
         !iree_any_bit_set(spans[i].flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT)) {
       continue;
     }
@@ -1805,11 +2146,20 @@ iree_status_t loom_serve_text_model_complete_epoch(
     loom_serve_text_epoch_plan_read_progress(record, &result, &source_position);
     result.has_logprob = false;
     result.top_count = 0;
-    if (out_results && i < 64 && (model->logprobs.pending & (1ull << i)) &&
-        result.output_count >= 1) {
-      loom_serve_text_logprobs_complete(
-          model, i, model->rows[model->invocation.grants[i].row_index]->logprobs,
+    loom_serve_text_row_t* ks_row =
+        model->rows[model->invocation.grants[i].row_index];
+    const bool ks_exported =
+        i < 64 && (model->logprobs.pending & (1ull << i));
+    if (out_results && ks_row->ks.phase && result.output_count >= 1) {
+      loom_serve_text_ks_apply(
+          model, ks_row,
+          ks_exported ? model->logprobs.rows + i * model->logprobs.row_floats
+                      : NULL,
           &result);
+    }
+    if (out_results && ks_exported && ks_row->logprobs &&
+        result.output_count >= 1) {
+      loom_serve_text_logprobs_complete(model, i, ks_row->logprobs, &result);
     }
     result.proposal_count =
         model->control.publish_argument_count ==

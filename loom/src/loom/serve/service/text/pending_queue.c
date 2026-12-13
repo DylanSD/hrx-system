@@ -260,6 +260,12 @@ iree_status_t loom_serve_text_pending_queue_admit(
                         ? 0
                         : request.chat.logprobs);
   if (iree_status_is_ok(status)) {
+    status = loom_serve_text_row_set_structured(
+        session->row,
+        session->mode == LOOM_SERVE_TEXT_MODE_ENCODE ? NULL : &session->request.chat,
+        request.receipt.serial);
+  }
+  if (iree_status_is_ok(status)) {
     status = loom_serve_text_session_begin(
         session, loom_serve_text_model_tokenizer(queue->model), model_name);
   }

@@ -118,6 +118,23 @@ struct loom_serve_text_model_t {
     // Bit i: span i of the in-flight epoch has a downloaded row.
     uint64_t pending;
   } logprobs;
+  // KS structured: compiled grammars (shared by rows, refcounted), the
+  // tokenizer's per-token bytes, and resampling scratch. All lazily built on the
+  // first grammar request; owned by host memory (ks_grammar.h uses malloc).
+  struct {
+    struct loom_serve_text_ks_grammar_entry_t** entries;
+    iree_host_size_t count;
+    iree_host_size_t capacity;
+    // ksg_vocab_t arrays.
+    int32_t vocab;
+    uint8_t* bytes;
+    uint32_t* offsets;
+    uint8_t* special;
+    // ksg_cand_t[vocab] and a zero logits row for spans without an export.
+    void* candidates;
+    float* zeros;
+    int32_t end_message;
+  } ks;
 };
 
 struct loom_serve_text_row_t {
@@ -139,6 +156,30 @@ struct loom_serve_text_row_t {
   bool reclaimable;
   // KS logprobs: 0 off, otherwise the request's top_logprobs + 1.
   uint32_t logprobs;
+  // KS structured: per-request grammar progress (phase 0 = no grammar).
+  struct {
+    // 0 off, 1 waiting for the answer message (thinking on), 2 constrained,
+    // 3 answer message closed (only the terminal may follow).
+    int phase;
+    // DFA state while constrained.
+    int state;
+    // Previous selected token (detects the answer header while waiting).
+    int32_t previous;
+    // Borrowed cache entry (holds one reference while the row keeps it).
+    struct loom_serve_text_ks_grammar_entry_t* entry;
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint64_t step;
+    // Steps constrained and tokens replaced, for the response log line.
+    uint32_t steps;
+    uint32_t overrides;
+    uint32_t unexported;
+    // Host time spent checking (every constrained step) and redrawing.
+    iree_time_t check_ns;
+    iree_time_t redraw_ns;
+  } ks;
   // Completed stage counts and end-to-end host durations.
   loom_serve_text_metrics_t metrics;
   // Single-row publication facts, owned until successful complete_step.

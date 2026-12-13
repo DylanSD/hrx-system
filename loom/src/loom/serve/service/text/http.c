@@ -23,6 +23,24 @@ static iree_status_t loom_serve_text_http_quote(iree_string_builder_t* output,
 static iree_status_t loom_serve_text_http_error(iree_status_t failure,
                                                 const char* type,
                                                 iree_string_builder_t* output) {
+  // KS structured: grammar rejections use vLLM's error body (the KS router
+  // sends vLLM's request shape to this seat and reads vLLM's errors back).
+  if (iree_string_view_starts_with(iree_status_message(failure),
+                                   IREE_SV("structured_outputs"))) {
+    iree_status_t status =
+        iree_string_builder_append_cstring(output, "{\"error\":{\"message\":");
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_text_http_quote(output, iree_status_message(failure));
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_string_builder_append_cstring(
+          output,
+          ",\"type\":\"BadRequestError\",\"param\":\"structured_outputs\","
+          "\"code\":400}}");
+    }
+    iree_status_free(failure);
+    return status;
+  }
   iree_status_t status =
       iree_string_builder_append_cstring(output, "{\"error\":{\"message\":");
   if (iree_status_is_ok(status)) {
