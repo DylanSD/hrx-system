@@ -382,6 +382,19 @@ static void loom_serve_text_enqueue(loom_serve_text_service_t* service,
                                checkpoint, encodes ? &sequence : NULL, receipt);
 }
 
+// batching/: input IDs a prefill row may consume before its next requested
+// shared-prefix boundary, or zero when none lies ahead.
+static iree_host_size_t loom_serve_text_capture_ahead(
+    const loom_serve_text_session_t* session) {
+  const iree_host_size_t consumed =
+      session->request.input.origin + session->request.input.offset;
+  for (iree_host_size_t c = 0; c < session->request.input.capture_count; ++c) {
+    const iree_host_size_t point = session->request.input.captures[c];
+    if (point > consumed) return point - consumed;
+  }
+  return 0;
+}
+
 // Delivery owns a published slot and a staging slot. An empty stage permits
 // another epoch even while the preceding output is unread. A full stage behind
 // a stalled consumer pauses only that row; cancellation waits for retirement.
@@ -439,16 +452,8 @@ static iree_status_t loom_serve_text_prepare_ready(
     iree_host_size_t available =
         session->request.input.count - session->request.input.offset;
     // batching/: stop this epoch at the next shared-prefix boundary.
-    const iree_host_size_t consumed =
-        session->request.input.origin + session->request.input.offset;
-    for (iree_host_size_t c = 0; c < session->request.input.capture_count;
-         ++c) {
-      const iree_host_size_t point = session->request.input.captures[c];
-      if (point > consumed) {
-        if (point - consumed < available) available = point - consumed;
-        break;
-      }
-    }
+    const iree_host_size_t boundary = loom_serve_text_capture_ahead(session);
+    if (boundary && boundary < available) available = boundary;
     *out_ready = (loom_serve_ready_span_t){available, 1};
   } else {
     // A final single output cannot amortize drafting. Near the context limit,
@@ -541,6 +546,8 @@ static bool loom_serve_text_prepare_epoch_rows(
         .input_count = prefill ? session->request.input.count -
                                      session->request.input.offset
                                : 0,
+        .boundary_count =
+            prefill ? loom_serve_text_capture_ahead(session) : 0,
         .input_offset =
             session->request.input.origin + session->request.input.offset,
         .media = prefill ? loom_serve_text_media_request_input(

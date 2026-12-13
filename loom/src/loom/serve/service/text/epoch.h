@@ -47,6 +47,11 @@ typedef struct loom_serve_text_epoch_row_t {
   const int32_t* input_tokens;
   // Number of unconsumed known input IDs; zero for decode.
   iree_host_size_t input_count;
+  // batching/: unconsumed input IDs before the request's next shared-prefix
+  // capture boundary, or zero when no boundary lies ahead. Epoch planning stops
+  // the row there (no wider first span, no continuation past it) so the
+  // retired frontier lands exactly on the boundary the prefix cache captures.
+  iree_host_size_t boundary_count;
   // Absolute first unconsumed input in the request's prepared token array.
   iree_host_size_t input_offset;
   // Borrowed projected request media, or NULL for an ordinary text request.

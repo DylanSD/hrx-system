@@ -91,6 +91,9 @@ static void loom_serve_text_epoch_prepare_first_ready(
     } else if (retain_continuation && available > minimum) {
       --available;
     }
+    if (rows[i].boundary_count && available > rows[i].boundary_count) {
+      available = iree_max(minimum, rows[i].boundary_count);
+    }
     ready[i] = (loom_serve_ready_span_t){available, minimum};
   }
 }
@@ -146,7 +149,14 @@ static bool loom_serve_text_epoch_prepare_continuation_ready(
     const loom_serve_text_epoch_row_t* row = &rows[i];
     const iree_host_size_t remaining_input =
         row->input_count ? row->input_count - span->token_count : 0;
-    if (remaining_input) {
+    if (remaining_input && row->boundary_count) {
+      // batching/: continue only up to the capture boundary.
+      if (row->boundary_count > span->token_count) {
+        ready[i] = (loom_serve_ready_span_t){
+            iree_min(remaining_input, row->boundary_count - span->token_count),
+            1};
+      }
+    } else if (remaining_input) {
       ready[i] = (loom_serve_ready_span_t){remaining_input, 1};
     } else {
       const bool proposes = !row->input_count && row->output_count &&
