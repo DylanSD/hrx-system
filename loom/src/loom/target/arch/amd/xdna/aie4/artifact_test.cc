@@ -1,0 +1,977 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/target/arch/amd/xdna/aie4/artifact.h"
+
+#include <algorithm>
+#include <initializer_list>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "iree/hal/driver/amd/xdna/image/image.h"
+#include "iree/hal/driver/amd/xdna/image/target.h"
+#include "iree/testing/gtest.h"
+#include "iree/testing/status_matchers.h"
+#include "loom/codegen/low/loop_execution.h"
+#include "loom/codegen/low/verify.h"
+#include "loom/target/arch/amd/xdna/aie4/layout.h"
+#include "loom/target/arch/amd/xdna/aie4/provider.h"
+#include "loom/target/arch/amd/xdna/aie4/worker.h"
+#include "loom/target/arch/amd/xdna/array/artifact_test_base.h"
+#include "loom/target/arch/amd/xdna/error_catalog.h"
+#include "loom/testing/diagnostic_matchers.h"
+
+namespace loom {
+namespace {
+
+using testing::DiagnosticEmissionCapture;
+using testing::ModulePtr;
+using ControllerTest =
+    testing::XdnaArtifactTestBase<&loom_aie4_target_provider,
+                                  &loom_aie4_artifact_backend>;
+
+constexpr char kTarget[] = R"(
+aie4.target<array> @device {device_profile = "amd.xdna.aie4:3x6"}
+low.func.def retain target<amd.xdna.aie4.array>(@device) abi(array_program)
+)";
+
+// Exercise the boundary between entries, page links, and the global relocation
+// table. The HAL must accept and load every page with its own zero-filled tail.
+TEST_F(ControllerTest, LoadsSparseBindingsAcrossPagesAndEntries) {
+  std::string source = std::string(kTarget) + "@stream() asm {\n";
+  for (int i = 0; i < 24; ++i) {
+    source += "  dma.load 0, " + std::to_string(64 * i) +
+              ", 2, 5, 128, 64\n  dma.store 2, " + std::to_string(64 * i) +
+              ", 2, 5, 128, 64\n";
+  }
+  source += R"(  return
+}
+low.func.def retain target<amd.xdna.aie4.array>(@device) abi(array_program) abi_layout({binding_count = 2}) @reload() asm {
+  dma.load 0, 4294967296, 0, 1, 0, 64
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(Compile(module.get(), {}, &compile_report_,
+                         iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  ASSERT_EQ(tables->header.entry_count, 2u);
+  const auto& stream = tables->entries[0];
+  ASSERT_EQ(stream.binding_count, 3u);
+  EXPECT_EQ(tables->bindings[1].kind, IREE_XDNA_ELF_BINDING_KIND_NONE);
+  EXPECT_EQ(tables->bindings[2].minimum_byte_length, 24u * 64);
+  ASSERT_EQ(stream.dynamic_relocation_count, 48u);
+  const auto& reload = tables->entries[1];
+  ASSERT_EQ(reload.binding_count, 2u);
+  EXPECT_EQ(tables->bindings[reload.first_binding + 1].kind,
+            IREE_XDNA_ELF_BINDING_KIND_NONE);
+  ASSERT_EQ(reload.dynamic_relocation_count, 1u);
+  EXPECT_EQ(tables->relocations[reload.first_dynamic_relocation].addend,
+            INT64_C(1) << 32);
+  const auto& allocation = tables->allocations[0];
+  ASSERT_GT(allocation.load_count, 1u);
+  std::vector<uint8_t> bytes(allocation.byte_length, 0xa5);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, bytes.data()));
+  constexpr uint32_t kPageSize = IREE_XDNA_ELF_CONTROLLER_PAGE_SIZE;
+  for (uint32_t page = 0; page < allocation.load_count; ++page) {
+    const auto* base = bytes.data() + page * kPageSize;
+    const uint16_t length = iree_unaligned_load_le_u16(base + 8);
+    ASSERT_LE(length, kPageSize);
+    const uint16_t next = page + 1 < allocation.load_count
+                              ? iree_unaligned_load_le_u16(base + kPageSize + 8)
+                              : 0;
+    EXPECT_EQ(iree_unaligned_load_le_u16(base + 10), next);
+    EXPECT_EQ(iree_unaligned_load_le_u16(base + 2), page);
+    if (length < kPageSize) {
+      EXPECT_EQ(base[kPageSize - 1], 0u);
+    }
+  }
+  for (uint32_t i = 0; i < stream.dynamic_relocation_count; ++i) {
+    const auto& field =
+        tables->relocations[stream.first_dynamic_relocation + i];
+    EXPECT_EQ(field.source_ordinal, (i % 2) * 2);
+    EXPECT_EQ(field.addend, (i / 2) * 64);
+    ASSERT_LE(field.byte_offset + 12, bytes.size());
+    // Each address precedes the word count in a shim descriptor.
+    EXPECT_EQ(iree_unaligned_load_le_u32(bytes.data() + field.byte_offset + 8),
+              16u);
+  }
+}
+
+// Use every shim engine and all three channels sharing each core's pool.
+// Then oversubscribe the senders. The fifth load in each column and the
+// one-word tails of full-tile loads must wait for a later issue window.
+TEST_F(ControllerTest, JoinsIndependentTransfersBeforeReusingDescriptors) {
+  std::string source = std::string(kTarget) + "@move() asm {\n  dma.group 18\n";
+  for (uint16_t column = 0; column < 3; ++column) {
+    for (uint16_t row = 4; row <= 5; ++row) {
+      const auto tile =
+          std::to_string(column) + ", " + std::to_string(row) + ", ";
+      source += "  dma.load 0, 0, " + tile + "0, 64\n";
+      source += "  dma.load 0, 64, " + tile + "64, 64\n";
+      source += "  dma.store 1, " +
+                std::to_string(64 * (2 * column + row - 4)) + ", " + tile +
+                "128, 64\n";
+    }
+  }
+  source += "  dma.group 17\n";
+  source += "  dma.load 7, 0, 0, 1, 0, 0\n";
+  for (uint16_t column = 0; column < 3; ++column) {
+    const auto prefix = "  dma.load 0, 0, " + std::to_string(column) + ", ";
+    source += prefix + "2, 0, 64\n" + prefix + "2, 64, 64\n";
+    for (uint16_t row = 3; row <= 5; ++row) {
+      source += prefix + std::to_string(row) + ", 0, 131072\n";
+    }
+  }
+  source += "  dma.load 0, 0, 1, 1, 0, 64\n  return\n}\n";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  EXPECT_EQ(tables->entries[0].binding_count, 2u);
+  const auto& allocation = tables->allocations[0];
+  ASSERT_GT(allocation.load_count, 1u);
+  std::vector<uint8_t> bytes(allocation.byte_length);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, bytes.data()));
+
+  // Interpret task writes relative to each engine's physical pool.
+  struct Queue {
+    uint32_t pool;    // Address of selector zero.
+    uint32_t stride;  // Byte distance between descriptors.
+    uint32_t status;  // Register polled before reuse.
+  };
+  std::map<uint32_t, Queue> queues;
+  const auto* family = &loom_aie4_partitions[2];
+  for (uint16_t column = 0; column < family->column_count; ++column) {
+    for (uint16_t row = 0; row < family->row_count; ++row) {
+      const loom_xdna_tile_coordinate_t tile = {column, row};
+      const auto* facts = loom_xdna_array_tile_facts(family, tile);
+      const auto base =
+          static_cast<uint32_t>(loom_xdna_array_tile_address(family, tile, 0));
+      for (const auto direction : {LOOM_XDNA_DMA_DIRECTION_MEMORY_TO_STREAM,
+                                   LOOM_XDNA_DMA_DIRECTION_STREAM_TO_MEMORY}) {
+        for (uint8_t i = 0; i < facts->dma.channel_counts[direction - 1]; ++i) {
+          const auto engine = loom_aie4_dma_engine(facts->kind, direction, i);
+          queues[base + engine.control + 4] = {base + engine.pool_base,
+                                               row < 2 ? 48u : 32u,
+                                               base + engine.status};
+        }
+      }
+    }
+  }
+  uint32_t drains = 0;
+  for (uint32_t page = 0; page < allocation.load_count; ++page) {
+    const auto* base = bytes.data() + page * IREE_XDNA_ELF_CONTROLLER_PAGE_SIZE;
+    const uint32_t length = iree_unaligned_load_le_u16(base + 8);
+    std::set<uint32_t> descriptors;
+    std::map<uint32_t, uint32_t> active;
+    for (uint32_t i = 24; i < length;) {
+      const uint32_t command = iree_unaligned_load_le_u32(base + i);
+      if (command == 7) {
+        break;
+      }
+      if ((command & 0xff) == 9) {
+        const uint32_t descriptor = 16 + (command >> 16);
+        ASSERT_LE(descriptor + 16, length);
+        const auto address = iree_unaligned_load_le_u32(base + descriptor + 8);
+        EXPECT_TRUE(descriptors.insert(address).second);
+        i += 4;
+      } else if (command == 5) {
+        ASSERT_LE(i + 12, length);
+        const auto it = queues.find(iree_unaligned_load_le_u32(base + i + 4));
+        if (it != queues.end()) {
+          const auto& queue = it->second;
+          const auto slot = iree_unaligned_load_le_u32(base + i + 8);
+          ASSERT_LT(slot, 16u);
+          const auto address = queue.pool + slot * queue.stride;
+          EXPECT_EQ(descriptors.count(address), 1u);
+          EXPECT_TRUE(active.emplace(queue.status, address).second);
+        }
+        i += 12;
+      } else {
+        ASSERT_EQ(command, 0x14u);
+        ASSERT_LE(i + 16, length);
+        if (drains == 0) {
+          EXPECT_EQ(active.size(), 18u * 2);
+        } else if (drains == 18u * 2) {
+          EXPECT_EQ(active.size(), 12u * 2);
+        }
+        ++drains;
+        const auto it = active.find(iree_unaligned_load_le_u32(base + i + 4));
+        ASSERT_NE(it, active.end());
+        EXPECT_EQ(descriptors.erase(it->second), 1u);
+        active.erase(it);
+        i += 16;
+      }
+    }
+    EXPECT_TRUE(descriptors.empty());
+    EXPECT_TRUE(active.empty());
+  }
+  // Both endpoints drain for each transfer and again for each tail.
+  EXPECT_EQ(drains, (18u + 16u + 9u) * 2);
+}
+
+// Each pair consumes 4096 records through unequal rings. One shim reads
+// short strided rows in bulk. The other steps its descriptor once per row.
+// Each binding needs one relocation covering the whole period.
+TEST_F(ControllerTest, BindsEachStridedPeriodOnceAcrossItsReceivers) {
+  const std::string source = std::string(kTarget) + R"(@consume() asm {
+  program.group 4
+  program.run @tile, 0, 2
+  fifo.load 0, 4294967296, 0, 12 {binding_stride = 24, capacity = 63, free_lock = 14, period = 128, records = 4096, tile_stride = 16}
+  program.run @tile, 1, 2
+  fifo.load 1, 64, 0, 16384 {binding_stride = 32768, capacity = 1, free_lock = 14, period = 64, records = 4096, tile_stride = 16384}
+  program.run @tile, 0, 5
+  fifo.receive 0, 256 {capacity = 1, free_lock = 14, tile_stride = 16}
+  program.run @tile, 1, 4
+  fifo.receive 1, 64 {capacity = 3, free_lock = 14, tile_stride = 16384}
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %take = mov.r.long -1
+  %give = mov.r.long 1
+  %start = mov.r.long 4096
+  low.br ^loop(%start: reg<aie4.r>)
+^loop(%remaining: reg<aie4.r>):
+  acq %take, 63
+  rel %give, 62
+  %next = add.r.imm %remaining, -1
+  low.cond_br %next, ^body, ^exit : reg<aie4.r>
+^body:
+  low.br ^loop(%next: reg<aie4.r>)
+^exit:
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  const auto& entry = tables->entries[0];
+  ASSERT_EQ(entry.binding_count, 2u);
+  ASSERT_EQ(entry.dynamic_relocation_count, 2u);
+  const uint64_t origins[] = {UINT64_C(1) << 32, 64};
+  const uint32_t spans[] = {127 * 24 + 12, 63 * 32768 + 16384};
+  const auto& allocation = tables->allocations[0];
+  ASSERT_EQ(allocation.load_count, 1u);
+  std::vector<uint8_t> bytes(allocation.byte_length);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, bytes.data()));
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& binding = tables->bindings[entry.first_binding + i];
+    const auto& field = tables->relocations[entry.first_dynamic_relocation + i];
+    EXPECT_EQ(binding.minimum_byte_length, origins[i] + spans[i]);
+    EXPECT_EQ(field.source_ordinal, i);
+    EXPECT_EQ(field.addend, static_cast<int64_t>(origins[i]));
+    EXPECT_EQ(field.maximum_value, (UINT64_C(1) << 57) - spans[i]);
+    ASSERT_LE(field.byte_offset + 36, bytes.size());
+    const auto* bd = bytes.data() + field.byte_offset;
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 8), i ? 4096u : 128u * 3);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 16), i ? 0u : 3u << 19);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 20), i ? 0u : 6u);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 28),
+              i ? (63u << 22) | 8192u : 0u);
+  }
+}
+
+// A full compute tile needs a second descriptor for its last word. That
+// word is at the end of the fourth address axis, far beyond the payload size.
+TEST_F(ControllerTest, SplitsTheLastWordOfAStridedBinding) {
+  const std::string source = std::string(kTarget) + R"(@move() asm {
+  dma.store 0, 64, 0, 2, 0, 131072 {word_d0_wrap = 16, word_d1_step = 32, word_d1_wrap = 4, word_d2_step = 512, word_d2_wrap = 8, word_d3_step = 4194303}
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  const auto& entry = tables->entries[0];
+  ASSERT_EQ(entry.binding_count, 1u);
+  ASSERT_EQ(entry.dynamic_relocation_count, 2u);
+  const uint64_t span = 4u * (63u * 4194303 + 7 * 512 + 3 * 32 + 16);
+  EXPECT_EQ(tables->bindings[entry.first_binding].minimum_byte_length,
+            64 + span);
+  std::vector<uint8_t> bytes(tables->allocations[0].byte_length);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, bytes.data()));
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& field = tables->relocations[entry.first_dynamic_relocation + i];
+    EXPECT_EQ(field.addend, static_cast<int64_t>(i ? 64 + span - 4 : 64));
+    EXPECT_EQ(field.maximum_value, (UINT64_C(1) << 57) - (i ? 4 : span));
+    ASSERT_LE(field.byte_offset + 36, bytes.size());
+    const auto* bd = bytes.data() + field.byte_offset;
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 8), i ? 1u : 32767u);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 12),
+              (3u << 24) | (i ? 0u : (4u << 12) | 8u));
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 16), i ? 0u : 16u << 19);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 20), i ? 0u : 32u);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 24), i ? 0u : 512u);
+    EXPECT_EQ(iree_unaligned_load_le_u32(bd + 32), i ? 0u : 4194303u << 10);
+  }
+}
+
+// Each four runs start as a pair and two sequential singles. All programs
+// in the pair must be loaded before the first enable and both enabled before
+// either DONE poll. The byte oracle includes delay slots and fetch padding.
+TEST_F(ControllerTest, LoadsScheduledWorkerAcrossPages) {
+  std::string source = std::string(kTarget) + "@many() asm {\n";
+  for (int i = 0; i < 64; ++i) {
+    if (i % 4 == 0) {
+      source += "  program.group 2\n";
+    }
+    source += "  program.run @tile, " + std::to_string(i % 2) + ", 2\n";
+  }
+  source += R"(  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %base = mov.p 917504
+  %left = load.x %base, 0
+  %right = load.x %base, 64
+  %state = broadcast.za %right
+  %active = activate.zb %state
+  %control = mov.rv8 777
+  %result = mmul.i %left, %control, %active
+  store.dm.low %result, %base, 256
+  store.dm.high %result, %base, 384
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  ASSERT_EQ(tables->header.entry_count, 1u);
+  const auto& allocation = tables->allocations[0];
+  std::vector<uint8_t> bytes(allocation.byte_length);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, bytes.data()));
+
+  constexpr uint8_t kWorker[] = {
+      0xf8, 0x00, 0x00, 0x30, 0x00, 0x07, 0x00, 0x6a, 0x20, 0x61, 0xbc, 0xe6,
+      0x04, 0x84, 0xbc, 0xe6, 0x0c, 0x80, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+      0x7c, 0xea, 0xe2, 0x0f, 0x7c, 0xea, 0x12, 0x9a, 0x0c, 0x00, 0x0c, 0x00,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x7c, 0x29, 0x00, 0x00, 0x0c, 0x00,
+      0x0c, 0x00, 0x0c, 0x00, 0xbc, 0x5c, 0x00, 0x88, 0xbc, 0x5c, 0x02, 0x8c,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0xbc, 0xfa, 0xbf, 0x17,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+      0xbc, 0xfa, 0xbf, 0x07, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+      0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00, 0x0c, 0x00,
+  };
+  uint32_t loaded = 0, cursor = 0, splits = 0;
+  uint32_t enabled = 0, drained = 0, group_end = 2;
+  for (uint32_t page = 0; page < allocation.load_count; ++page) {
+    const auto* base = bytes.data() + page * IREE_XDNA_ELF_CONTROLLER_PAGE_SIZE;
+    const uint32_t length = iree_unaligned_load_le_u16(base + 8);
+    for (uint32_t i = 24; i < length;) {
+      const uint32_t command = iree_unaligned_load_le_u32(base + i);
+      if (command == 7) {
+        break;
+      }
+      if ((command & 0xff) == 9) {
+        EXPECT_EQ(enabled, drained);
+        EXPECT_LT(loaded, group_end);
+        const uint32_t descriptor = 16 + (command >> 16);
+        ASSERT_LE(descriptor + 16, length);
+        const uint32_t address =
+            iree_unaligned_load_le_u32(base + descriptor + 8);
+        EXPECT_EQ(address, 0x680000u + (loaded % 2) * 0x2000000u + cursor);
+        const uint32_t size =
+            (iree_unaligned_load_le_u32(base + descriptor) & 0xffff) * 4;
+        ASSERT_LE(descriptor + 16 + size, length);
+        ASSERT_LE(cursor + size, sizeof(kWorker));
+        EXPECT_EQ(memcmp(base + descriptor + 16, kWorker + cursor, size), 0);
+        cursor += size;
+        if (cursor == sizeof(kWorker)) {
+          cursor = 0;
+          ++loaded;
+        } else {
+          ++splits;
+        }
+        i += 4;
+      } else {
+        ASSERT_TRUE(command == 3 || command == 0x14);
+        ASSERT_LE(i + 16, length);
+        const uint32_t address = iree_unaligned_load_le_u32(base + i + 4);
+        const uint32_t mask = iree_unaligned_load_le_u32(base + i + 8);
+        const uint32_t value = iree_unaligned_load_le_u32(base + i + 12);
+        if (command == 3 && mask == 1) {
+          EXPECT_EQ(loaded, group_end);
+          EXPECT_LT(enabled, group_end);
+          EXPECT_EQ(address, 0x6a3000u + (enabled % 2) * 0x2000000u);
+          EXPECT_EQ(value, 1u);
+          ++enabled;
+        } else if (command == 0x14) {
+          EXPECT_EQ(enabled, group_end);
+          EXPECT_EQ(address, 0x6a3004u + (drained % 2) * 0x2000000u);
+          EXPECT_EQ(mask, 1u << 20);
+          EXPECT_EQ(value, mask);
+          if (++drained == group_end) {
+            group_end += drained % 4 == 0 ? 2 : 1;
+          }
+        }
+        i += 16;
+      }
+    }
+    // No page transition can split the enables or waits of a group.
+    EXPECT_EQ(enabled, drained);
+  }
+  EXPECT_EQ(loaded, 64u);
+  EXPECT_EQ(drained, loaded);
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_GT(splits, 0u);
+}
+
+TEST_F(ControllerTest, RejectsUnknownLayoutBeforeEmission) {
+  const std::string source =
+      std::string(kTarget) +
+      "abi_layout({foo = 7}) @invalid() asm { return }\n";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  DiagnosticEmissionCapture capture;
+  const loom_low_verify_options_t options = {
+      .descriptor_registry = &low_registry_.registry,
+      .emitter = capture.emitter(),
+      .provider_list = loom_aie4_target_provider.low_verify_provider_list,
+  };
+  auto scratch = loom_low_verify_scratch_for_module(module.get());
+  loom_low_verify_result_t result = {};
+  IREE_ASSERT_OK(
+      loom_low_verify_module(module.get(), &options, &scratch, &result));
+  ASSERT_EQ(capture.emissions.size(), 1u);
+  EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_030);
+}
+
+// Duplicate one accumulator half into an aligned pair, then keep both
+// halves live across a loop. Compare the complete worker against the
+// native assembler encoding, including delay slots and fallthroughs.
+TEST_F(ControllerTest, PlacesAccumulatorCopyAndAlignedLoop) {
+  const std::string source = std::string(kTarget) + R"(@repeat() asm {
+  program.run @tile, 0, 2
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %base = mov.p 917504
+  %half = load.cm %base, 0
+  %pair = concat(%half, %half) : (reg<aie4.cm>, reg<aie4.cm>) -> reg<aie4.cm x2>
+  %start = mov.r 4
+  low.br ^loop(%start: reg<aie4.r>)
+^loop(%remaining: reg<aie4.r>):
+  %next = add.r.imm %remaining, -1
+  store.dm.low %pair, %base, 256
+  low.cond_br %next, ^body, ^exit : reg<aie4.r>
+^body:
+  low.br ^loop(%next: reg<aie4.r>)
+^exit:
+  store.dm.high %pair, %base, 384
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  std::vector<uint8_t> expected(192);
+  for (size_t i = 0; i < expected.size(); i += 2) {
+    expected[i] = 0x0c;  // Architectural NOP.
+  }
+  const auto packet = [&](size_t address,
+                          std::initializer_list<uint8_t> bytes) {
+    std::copy(bytes.begin(), bytes.end(), expected.begin() + address);
+  };
+  // MOVA R0, 4 and MOVXM P0, 0xe0000.
+  packet(0x00, {0xf8, 0x00, 0x00, 0x30, 0x00, 0x07, 0x00, 0x2a, 0x80, 0x00});
+  // VLDA CMAL0, [P0].
+  packet(0x0a, {0x3c, 0x2e, 0x00, 0x80});
+  // VMOV CMAH0, CMAL0.
+  packet(0x18, {0x7c, 0x98, 0x00, 0x04});
+  // VST CMAL0, [P0 + 256] and ADDM.NC R0, R0, -1.
+  packet(0x40, {0x44, 0x00, 0xf0, 0x0f, 0x02, 0x5c, 0x00, 0x88});
+  // JZ R0, 0x80.
+  packet(0x48, {0xf4, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00});
+  // J 0x40.
+  packet(0x5a, {0xf4, 0x00, 0x00, 0x03, 0x08, 0x20, 0x00, 0x00});
+  // VST CMAH0, [P0 + 384].
+  packet(0x80, {0xbc, 0x5c, 0x02, 0x8c});
+  // DONE.
+  packet(0x8c, {0xbc, 0xfa, 0xbf, 0x17});
+  // RET LR.
+  packet(0x9c, {0xbc, 0xfa, 0xbf, 0x07});
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto& job = iree_hal_amd_xdna_image_tables(image_)->allocations[0];
+  std::vector<uint8_t> page(job.byte_length);
+  IREE_ASSERT_OK(
+      iree_hal_amd_xdna_image_load_allocation(image_, 0, page.data()));
+  EXPECT_NE(
+      std::search(page.begin(), page.end(), expected.begin(), expected.end()),
+      page.end());
+}
+
+class LoopTest : public ControllerTest {
+ protected:
+  // Omit the loop fact to exercise software control. An explicit capacity
+  // models a smaller available region in the tile's instruction memory.
+  void Encode(iree_string_view_t source, uint32_t header_index,
+              uint32_t trip_count, uint32_t capacity,
+              iree_const_byte_span_t* out_contents) {
+    ModulePtr module;
+    IREE_ASSERT_OK(ParseModule(source, &module));
+    const auto id = loom_module_find_symbol(
+        module.get(), loom_module_lookup_string(module.get(), IREE_SV("tile")));
+    const auto function = loom_func_like_cast(
+        module.get(), module->symbols.entries[id].defining_op);
+    loom_target_function_version_t version = {
+        .base =
+            {
+                .type = &loom_target_function_version_type,
+                .function = function,
+            },
+    };
+    if (trip_count) {
+      const auto* header =
+          loom_region_block(loom_func_like_body(function), header_index);
+      IREE_ASSERT_OK(loom_low_loop_execution_map_allocate(
+          &scratch_arena_, &version.loop_execution));
+      IREE_ASSERT_OK(loom_low_loop_execution_map_insert(
+          version.loop_execution, header->last_op,
+          {
+              .trip_count = trip_count,
+              .count_kind = LOOM_LOW_LOOP_EXECUTION_COUNT_EXACT,
+          }));
+    }
+    loom_function_version_t* handle = &version.base;
+    const loom_function_version_list_t versions = {
+        .values = &handle,
+        .count = 1,
+    };
+    loom_xdna_sources_t sources = {};
+    loom_symbol_fact_table_initialize(&sources.symbols, &scratch_arena_);
+    IREE_ASSERT_OK(loom_target_function_version_snapshot_build(
+        module.get(), &versions, &scratch_arena_, &sources.versions));
+    const loom_target_emit_request_t request = {
+        .low_descriptor_registry = &low_registry_.registry,
+        .module = module.get(),
+        .scratch_arena = &scratch_arena_,
+    };
+    auto memory =
+        loom_xdna_array_tile_facts(&loom_aie4_partitions[0], {0, 2})->memory;
+    if (capacity) {
+      memory.program_capacity = capacity;
+    }
+    loom_aie4_workers_t workers = {.sources = &sources};
+    const loom_aie4_worker_image_t* image = nullptr;
+    IREE_ASSERT_OK(loom_aie4_worker_image(&request, &workers, function.op,
+                                          loom_func_like_callee(function),
+                                          &memory, &image));
+    ASSERT_NE(image, nullptr);
+    *out_contents = image->contents;
+  }
+};
+
+// The small body must still honor the distance from the preceding jump
+// to LE. Only the loop control should change when program memory is tight.
+TEST_F(LoopTest, FitsCountedLoopOrRetainsSoftwareControl) {
+  constexpr char kSource[] = R"(
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %start = mov.r.long 2051
+  low.cond_br %start, ^preheader, ^exit : reg<aie4.r>
+^preheader:
+  low.br ^loop(%start: reg<aie4.r>)
+^loop(%remaining: reg<aie4.r>):
+  low.cond_br %remaining, ^body, ^exit : reg<aie4.r>
+^body:
+  %next = add.r.imm %remaining, -1
+  low.br ^loop(%next: reg<aie4.r>)
+^exit:
+  return
+}
+)";
+  iree_const_byte_span_t software;
+  ASSERT_NO_FATAL_FAILURE(
+      Encode(IREE_SV(kSource), 2, /*trip_count=*/0, /*capacity=*/0, &software));
+  iree_const_byte_span_t hardware;
+  ASSERT_NO_FATAL_FAILURE(
+      Encode(IREE_SV(kSource), 2, 2051, /*capacity=*/0, &hardware));
+  // Complete native assembler output. JZ skips to DONE at 0x100. The
+  // four full idle packets before LS run once, the one at LE on every trip.
+  std::vector<uint8_t> expected(0x120);
+  for (size_t i = 0; i < expected.size(); i += 2) {
+    expected[i] = 0x0c;
+  }
+  const auto packet = [&](size_t address,
+                          std::initializer_list<uint8_t> bytes) {
+    std::copy(bytes.begin(), bytes.end(), expected.begin() + address);
+  };
+  // MOVXM R0, 2051 and JZ R0, 0x100.
+  packet(0x00, {0xf4, 0x00, 0x00, 0x06, 0x10, 0x08, 0x00, 0x00});
+  packet(0x08, {0xf4, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00});
+  // MOVXM LS, 0xc0 then MOVXM LE, 0xe0 then MOVXM LC, 2051.
+  packet(0x1a, {0xf4, 0x00, 0x00, 0x03, 0x14, 0x60, 0x00, 0x00});
+  packet(0x22, {0xf4, 0x00, 0x00, 0x03, 0x10, 0x70, 0x00, 0x00});
+  packet(0x2a, {0xf4, 0x00, 0x00, 0x06, 0xe0, 0x09, 0x00, 0x00});
+  packet(0x32, {0x55, 0x03, 0x60, 0x5d, 0x3a, 0x58, 0x97, 0xf0, 0xf9, 0xbf,
+                0x37, 0x7e, 0x7a, 0x03});
+  for (uint32_t address : {0x40u, 0x60u, 0x80u, 0xa0u, 0xe0u}) {
+    packet(address,
+           {0x7f, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9, 0xbf,
+            0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  }
+  // ADDM.NC R0, R0, -1 and three idle packets before LE.
+  packet(0xc0, {0x7c, 0xf0, 0x0f, 0x02});
+  packet(0xc6, {0x30, 0xff, 0xf7, 0xe6, 0xcb, 0x00});
+  packet(0xcc, {0x7e, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9,
+                0xbf, 0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03});
+  // DONE and RET LR.
+  packet(0x100, {0xbc, 0xfa, 0xbf, 0x17});
+  packet(0x110, {0xbc, 0xfa, 0xbf, 0x07});
+  EXPECT_EQ(expected, std::vector<uint8_t>(
+                          hardware.data, hardware.data + hardware.data_length));
+
+  ASSERT_LT(software.data_length, hardware.data_length);
+  iree_const_byte_span_t compact;
+  ASSERT_NO_FATAL_FAILURE(Encode(IREE_SV(kSource), 2, 2051,
+                                 static_cast<uint32_t>(software.data_length),
+                                 &compact));
+  EXPECT_TRUE(std::equal(software.data, software.data + software.data_length,
+                         compact.data, compact.data + compact.data_length));
+}
+
+// Both workers add 2 to an initial 1 four times and store 9. Reading
+// the previous sum in the first add requires a recurring wait. Reading
+// it four cycles later in the second add lets the next iteration start
+// immediately. Compare the complete native assembler images.
+TEST_F(LoopTest, WaitsForCarriedSumAtItsFirstRead) {
+  for (bool early : {true, false}) {
+    std::string source = R"(
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %start = mov.r.long 4
+  %bits = mov.r.long 1065353216
+  %seed = copy %bits : reg<aie4.r> -> reg<aie4.rs8>
+  low.br ^loop(%start: reg<aie4.r>, %seed: reg<aie4.rs8>)
+^loop(%remaining: reg<aie4.r>, %sum: reg<aie4.rs8>):
+  low.cond_br %remaining, ^body, ^exit : reg<aie4.r>
+^body:
+  %next = add.r.imm %remaining, -1
+)";
+    if (early) {
+      source += R"(
+  %a = add.f %sum, %seed
+  %b = add.f %a, %seed
+)";
+    } else {
+      source += R"(
+  %a = add.f %seed, %seed
+  %b = add.f %a, %sum
+)";
+    }
+    source += R"(
+  low.br ^loop(%next: reg<aie4.r>, %b: reg<aie4.rs8>)
+^exit:
+  %address = mov.p 917504
+  %out = copy %sum : reg<aie4.rs8> -> reg<aie4.r>
+  store.r.32 %out, %address, 0
+  return
+}
+)";
+    iree_const_byte_span_t image;
+    ASSERT_NO_FATAL_FAILURE(Encode(iree_make_cstring_view(source.c_str()), 1, 4,
+                                   /*capacity=*/0, &image));
+    // R3 = 4, R0 = 1.0, R1 = R0. LS = 0x40, LE = 0x60, LC = 4.
+    std::vector<uint32_t> expected = {
+        0x080000f4, 0x000000d0, 0x000000f4, 0x3f800010, 0x0a07ca7c, 0x00f4000c,
+        0x20140300, 0x00f40000, 0x30100300, 0x00f40000, 0x01e00800, 0x428d0000,
+        0x0cbe0000, 0x583a5d60, 0xbff9f097, 0x037a7e37};
+    if (early) {
+      // ADD.F R1, R1, R0 twice, then drain through the idle LE.
+      expected.insert(expected.end(),
+                      {0x20008a94, 0x1a3ff001, 0x000c000c, 0x115c000c,
+                       0x000c2400, 0x000c000c, 0xff30000c, 0x00cbe6f7,
+                       0x0a00007f, 0x97580001, 0x37bff9f0, 0x97c1d2eb,
+                       0x037a7e01, 0x00000000, 0x00000000, 0x00000000});
+    } else {
+      // ADD.F R2, R0, R0. Widen one idle to align ADD.F R1, R2, R1
+      // at LE. Six drain cycles follow the final iteration.
+      expected.insert(
+          expected.end(),
+          {0x00008a94, 0x1a3ff002, 0x0a00007e, 0x97580001, 0x37bff9f0,
+           0x97c1d2eb, 0x037a7e01, 0x000c000c, 0x8a00007f, 0x97594002,
+           0x37bff9f0, 0x97c1d2eb, 0x037a7e01, 0x00000000, 0x00000000,
+           0x00000000, 0x000c000c, 0x000c000c, 0x000c000c});
+    }
+    // MOVXM P0, 0xe0000, ST R1, [P0, #0], DONE and RET LR.
+    expected.insert(
+        expected.end(),
+        {0x000000f4, 0x000e0060, 0x800598bc, 0x000c000c, 0x000c000c, 0x17bffabc,
+         0x000c000c, 0x000c000c, 0x000c000c, 0x07bffabc});
+    expected.resize(48, 0x000c000c);
+    ASSERT_EQ(expected.size() * sizeof(uint32_t), image.data_length);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(expected[i],
+                iree_unaligned_load_le_u32(image.data + i * sizeof(uint32_t)))
+          << "early read " << early << " word " << i;
+    }
+  }
+}
+
+// The 80-byte allocation needs 128 bytes at the top of the aperture.
+// Both runs share one image. Their resident prefixes are independent.
+TEST_F(ControllerTest, AdmitsAlignedLocalStorageOnEveryPlacement) {
+  const uint32_t capacity =
+      loom_xdna_array_tile_facts(&loom_aie4_partitions[2], {0, 2})
+          ->memory.local_capacity;
+  for (uint32_t resident : {capacity - 127, capacity - 128}) {
+    const std::string source = std::string(kTarget) + R"(@copy() asm {
+  program.group 2
+  program.run @tile, 0, 2
+  program.run @tile, 1, 2 {storage_bytes = )" +
+                               std::to_string(resident) + R"(}
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %storage = storage {byte_length = 80, byte_alignment = 64} : low.storage<private>
+  %scratch = storage_address %storage : low.storage<private> -> reg<aie4.p>
+  %base = mov.p 917504
+  %value = load.x %base, 0
+  store.x %value, %scratch, 0
+  return
+}
+)";
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_system(), &emitted));
+    if (resident == capacity - 128) {
+      EXPECT_TRUE(emitted);
+      EXPECT_TRUE(capture.emissions.empty());
+    } else {
+      EXPECT_FALSE(emitted);
+      ASSERT_EQ(capture.emissions.size(), 1u);
+      EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_049);
+    }
+  }
+}
+
+TEST_F(ControllerTest, RejectsIncompatiblePhysicalOperands) {
+  for (const char* body : {
+           R"(  low.cond_br %value, ^store, ^exit : reg<aie4.x>
+^store:
+  store.x %value, %base, 64
+  low.br ^exit
+^exit:
+)",
+           R"(  %other = move %value : reg<aie4.x> -> reg<aie4.cm>
+  %pair = concat(%other, %other) : (reg<aie4.cm>, reg<aie4.cm>) -> reg<aie4.cm x2>
+  store.dm.low %pair, %base, 128
+)",
+       }) {
+    SCOPED_TRACE(body);
+    const std::string source = std::string(kTarget) + R"(@invalid() asm {
+  program.run @tile, 0, 2
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %base = mov.p 917504
+  %value = load.x %base, 0
+)" + body + "  return\n}\n";
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_system(), &emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_EQ(capture.emissions.size(), 1u);
+    EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_051);
+  }
+}
+
+TEST_F(ControllerTest, RejectsInvalidTransfersAndCoreReferences) {
+  for (const char* instruction : {
+           "dma.load 0, 0, 3, 2, 0, 4",
+           "dma.store 0, 0, 1, 5, 131068, 8",
+           "dma.load 1, 0, 0, 2, 0, 4",
+           "dma.load 0, 0, 0, 2, 0, 16 {word_d0_wrap = 1}",
+           "dma.load 0, 0, 0, 2, 0, 16 {word_d1_wrap = 1, word_d2_step = 2}",
+           "dma.load 0, 0, 0, 2, 0, 16 {word_d0_wrap = 3, word_d1_step = 8}",
+           "dma.load 0, 0, 0, 2, 0, 16 {word_d0_wrap = 1, word_d1_step = "
+           "4194304}",
+           "dma.load 0, 0, 0, 2, 0, 32768 {word_d0_wrap = 4096, word_d1_step = "
+           "8192}",
+           "dma.store 0, 144115188075855860, 0, 2, 0, 8 {word_d0_wrap = 1, "
+           "word_d1_step = 3}",
+           "dma.group 0",
+           "dma.group 4294967295\ndma.load 0, 0, 0, 1, 0, 4",
+           "dma.group 2\ndma.store 0, 0, 0, 1, 0, 4\nprogram.run @tile, 0, 2",
+           "dma.group 2\ndma.group 1\ndma.load 0, 0, 0, 1, 0, 4",
+           "program.run 0, 0, 2",
+           "program.run @invalid, 0, 1",
+           "program.run @invalid, 0, 2",
+           "program.group 0",
+           "program.group 4294967295",
+           "program.group 2\nprogram.run @tile, 0, 2",
+           "program.group 2\nprogram.run @tile, 0, 2\nprogram.run @tile, 0, 2",
+           "program.group 2\ndma.load 0, 0, 0, 1, 0, 4",
+       }) {
+    SCOPED_TRACE(instruction);
+    const std::string source =
+        std::string(kTarget) +
+        "abi_layout({binding_count = 1}) @invalid() asm {\n" + instruction +
+        R"(
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  return
+}
+)";
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_system(), &emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_EQ(capture.emissions.size(), 1u);
+    EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_051);
+  }
+}
+
+TEST_F(ControllerTest, RejectsUnrepresentableOrConflictingFifos) {
+  const std::string run = "program.run @tile, 0, 2\n";
+  const auto load = [](uint32_t free_lock, uint32_t slots = 2,
+                       uint32_t count = 4, uint32_t period = 2,
+                       uint32_t tile_stride = 16, uint32_t step = 16,
+                       uint64_t offset = 0) {
+    return "fifo.load 0, " + std::to_string(offset) + ", " +
+           std::to_string(64 * free_lock) +
+           ", 16 {free_lock = " + std::to_string(free_lock) +
+           ", capacity = " + std::to_string(slots) +
+           ", records = " + std::to_string(count) +
+           ", period = " + std::to_string(period) +
+           ", tile_stride = " + std::to_string(tile_stride) +
+           ", binding_stride = " + std::to_string(step) + "}\n";
+  };
+  const auto replay = [](uint32_t offset) {
+    return "fifo.replay 0, 0, 0, 16 {capacity = 1, free_lock = 0, "
+           "records = 8, period = 4, tile_stride = 16, binding_stride = 32, "
+           "via_offset = " +
+           std::to_string(offset) + "}\n";
+  };
+  const std::string pair = "program.group 2\n" + run;
+  const std::string next = "program.run @tile, 0, 3\n";
+  const std::string receive =
+      "fifo.receive 0, 0 {capacity = 1, free_lock = 0, tile_stride = 16}\n";
+  const std::string store =
+      "fifo.store 0, 0, 0, 16 {capacity = 1, free_lock = 0, records = 4, "
+      "period = 4, tile_stride = 16, binding_stride = 16}\n";
+  for (const auto& schedule : {
+           load(0),                            // No worker.
+           run + load(0) + load(1),            // Overlapping credit pairs.
+           run + load(0) + load(2) + load(4),  // Only two receive engines.
+           run + load(15),                     // Missing ready lock.
+           run + load(0, 64),                  // Cannot initialize free count.
+           run + load(0, 2, 4097, 1),          // Too many task executions.
+           run + load(0, 2, 4, 3),             // Partial external period.
+           run + load(0, 2, 4, 2, 8),          // Two live slots overlap.
+           run + load(0, 2, 4, 2, 131056),     // Second slot hits private data.
+           run + load(0, 2, 4, 2, 16, 1u << 24),
+           run + load(0, 2, 4, 2, 16, 16, (UINT64_C(1) << 57) - 16),
+           run + replay(2),                     // Misaligned staging address.
+           run + replay(3 * 1024 * 1024 - 60),  // Last word outside SRAM.
+           pair + replay(0) + next + replay(60),
+           run + receive,                   // No sender yet.
+           run + load(2) + receive,         // Same core.
+           run + load(0) + next + receive,  // Sender has already drained.
+           pair + load(0) + "program.run @tile, 1, 3\n" + receive,
+           pair + load(0) + next + receive + load(0),  // Credit collision.
+           pair + store + next + receive,  // An output has no siblings.
+           "program.group 3\n" + run + load(0) + next + receive +
+               "program.run @tile, 0, 4\n"
+               "fifo.receive 1, 0 {capacity = 1, free_lock = 0, tile_stride = "
+               "16}\n",
+       }) {
+    SCOPED_TRACE(schedule);
+    const std::string source =
+        std::string(kTarget) + "@invalid() asm {\n" + schedule + R"(
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  %storage = storage {byte_length = 64, byte_alignment = 64} : low.storage<private>
+  %scratch = storage_address %storage : low.storage<private> -> reg<aie4.p>
+  %value = mov.r 1
+  store.r.32 %value, %scratch, 0
+  return
+}
+)";
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_system(), &emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_EQ(capture.emissions.size(), 1u);
+    EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_051);
+  }
+}
+
+}  // namespace
+}  // namespace loom

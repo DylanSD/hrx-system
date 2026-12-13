@@ -101,6 +101,9 @@ typedef struct iree_hal_vulkan_queue_params_t {
   // Vulkan logical device that owns all queue handles and semaphores.
   VkDevice logical_device;
 
+  // Device-selected queue that accepts sparse bindings. Borrowed.
+  struct iree_hal_vulkan_queue_t* sparse_binding_queue;
+
   // Device-owned built-in pipelines. Borrowed.
   const iree_hal_vulkan_builtins_t* builtins;
 
@@ -124,6 +127,9 @@ typedef struct iree_hal_vulkan_queue_params_t {
 
   // Host allocator used for queue-owned allocations.
   iree_allocator_t host_allocator;
+
+  // Native driver implementing this queue's Vulkan commands.
+  VkDriverId driver_id;
 
   // Maximum cached native BDA replay instances retained by this queue.
   uint32_t max_cached_bda_replay_instances;
@@ -151,6 +157,9 @@ typedef struct iree_hal_vulkan_queue_t {
 
   // Vulkan logical device that owns queue resources.
   VkDevice logical_device;
+
+  // Device-selected queue that accepts sparse bindings. Borrowed.
+  struct iree_hal_vulkan_queue_t* sparse_binding_queue;
 
   // Device-owned built-in pipelines. Borrowed.
   const iree_hal_vulkan_builtins_t* builtins;

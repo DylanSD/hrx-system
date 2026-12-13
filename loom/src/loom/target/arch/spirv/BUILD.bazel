@@ -163,6 +163,7 @@ loom_cc_library(
     hdrs = ["value_types.h"],
     visibility = _SPIRV_EMIT_VISIBILITY + _SPIRV_LOWER_VISIBILITY,
     deps = [
+        ":features",
         ":isa",
         ":scalar_types",
         "//loom/src/loom/ir:types",
@@ -278,6 +279,7 @@ loom_cc_library(
     srcs = ["math_policy.c"],
     hdrs = ["math_policy.h"],
     deps = [
+        ":features",
         "//loom/src/loom/target:math_policy",
         "//runtime/src/iree/base",
     ],
@@ -287,6 +289,7 @@ loom_cc_test(
     name = "math_policy_test",
     srcs = ["math_policy_test.cc"],
     deps = [
+        ":features",
         ":math_policy",
         "//loom/src/loom/ir",
         "//loom/src/loom/target:math_policy",
@@ -319,6 +322,7 @@ loom_cc_library(
         ":packet_rows",
         ":registers",
         ":scalar_types",
+        ":value_types",
         "//loom/src/loom/codegen/low:diagnostics",
         "//loom/src/loom/codegen/low:verify",
         "//loom/src/loom/error:parameter",

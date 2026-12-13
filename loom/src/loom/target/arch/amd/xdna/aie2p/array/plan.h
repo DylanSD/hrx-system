@@ -16,7 +16,9 @@
 #include "loom/ir/ir.h"
 #include "loom/ops/combining.h"
 #include "loom/target/arch/amd/xdna/aie2p/program_source.h"
+#include "loom/target/arch/amd/xdna/array/binding.h"
 #include "loom/target/arch/amd/xdna/array/facts.h"
+#include "loom/target/arch/amd/xdna/array/route.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,12 +77,6 @@ enum loom_aie2p_array_dma_flag_bits_e {
   LOOM_AIE2P_ARRAY_DMA_FLAG_SERVICE_TILE_LIFECYCLE = 1u << 1,
 };
 
-// Physical switch container programmed by a route connection.
-typedef enum loom_aie2p_array_switch_kind_e {
-  LOOM_AIE2P_ARRAY_SWITCH_KIND_STREAM_SWITCH = 1,
-  LOOM_AIE2P_ARRAY_SWITCH_KIND_SHIM_MUX = 2,
-} loom_aie2p_array_switch_kind_t;
-
 // Logical group whose exact lane count is known during array planning.
 typedef struct loom_aie2p_array_group_t {
   // SSA result naming the group in the array function.
@@ -121,6 +117,11 @@ typedef struct loom_aie2p_array_worker_t {
   loom_combining_kind_t fold_kind;
   // Floating-point permissions applied by the temporal fold.
   uint8_t fold_fast_math_flags;
+  // Whether any finite binding output depends on this worker's firings.
+  bool reaches_egress;
+  // Permit-controlled firings per invocation, zero for a continuous or
+  // input-paced worker.
+  uint32_t source_record_count;
   // Number of direct endpoints participating in at least one channel.
   uint32_t active_endpoint_count;
   // Physical compute tile selected by the authored placement constraint.
@@ -223,10 +224,10 @@ typedef struct loom_aie2p_array_fold_state_plan_t {
   uint32_t load_address;
   // Allocation extent, or zero when the worker uses register-backed folding.
   uint32_t byte_length;
-  // Output-ordered contiguous transfer spans retained by physical planning.
-  const loom_aie2p_array_fold_span_t* spans;
   // Number of fixed-width runs and trailing fragments in the allocation.
   uint32_t span_count;
+  // Output-ordered contiguous transfer spans retained by physical planning.
+  const loom_aie2p_array_fold_span_t* spans;
 } loom_aie2p_array_fold_state_plan_t;
 
 // One uniquely materialized and compiled resident worker program.
@@ -255,6 +256,10 @@ typedef struct loom_aie2p_array_worker_plan_t {
   uint32_t port_count;
   // Number of resident ring positions consumed by leaf or generated code.
   uint32_t resident_state_count;
+  // Physical permit lock on an input-free producer's tile.
+  uint8_t source_lock;
+  // Core-visible selector of the same permit lock.
+  uint16_t source_lock_selector;
   // Private ordered-fold state reserved before channel rings are placed.
   loom_aie2p_array_fold_state_plan_t fold_state;
   // Final occupied prefix of each local-memory bank, including channel rings
@@ -368,28 +373,6 @@ typedef struct loom_aie2p_array_dma_plan_t {
   uint32_t credit_lock_index;
 } loom_aie2p_array_dma_plan_t;
 
-// One programmed source-to-destination stream-switch connection.
-typedef struct loom_aie2p_array_route_plan_t {
-  // First logical channel that allocated this physical connection. Sibling
-  // channels with the same canonical source may reuse its route prefix.
-  uint32_t channel_index;
-  // Physical tile containing the switch container.
-  loom_xdna_tile_coordinate_t coordinate;
-  // Stream switch or shim mux container.
-  loom_aie2p_array_switch_kind_t switch_kind;
-  // Architectural source port class.
-  loom_xdna_stream_port_t source_port;
-  // Source channel ordinal within source_port.
-  uint8_t source_channel;
-  // Architectural destination port class.
-  loom_xdna_stream_port_t destination_port;
-  // Destination channel ordinal within destination_port.
-  uint8_t destination_channel;
-  // This stream-switch output delivers payload to DMA, directly or through
-  // the shim demultiplexer. Packet mode removes its header at this edge.
-  bool dma_destination;
-} loom_aie2p_array_route_plan_t;
-
 // Packet resources owned by the completion endpoint on one used shim.
 // Both egress DMA engines on the shim share this exact-match route. Circuit
 // data routes use separate stream ports and do not consume packet resources.
@@ -410,20 +393,6 @@ typedef struct loom_aie2p_array_completion_route_t {
   uint8_t rule_slot;
 } loom_aie2p_array_completion_route_t;
 
-enum {
-  // Memory-tile DMA exposes four dimensions; compute and shim DMA expose three.
-  LOOM_AIE2P_ARRAY_BINDING_DMA_DIMENSION_CAPACITY = 4,
-};
-
-// One innermost-first DMA address dimension.
-typedef struct loom_aie2p_array_binding_dma_dimension_t {
-  // Actual address-generation step in family-native address units.
-  uint32_t step_size;
-  // Actual number of addresses visited before the next dimension advances, or
-  // zero for the outermost dimension.
-  uint32_t wrap;
-} loom_aie2p_array_binding_dma_dimension_t;
-
 // Runtime patch record connecting an ABI binding to one shim DMA program.
 typedef struct loom_aie2p_array_binding_plan_t {
   // Index of the logical binding represented by this patch.
@@ -438,20 +407,8 @@ typedef struct loom_aie2p_array_binding_plan_t {
   uint32_t partition_lane_count;
   // Exact completion route row, or UINT32_MAX for an ingress binding.
   uint32_t completion_route_index;
-  // Byte offset added to the runtime binding base address.
-  uint64_t binding_byte_offset;
-  // Physical byte span reachable from binding_byte_offset. Transfer planning
-  // proves that the offset plus this span fits the shim DMA address space.
-  uint64_t binding_span_byte_length;
-  // Number of bytes transferred by each shim DMA task execution.
-  uint32_t transfer_byte_length;
-  // Actual number of executions requested by the queued shim DMA task.
-  uint16_t task_repeat_count;
-  // Number of populated multidimensional address-generator rows.
-  uint8_t dma_dimension_count;
-  // Innermost-first multidimensional address-generator rows.
-  loom_aie2p_array_binding_dma_dimension_t
-      dma_dimensions[LOOM_AIE2P_ARRAY_BINDING_DMA_DIMENSION_CAPACITY];
+  // Selected DMA geometry and reachable binding range.
+  loom_xdna_array_binding_transfer_t transfer;
 } loom_aie2p_array_binding_plan_t;
 
 // Complete arena-owned logical topology and deterministic NPU2 physical plan.
@@ -476,6 +433,8 @@ typedef struct loom_aie2p_array_plan_t {
   iree_host_size_t binding_count;
   // Dense external ABI cardinality, including unused binding slots.
   uint32_t binding_slot_count;
+  // Number of worker-local locks granting finite source invocations.
+  uint32_t source_lock_count;
   // Resident workers in source order.
   const loom_aie2p_array_worker_t* workers;
   // Number of resident workers.
@@ -520,16 +479,16 @@ typedef struct loom_aie2p_array_plan_t {
   const loom_aie2p_array_channel_slot_t* channel_slots;
   // Number of logical channel slots.
   iree_host_size_t channel_slot_count;
-  // Hardware lock allocations.
+  // Hardware locks allocated to channel rings.
   const loom_aie2p_array_lock_plan_t* locks;
-  // Number of hardware lock allocations.
+  // Number of channel locks, excluding worker-local source locks.
   iree_host_size_t lock_count;
   // Compute and shim DMA channel allocations.
   const loom_aie2p_array_dma_plan_t* dma_channels;
   // Number of DMA channel allocations.
   iree_host_size_t dma_channel_count;
   // Programmed stream route connections.
-  const loom_aie2p_array_route_plan_t* routes;
+  const loom_xdna_array_route_plan_t* routes;
   // Number of stream route connections.
   iree_host_size_t route_count;
   // Completion packet resources, once per shim with an egress binding.
@@ -554,8 +513,8 @@ typedef struct loom_aie2p_array_plan_t {
 // Every worker entry must resolve through |program_sources|, which must outlive
 // plan materialization. The planner maps external binding channels through shim
 // DMA and compute endpoints whose storage and locks are visible to the worker.
-// The worker tile is
-// preferred, with adjacent compute tiles providing additional physical DMA
+// The plan borrows |family| with the available partition bounds. The worker
+// tile is preferred, with adjacent compute tiles providing additional DMA
 // channels without changing the logical port topology. Vertically adjacent
 // workers communicate through neighbor-visible memory; all other worker
 // channels use compute DMA and the stream network.
@@ -568,6 +527,7 @@ typedef struct loom_aie2p_array_plan_t {
 // failures.
 iree_status_t loom_aie2p_array_plan_build(
     const loom_module_t* module, const loom_op_t* function_op,
+    const loom_xdna_array_family_t* family,
     loom_aie2p_program_source_table_t* program_sources,
     iree_diagnostic_emitter_t diagnostic_emitter, iree_arena_allocator_t* arena,
     loom_aie2p_array_plan_t* out_plan, bool* out_valid);

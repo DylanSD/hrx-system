@@ -123,7 +123,7 @@ static void loom_aie2p_array_report_query_tile_usage(
     const loom_aie2p_linked_tile_t* linked,
     loom_aie2p_array_report_tile_usage_t* out_usage) {
   *out_usage = (loom_aie2p_array_report_tile_usage_t){0};
-  uint32_t high_water = memory->local_base;
+  uint32_t high_water = 0;
   for (iree_host_size_t i = 0; i < linked->assembly.section_count; ++i) {
     const loom_aie2p_linked_section_placement_t* placement =
         &linked->section_placements[i];
@@ -151,12 +151,12 @@ static void loom_aie2p_array_report_query_tile_usage(
         /*range_byte_count=*/0, &out_usage->channel_storage_byte_count,
         /*range_overlap_byte_count=*/NULL, &high_water);
   }
-  out_usage->local_memory_byte_count = high_water - memory->local_base;
+  out_usage->local_memory_byte_count = high_water;
 
   const uint32_t bank_byte_count =
       memory->bank_count != 0 ? memory->local_capacity / memory->bank_count : 0;
   for (uint8_t bank = 0; bank < memory->bank_count; ++bank) {
-    const uint32_t bank_offset = memory->local_base + bank * bank_byte_count;
+    const uint32_t bank_offset = bank * bank_byte_count;
     uint32_t occupied_byte_count = 0;
     for (iree_host_size_t i = 0; i < linked->assembly.section_count; ++i) {
       const loom_aie2p_linked_section_placement_t* placement =
@@ -354,12 +354,12 @@ static void loom_aie2p_array_report_channel_transfer(
         .binding_ordinal = plan->bindings[binding_plan->binding_index].ordinal,
         .partition_lane = binding_plan->partition_lane,
         .partition_lane_count = binding_plan->partition_lane_count,
-        .binding_byte_offset = binding_plan->binding_byte_offset,
-        .binding_span_byte_count = binding_plan->binding_span_byte_length,
-        .task_byte_count = binding_plan->transfer_byte_length,
-        .task_repeat_count = binding_plan->task_repeat_count,
-        .activation_byte_count = (uint64_t)binding_plan->transfer_byte_length *
-                                 binding_plan->task_repeat_count,
+        .binding_byte_offset = binding_plan->transfer.byte_offset,
+        .binding_span_byte_count = binding_plan->transfer.span_byte_length,
+        .task_byte_count = binding_plan->transfer.byte_length,
+        .task_repeat_count = binding_plan->transfer.task_repeat_count,
+        .activation_byte_count = (uint64_t)binding_plan->transfer.byte_length *
+                                 binding_plan->transfer.task_repeat_count,
     };
     return;
   }
@@ -430,8 +430,8 @@ iree_status_t loom_aie2p_array_report_record(
   }
   for (iree_host_size_t i = 0; i < plan->binding_plan_count; ++i) {
     summary.external_dma_byte_count +=
-        (uint64_t)plan->binding_plans[i].transfer_byte_length *
-        plan->binding_plans[i].task_repeat_count;
+        (uint64_t)plan->binding_plans[i].transfer.byte_length *
+        plan->binding_plans[i].transfer.task_repeat_count;
   }
 
   bool has_code_headroom = false;

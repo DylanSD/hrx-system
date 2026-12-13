@@ -1,0 +1,521 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/target/arch/amd/xdna/aie4/lower.h"
+
+#include "loom/ops/low/ops.h"
+#include "loom/ops/scalar/ops.h"
+#include "loom/ops/vector/ops.h"
+#include "loom/target/arch/amd/xdna/aie/interleave.h"
+#include "loom/target/arch/amd/xdna/aie/matrix.h"
+#include "loom/target/arch/amd/xdna/aie/register_op.h"
+#include "loom/target/arch/amd/xdna/aie/vector_memory.h"
+#include "loom/target/arch/amd/xdna/aie4/core_contract.h"
+#include "loom/target/arch/amd/xdna/aie4/core_contract_lower_rules.h"
+#include "loom/target/arch/amd/xdna/aie4/core_descriptors.h"
+#include "loom/target/arch/amd/xdna/aie4/core_index.inl"
+#include "loom/target/arch/amd/xdna/aie4/vector_transfer.h"
+#include "loom/target/arch/amd/xdna/error_catalog.h"
+#include "loom/target/registers.h"
+#include "loom/transforms/scalar/multiply_add.h"
+#include "loom/transforms/vector/target_legalization.h"
+
+// Controlled VADD takes one accumulator half and one vector. Its signed
+// word mode uses crVecSat=1 to include INT32_MIN in the saturation range.
+// The three-register VADD always wraps.
+static iree_status_t loom_aie4_emit_saturating_add(
+    loom_low_lower_context_t* context, loom_location_id_t location,
+    loom_value_id_t product, loom_value_id_t init, loom_type_t result_type,
+    loom_value_id_t* out_result) {
+  loom_value_id_t mode, control;
+  IREE_RETURN_IF_ERROR(loom_aie_emit_control(
+      context, location, AIE4_CORE_DESCRIPTOR_REF_CORE_MOV_VECSAT,
+      AIE4_CORE_REG_CLASS_ID_AIE4_VECSAT, 1, &mode));
+  // Signed X and VMAC 16x16 B-mode select 32 signed word additions.
+  const uint16_t add_control = (1u << 9) | (1u << 3);
+  IREE_RETURN_IF_ERROR(loom_aie_emit_control(
+      context, location, AIE4_CORE_DESCRIPTOR_REF_CORE_MOV_RV8,
+      AIE4_CORE_REG_CLASS_ID_AIE4_RV8, add_control, &control));
+  loom_type_t vector_type, half_type;
+  IREE_RETURN_IF_ERROR(loom_low_lower_make_register_type(
+      context, AIE4_CORE_REG_CLASS_ID_AIE4_X, 2, &vector_type));
+  IREE_RETURN_IF_ERROR(loom_low_lower_make_register_type(
+      context, AIE4_CORE_REG_CLASS_ID_AIE4_CM, 1, &half_type));
+  static const uint32_t kMoves[2] = {
+      AIE4_CORE_DESCRIPTOR_REF_CORE_VMOV_DM_LOW,
+      AIE4_CORE_DESCRIPTOR_REF_CORE_VMOV_DM_HIGH};
+  static const uint32_t kAdds[2] = {AIE4_CORE_DESCRIPTOR_REF_CORE_VADD_DM_LOW,
+                                    AIE4_CORE_DESCRIPTOR_REF_CORE_VADD_DM_HIGH};
+  // Products can issue well ahead of a dependent sum. Keep them in the
+  // larger accumulator bank and use the vector pair for the live addend.
+  loom_value_id_t halves[2];
+  for (uint32_t i = 0; i < IREE_ARRAYSIZE(halves); ++i) {
+    loom_value_id_t addend, sum;
+    IREE_RETURN_IF_ERROR(loom_aie_emit_register_op(
+        context, location, kMoves[i], &init, 1, vector_type, &addend));
+    const loom_value_id_t args[] = {product, addend, control, mode};
+    IREE_RETURN_IF_ERROR(loom_aie_emit_register_op(context, location, kAdds[i],
+                                                   args, IREE_ARRAYSIZE(args),
+                                                   vector_type, &sum));
+    IREE_RETURN_IF_ERROR(loom_aie_emit_register_op(
+        context, location, AIE4_CORE_DESCRIPTOR_REF_CORE_VMOV_Y, &sum, 1,
+        half_type, &halves[i]));
+  }
+  loom_op_t* concat;
+  IREE_RETURN_IF_ERROR(loom_low_concat_build(
+      loom_low_lower_context_builder(context), halves, IREE_ARRAYSIZE(halves),
+      result_type, location, &concat));
+  *out_result = loom_low_concat_result(concat);
+  return iree_ok_status();
+}
+
+static const loom_aie_matrix_assignment_t kBankBroadcast[] = {
+    {AIE4_CORE_DESCRIPTOR_REF_CORE_BROADCAST_ZA,
+     AIE4_CORE_REG_CLASS_ID_AIE4_ZA},
+    {AIE4_CORE_DESCRIPTOR_REF_CORE_ACTIVATE_ZB, AIE4_CORE_REG_CLASS_ID_AIE4_ZB},
+};
+
+// All integer modes share an opcode. The control word selects the element
+// width, signedness of each input and whether to read the accumulator.
+#define LOOM_AIE4_INTEGER_PRODUCT \
+  {AIE4_CORE_DESCRIPTOR_REF_CORE_MMUL_I, AIE4_CORE_DESCRIPTOR_REF_CORE_MMAC_I}
+static const loom_aie_matrix_rules_t kMatrix = {
+    .constant = AIE4_CORE_DESCRIPTOR_REF_CORE_MOV_RV8,
+    .control_class = AIE4_CORE_REG_CLASS_ID_AIE4_RV8,
+    .accumulator_class = AIE4_CORE_REG_CLASS_ID_AIE4_CM,
+    .accumulator_units = 2,
+    .bank_broadcast = kBankBroadcast,
+    .emit_saturating_add = loom_aie4_emit_saturating_add,
+    .operations =
+        {
+            [LOOM_AIE_MATRIX_NUMERIC_SS] = LOOM_AIE4_INTEGER_PRODUCT,
+            [LOOM_AIE_MATRIX_NUMERIC_US] = LOOM_AIE4_INTEGER_PRODUCT,
+            [LOOM_AIE_MATRIX_NUMERIC_SU] = LOOM_AIE4_INTEGER_PRODUCT,
+            [LOOM_AIE_MATRIX_NUMERIC_UU] = LOOM_AIE4_INTEGER_PRODUCT,
+            [LOOM_AIE_MATRIX_NUMERIC_BFP] = {UINT32_MAX, UINT32_MAX},
+        },
+};
+#undef LOOM_AIE4_INTEGER_PRODUCT
+
+static bool loom_aie4_is_matrix_accumulator(loom_scalar_type_t element,
+                                            uint64_t lanes) {
+  return element == LOOM_SCALAR_TYPE_I32 && lanes == 64;
+}
+
+static uint16_t loom_aie4_vector_class(loom_type_t type, uint16_t* out_units) {
+  uint64_t lanes = 0;
+  if (!loom_type_is_vector(type) ||
+      !loom_type_static_element_count(type, &lanes) || !lanes) {
+    return UINT16_MAX;
+  }
+  const loom_scalar_type_t element = loom_type_element_type(type);
+  if (element == LOOM_SCALAR_TYPE_I1 && lanes <= 128) {
+    // One scalar word through 32 lanes, two through 64, then a vector mask.
+    if (lanes > 32 && lanes <= 64) {
+      *out_units = 2;
+      return AIE4_CORE_REG_CLASS_ID_AIE4_R;
+    }
+    *out_units = 1;
+    return lanes <= 32 ? AIE4_CORE_REG_CLASS_ID_AIE4_RCMP
+                       : AIE4_CORE_REG_CLASS_ID_AIE4_X;
+  }
+  if (loom_aie4_is_matrix_accumulator(element, lanes)) {
+    *out_units = kMatrix.accumulator_units;
+    return kMatrix.accumulator_class;
+  }
+  if (lanes > 128 ||
+      !loom_scalar_type_set_contains(
+          LOOM_SCALAR_TYPE_SET_INTEGER_PAYLOAD | LOOM_SCALAR_TYPE_SET_FLOAT,
+          element)) {
+    return UINT16_MAX;
+  }
+  const uint32_t bits = (uint32_t)lanes * loom_scalar_type_bitwidth(element);
+  if (bits > 1024) {
+    return UINT16_MAX;
+  }
+  // Floating arithmetic reads and writes a Y register even when the source
+  // only observes its low lanes. Transfers touch exactly the source view.
+  *out_units = element == LOOM_SCALAR_TYPE_F32 || bits > 512 ? 2 : 1;
+  return AIE4_CORE_REG_CLASS_ID_AIE4_X;
+}
+
+static bool loom_aie4_vector_supported(
+    void* user_data, const loom_target_facts_t* target_facts,
+    const loom_module_t* module, const loom_value_fact_table_t* fact_table,
+    loom_value_id_t value_id, loom_type_t type) {
+  uint16_t units;
+  return loom_aie4_vector_class(type, &units) != UINT16_MAX;
+}
+
+// Every scalar payload that fits in R is also legal on a CFG edge.
+static bool loom_aie4_word_supported(void* user_data,
+                                     const loom_module_t* module,
+                                     loom_type_t type) {
+  return loom_type_is_scalar(type) &&
+         loom_scalar_type_set_contains(
+             LOOM_SCALAR_TYPE_SET_ADDRESS | LOOM_SCALAR_TYPE_SET_I1 |
+                 LOOM_SCALAR_TYPE_SET_INTEGER_PAYLOAD_LE32 |
+                 LOOM_SCALAR_TYPE_SET_FLOAT_LE16 | LOOM_SCALAR_TYPE_SET_F32,
+             loom_type_element_type(type));
+}
+
+static iree_status_t loom_aie4_map_type(void* user_data,
+                                        loom_low_lower_context_t* context,
+                                        const loom_op_t* source_op,
+                                        loom_type_t type,
+                                        loom_type_t* out_type) {
+  uint16_t units = 1;
+  uint16_t reg_class;
+  if (loom_type_is_buffer(type)) {
+    reg_class = AIE4_CORE_REG_CLASS_ID_AIE4_P;
+  } else if (loom_aie4_word_supported(
+                 user_data, loom_low_lower_context_module(context), type)) {
+    reg_class = AIE4_CORE_REG_CLASS_ID_AIE4_R;
+  } else {
+    reg_class = loom_aie4_vector_class(type, &units);
+  }
+  if (reg_class == UINT16_MAX) {
+    return loom_low_lower_emit_source_type_unsupported(context, source_op,
+                                                       IREE_SV("source"), type);
+  }
+  return loom_low_lower_make_register_type(context, reg_class, units, out_type);
+}
+
+static const loom_aie_interleave_rules_t kInterleave = {
+    .constant = AIE4_CORE_DESCRIPTOR_REF_CORE_MOV_RV8,
+    .control_class = AIE4_CORE_REG_CLASS_ID_AIE4_RV8,
+    .selectors = {{98, 82, 66, 50, 34, 18}, {28, 26, 24, 22, 20, 18}},
+};
+
+static bool loom_aie4_plan_interleave(
+    const loom_module_t* module, const loom_op_t* op,
+    loom_target_contract_vector_lane_projection_t projection,
+    loom_aie_interleave_plan_t* out_plan, uint16_t* out_units) {
+  const loom_type_t source = loom_target_contract_query_value_type(
+      projection, module, loom_op_const_operands(op)[0]);
+  const loom_type_t result = loom_target_contract_query_value_type(
+      projection, module, loom_op_const_results(op)[0]);
+  if (loom_aie4_vector_class(result, out_units) !=
+          AIE4_CORE_REG_CLASS_ID_AIE4_X ||
+      !loom_aie_plan_interleave(
+          &kInterleave, op, source, result,
+          loom_scalar_type_bitwidth(loom_type_element_type(source)), 2,
+          out_plan)) {
+    return false;
+  }
+  return out_plan->low_control != LOOM_AIE_INTERLEAVE_NO_SHUFFLE ||
+         out_plan->route.chunk_byte_count == LOOM_AIE_INTERLEAVE_PACKET_BYTES;
+}
+
+static iree_status_t loom_aie4_query_core_op(
+    void* user_data,
+    const loom_target_contract_query_environment_t* environment,
+    const loom_op_t* source_op,
+    loom_target_contract_query_result_t* out_result) {
+  if (loom_vector_load_isa(source_op) || loom_vector_store_isa(source_op)) {
+    return loom_aie4_query_vector_transfer(environment, source_op, out_result);
+  }
+  if (!loom_vector_interleave_isa(source_op) &&
+      !loom_vector_deinterleave_isa(source_op)) {
+    *out_result = loom_target_contract_query_result_empty();
+    return iree_ok_status();
+  }
+  loom_aie_interleave_plan_t plan;
+  uint16_t units;
+  *out_result = loom_target_contract_query_result_empty();
+  if (loom_aie4_plan_interleave(environment->module, source_op,
+                                environment->vector_lane_projection, &plan,
+                                &units)) {
+    out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_LEGAL;
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_aie4_emit_interleave(
+    loom_low_lower_context_t* context, const loom_op_t* op,
+    const loom_aie_interleave_plan_t* plan) {
+  loom_builder_t* builder = loom_low_lower_context_builder(context);
+  loom_type_t x_type;
+  IREE_RETURN_IF_ERROR(loom_low_lower_make_register_type(
+      context, AIE4_CORE_REG_CLASS_ID_AIE4_X, 1, &x_type));
+  const uint32_t source_packets = plan->route.source_packet_count;
+  loom_value_id_t inputs[2];
+  for (uint32_t i = 0; i < op->operand_count; ++i) {
+    const loom_value_id_t operand = loom_op_const_operands(op)[i];
+    const loom_value_id_t value = loom_low_lower_lookup_value(context, operand);
+    if (loom_low_register_type_unit_count(
+            loom_low_lower_value_binding_type(context, operand)) == 1) {
+      inputs[i] = value;
+      continue;
+    }
+    for (uint32_t j = 0; j < source_packets; ++j) {
+      loom_op_t* slice;
+      IREE_RETURN_IF_ERROR(loom_low_slice_build(builder, value, j, x_type,
+                                                op->location, &slice));
+      inputs[i * source_packets + j] = loom_low_slice_result(slice);
+    }
+  }
+
+  const loom_value_id_t* results = loom_op_const_results(op);
+  const loom_type_t result_type =
+      loom_low_lower_value_binding_type(context, results[0]);
+  const bool pair = plan->route.result_packet_count == 2;
+  const bool prefix =
+      !pair && loom_low_register_type_unit_count(result_type) == 2;
+  loom_value_id_t outputs[2];
+  if (plan->low_control != LOOM_AIE_INTERLEAVE_NO_SHUFFLE) {
+    const uint32_t shuffle = prefix
+                                 ? AIE4_CORE_DESCRIPTOR_REF_CORE_VSHUFFLE_Y_LOW
+                                 : AIE4_CORE_DESCRIPTOR_REF_CORE_VSHUFFLE_X;
+    IREE_RETURN_IF_ERROR(loom_aie_emit_interleave_shuffles(
+        context, op->location, &kInterleave, plan, shuffle,
+        prefix ? result_type : x_type, inputs, outputs));
+  } else {
+    // Whole X rows only change views. F32 streams reserve a Y prefix.
+    outputs[0] = inputs[0];
+    outputs[1] = inputs[1];
+    if (prefix) {
+      outputs[0] =
+          loom_low_lower_lookup_value(context, loom_op_const_operands(op)[0]);
+      IREE_RETURN_IF_ERROR(loom_aie_emit_register_op(
+          context, op->location, AIE4_CORE_DESCRIPTOR_REF_CORE_VMOV_Y_LOW,
+          &inputs[1], 1, result_type, &outputs[1]));
+    }
+  }
+  if (pair) {
+    loom_op_t* joined;
+    IREE_RETURN_IF_ERROR(loom_low_concat_build(builder, outputs, 2, result_type,
+                                               op->location, &joined));
+    outputs[0] = loom_low_concat_result(joined);
+  }
+  for (uint32_t i = 0; i < op->result_count; ++i) {
+    IREE_RETURN_IF_ERROR(
+        loom_low_lower_bind_value(context, results[i], outputs[i]));
+  }
+  return iree_ok_status();
+}
+
+enum {
+  LOOM_AIE4_PLAN_MATRIX = 0,
+  LOOM_AIE4_PLAN_INTERLEAVE,
+  LOOM_AIE4_PLAN_VECTOR_TRANSFER,
+};
+
+static iree_status_t loom_aie4_preselect(void* user_data,
+                                         loom_low_lower_context_t* context,
+                                         const loom_op_t* source_op,
+                                         loom_low_lower_plan_t* out_plan) {
+  *out_plan = loom_low_lower_plan_empty();
+  if (loom_vector_load_isa(source_op) || loom_vector_store_isa(source_op)) {
+    loom_aie4_select_vector_transfer(context, source_op,
+                                     LOOM_AIE4_PLAN_VECTOR_TRANSFER, out_plan);
+    if (!loom_low_lower_plan_is_empty(*out_plan) &&
+        loom_vector_load_isa(source_op)) {
+      const loom_value_id_t result = loom_vector_load_result(source_op);
+      loom_type_t type;
+      IREE_RETURN_IF_ERROR(loom_aie4_map_type(
+          user_data, context, source_op,
+          loom_module_value_type(loom_low_lower_context_module(context),
+                                 result),
+          &type));
+      return loom_low_lower_plan_value_type(context, result, type);
+    }
+    return iree_ok_status();
+  }
+  if (loom_vector_mma_isa(source_op)) {
+    return loom_aie_select_matrix_plan(&kMatrix, LOOM_AIE4_PLAN_MATRIX, context,
+                                       source_op, out_plan);
+  }
+  if (loom_vector_interleave_isa(source_op) ||
+      loom_vector_deinterleave_isa(source_op)) {
+    loom_aie_interleave_plan_t plan;
+    uint16_t units;
+    if (loom_aie4_plan_interleave(
+            loom_low_lower_context_module(context), source_op,
+            (loom_target_contract_vector_lane_projection_t){0}, &plan,
+            &units)) {
+      loom_aie_interleave_plan_t* retained;
+      IREE_RETURN_IF_ERROR(loom_low_lower_allocate_plan_data(
+          context, sizeof(*retained), (void**)&retained));
+      *retained = plan;
+      loom_type_t result_type;
+      IREE_RETURN_IF_ERROR(loom_low_lower_make_register_type(
+          context, AIE4_CORE_REG_CLASS_ID_AIE4_X, units, &result_type));
+      for (uint16_t i = 0; i < source_op->result_count; ++i) {
+        IREE_RETURN_IF_ERROR(loom_low_lower_plan_value_type(
+            context, loom_op_const_results(source_op)[i], result_type));
+      }
+      *out_plan = loom_low_lower_plan_make(LOOM_AIE4_PLAN_INTERLEAVE, retained);
+    }
+  }
+  return iree_ok_status();
+}
+
+static void loom_aie4_mark_demands(void* user_data,
+                                   loom_low_lower_context_t* context,
+                                   const loom_op_t* source_op,
+                                   loom_low_lower_plan_t plan) {
+  if (plan.id == LOOM_AIE4_PLAN_VECTOR_TRANSFER) {
+    loom_aie4_mark_vector_transfer(context, source_op, plan);
+    return;
+  }
+  if (plan.id == LOOM_AIE4_PLAN_INTERLEAVE) {
+    loom_low_lower_require_source_operands_storage(context, source_op);
+    return;
+  }
+  loom_aie_mark_matrix_plan_demands(context, source_op, plan);
+}
+
+static iree_status_t loom_aie4_describe_plan(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_op, loom_low_lower_plan_t plan, bool is_elided,
+    uint64_t execution_count_plus_one,
+    loom_low_lower_plan_report_t* out_report) {
+  if (plan.id == LOOM_AIE4_PLAN_VECTOR_TRANSFER) {
+    *out_report = (loom_low_lower_plan_report_t){
+        .plan_key = IREE_SV("memory.vector.cursor")};
+    return iree_ok_status();
+  }
+  if (plan.id == LOOM_AIE4_PLAN_INTERLEAVE) {
+    *out_report = (loom_low_lower_plan_report_t){
+        .plan_key = loom_aie_interleave_plan_key(plan.target_data, false),
+    };
+    return iree_ok_status();
+  }
+  loom_aie_describe_matrix_plan(context, source_op, plan, out_report);
+  return iree_ok_status();
+}
+
+static iree_status_t loom_aie4_emit_op(void* user_data,
+                                       loom_low_lower_context_t* context,
+                                       const loom_op_t* source_op,
+                                       loom_low_lower_plan_t plan) {
+  if (plan.id == LOOM_AIE4_PLAN_VECTOR_TRANSFER) {
+    return loom_aie4_emit_vector_transfer(context, source_op, plan);
+  }
+  if (plan.id == LOOM_AIE4_PLAN_INTERLEAVE) {
+    return loom_aie4_emit_interleave(context, source_op, plan.target_data);
+  }
+  return loom_aie_emit_matrix_plan(context, source_op, plan);
+}
+
+static const loom_low_lower_function_storage_mapping_t kStorage[] = {
+    {LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE, LOOM_STORAGE_SPACE_PRIVATE,
+     AIE4_CORE_REG_CLASS_ID_AIE4_P},
+    {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
+     AIE4_CORE_REG_CLASS_ID_AIE4_P},
+    {LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE, LOOM_STORAGE_SPACE_PRIVATE,
+     AIE4_CORE_REG_CLASS_ID_AIE4_P,
+     LOOM_LOW_LOWER_FUNCTION_STORAGE_SOURCE_SCALAR_VIEW},
+    {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
+     AIE4_CORE_REG_CLASS_ID_AIE4_P,
+     LOOM_LOW_LOWER_FUNCTION_STORAGE_SOURCE_SCALAR_VIEW},
+};
+
+// The matrix contract owns both halves of a CM transfer, including the
+// displacement range of the second half. Keep the two transfers together.
+static bool loom_aie4_match_vector_memory(
+    const loom_target_legalizer_entry_t* entry,
+    const loom_target_legalization_context_t* context, const loom_op_t* op) {
+  const loom_type_t type = loom_module_value_type(
+      context->module, entry->root_kind == LOOM_OP_VECTOR_STORE
+                           ? loom_vector_store_value(op)
+                           : loom_vector_load_result(op));
+  return loom_type_rank(type) != 1 ||
+         !loom_aie4_is_matrix_accumulator(
+             loom_type_element_type(type),
+             loom_type_dim_static_size_at(type, 0));
+}
+
+// Four FP8 lanes fit with one division per lane. Binary16 carries a partial
+// remainder into a second division, so only two lanes fit unrolled. Longer
+// vectors keep their packed inputs in X and reuse the R31 divider in a loop.
+static iree_status_t loom_aie4_legalize_narrow_remainder(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  const loom_type_t type =
+      loom_module_value_type(context->module, loom_op_results(op)[0]);
+  const uint32_t max_unrolled_lanes =
+      loom_type_element_type(type) == LOOM_SCALAR_TYPE_F16 ? 2 : 4;
+  return loom_vector_legalize_bounded_lanes(max_unrolled_lanes, context, op,
+                                            out_result);
+}
+
+static const loom_target_legalizer_rule_t kCoreRules[] = {
+    {.root_kind = LOOM_OP_VECTOR_REMF,
+     .first_operand_element_types =
+         LOOM_SCALAR_TYPE_SET_8BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F16,
+     .legalize = loom_aie4_legalize_narrow_remainder},
+    {.flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REWRITE_LEGAL,
+     .root_kind = LOOM_OP_SCALAR_MULI,
+     .first_operand_element_types = LOOM_SCALAR_TYPE_SET_INTEGER_PAYLOAD_LE32,
+     .legalize = loom_scalar_fuse_multiply_add},
+    {.root_kind = LOOM_OP_VECTOR_LOAD,
+     .match = loom_aie4_match_vector_memory,
+     .legalize = loom_aie_legalize_vector_memory},
+    {.flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REWRITE_LEGAL,
+     .root_kind = LOOM_OP_VECTOR_STORE,
+     .match = loom_aie4_match_vector_memory,
+     .legalize = loom_aie_legalize_vector_memory},
+};
+const loom_target_legalizer_provider_t loom_aie4_core_legalizer = {
+    .name = IREE_SVL("aie4"),
+    .scope = {.descriptor_set_stable_id = AIE4_CORE_DESCRIPTOR_SET_ID},
+    .strategy = LOOM_TARGET_LEGALIZER_STRATEGY_TARGET,
+    .rules = kCoreRules,
+    .rule_count = IREE_ARRAYSIZE(kCoreRules),
+};
+
+// Transfers range from 128 bits through a pair of X registers. Projected
+// contracts choose the lane count that fits every edge of a computation.
+static const uint16_t kPacketBitCounts[] = {128, 256, 512, 1024};
+static const uint16_t kPacketLaneCounts[] = {128, 64, 32, 16, 8, 4, 2};
+static const loom_target_vector_packet_policy_t kPacketPolicy = {
+    .native_bit_counts = kPacketBitCounts,
+    .native_lane_counts = kPacketLaneCounts,
+    .native_bit_count_count = IREE_ARRAYSIZE(kPacketBitCounts),
+    .native_lane_count_count = IREE_ARRAYSIZE(kPacketLaneCounts),
+    .index_bit_count = 32,
+    .offset_bit_count = 32,
+    .flags = LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_MEMORY_ROOT_COMPONENTS |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_NO_PRIVATE_STAGING |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_REPLAY_REQUIRES_CONTRACT,
+};
+
+static const loom_low_lower_policy_t kCore = {
+    .vector_packet_policy = &kPacketPolicy,
+    .function_storage = {kStorage, IREE_ARRAYSIZE(kStorage)},
+    .name = IREE_SVL("amd-xdna-aie4-core-low-lower"),
+    .error_catalog = &loom_xdna_error_catalog,
+    .source_type_supported = {.fn = loom_aie4_word_supported},
+    .source_vector_carrier_supported = {.fn = loom_aie4_vector_supported},
+    .map_type = {.fn = loom_aie4_map_type},
+    .contract = LOOM_AIE4_CORE_CONTRACT,
+    .query_op_contract = {.fn = loom_aie4_query_core_op,
+                          .first_op_kind = LOOM_OP_VECTOR_INTERLEAVE,
+                          .op_kind_count = LOOM_OP_VECTOR_STORE -
+                                           LOOM_OP_VECTOR_INTERLEAVE + 1},
+    .descriptor_matrix =
+        {
+            .options = loom_aie_descriptor_matrix_options,
+            .query = loom_aie_descriptor_matrix_query,
+            .user_data = (void*)&kMatrix,
+        },
+    .preselect_op = {.fn = loom_aie4_preselect},
+    .mark_plan_storage_demands = {.fn = loom_aie4_mark_demands},
+    .describe_plan = {.fn = loom_aie4_describe_plan},
+    .emit_op = {.fn = loom_aie4_emit_op},
+};
+
+void loom_aie4_low_lower_policy_registry_initialize(
+    loom_low_lower_policy_registry_t* out_registry) {
+  static const loom_low_lower_policy_registry_entry_t kEntries[] = {
+      {.contract_set_stable_id = AIE4_CORE_DESCRIPTOR_SET_ID, .policy = &kCore},
+  };
+  loom_low_lower_policy_registry_initialize_from_entries(
+      kEntries, IREE_ARRAYSIZE(kEntries), out_registry);
+}

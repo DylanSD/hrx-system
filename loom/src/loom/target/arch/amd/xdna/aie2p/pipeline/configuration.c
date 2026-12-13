@@ -4,7 +4,6 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#include "loom/codegen/low/launch_config_program.h"
 #include "loom/ir/intern_table.h"
 #include "loom/ir/structural_hash.h"
 #include "loom/ops/channel/ops.h"
@@ -17,6 +16,7 @@
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/refill.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/sharing.h"
 #include "loom/target/arch/amd/xdna/aie2p/records/target_records.h"
+#include "loom/target/arch/amd/xdna/array/invocation.h"
 #include "loom/target/arch/amd/xdna/array/registers.h"
 #include "loom/target/facts_builder.h"
 #include "loom/target/function_version.h"
@@ -121,7 +121,8 @@ static iree_status_t loom_aie2p_native_config_op(
 
 static iree_status_t loom_aie2p_native_config_function(
     loom_aie2p_native_configuration_t* config, loom_symbol_ref_t symbol,
-    uint8_t visibility, uint8_t retain, loom_location_id_t location,
+    uint8_t visibility, uint8_t retain, bool has_requirements,
+    loom_parameterized_attr_array_t requirements, loom_location_id_t location,
     loom_op_t** out_function) {
   loom_intern_table_clear(&config->constants);
   loom_builder_set_block(&config->builder,
@@ -131,12 +132,13 @@ static iree_status_t loom_aie2p_native_config_function(
       LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_TARGET |
           (visibility ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_VISIBILITY : 0) |
           (retain ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_RETAIN : 0) |
+          (has_requirements ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_REQUIRES : 0) |
           (visibility || retain ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_ABI : 0),
       visibility, retain, 0, 0, 0, 0, 0, 0, config->contract, config->target,
       LOOM_TARGET_ABI_ARRAY_PROGRAM, loom_named_attr_slice_empty(),
       loom_named_attr_slice_empty(), LOOM_STRING_ID_INVALID,
-      loom_named_attr_slice_empty(), symbol, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-      location, out_function);
+      loom_named_attr_slice_empty(), symbol, NULL, 0, NULL, 0, NULL, 0,
+      requirements, NULL, 0, location, out_function);
 }
 
 static iree_status_t loom_aie2p_native_config_register(
@@ -240,8 +242,8 @@ static iree_status_t loom_aie2p_native_config_routes(
     }
   }
   for (iree_host_size_t i = 0; i < plan->routing.route_count; ++i) {
-    const loom_aie2p_array_route_plan_t* edge = &plan->routing.routes[i];
-    if (edge->switch_kind != LOOM_AIE2P_ARRAY_SWITCH_KIND_SHIM_MUX) {
+    const loom_xdna_array_route_plan_t* edge = &plan->routing.routes[i];
+    if (edge->switch_kind != LOOM_XDNA_ARRAY_SWITCH_KIND_SHIM_MUX) {
       continue;
     }
     const loom_xdna_register_field_id_t field =
@@ -570,14 +572,12 @@ static iree_status_t loom_aie2p_native_config_bindings(
             NULL, 0, LOOM_LOCATION_UNKNOWN, &op));
         loom_value_id_t operands[] = {LOOM_VALUE_ID_INVALID,
                                       loom_op_results(op)[0], range[1]};
-        const uint64_t tile_address = (uint64_t)worker->tile->coordinate.column
-                                          << context->family->column_shift |
-                                      (uint64_t)worker->tile->coordinate.row
-                                          << context->family->row_shift;
         IREE_RETURN_IF_ERROR(loom_aie2p_native_config_constant(
             config,
-            tile_address + worker->tile->facts->memory.local_base +
-                relocation->storage_offset,
+            loom_xdna_array_tile_address(
+                context->family, worker->tile->coordinate,
+                worker->tile->facts->memory.data_configuration_offset +
+                    relocation->storage_offset),
             &operands[0]));
         IREE_RETURN_IF_ERROR(loom_low_build_resolved_descriptor_op(
             &config->builder, config->descriptors,
@@ -642,6 +642,32 @@ static iree_status_t loom_aie2p_native_config_bindings(
   return iree_ok_status();
 }
 
+// A software-issued task supplies a descriptor head. Autonomous endpoints
+// retain the entire sequence of native task words, including repeat counts.
+static iree_status_t loom_aie2p_native_config_queue_sequence(
+    loom_aie2p_native_configuration_t* config,
+    const loom_aie2p_native_tile_t* tile, uint16_t engine,
+    loom_xdna_register_field_id_t queue,
+    const loom_aie2p_native_dma_sequence_t* sequence) {
+  const uint64_t address = loom_xdna_register_field_address(
+      config->context->family, queue, tile->coordinate, &engine);
+  const uint8_t count = sequence->task_count ? sequence->task_count : 1;
+  for (uint8_t i = 0; i < count; ++i) {
+    uint32_t word = sequence->task_count ? sequence->tasks[i]
+                                         : loom_xdna_register_field_encode(
+                                               queue, sequence->descriptor);
+    if (i + 1 == count &&
+        queue ==
+            LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_S2MM_TASK_QUEUE_START_BD_ID) {
+      word |= loom_xdna_register_field_encode(
+          LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_S2MM_TASK_QUEUE_ENABLE_TOKEN_ISSUE,
+          1);
+    }
+    IREE_RETURN_IF_ERROR(loom_aie2p_native_config_write(config, address, word));
+  }
+  return iree_ok_status();
+}
+
 static iree_status_t loom_aie2p_native_config_submit(
     loom_aie2p_native_configuration_t* config,
     const loom_aie2p_native_transfer_task_t* task) {
@@ -652,72 +678,41 @@ static iree_status_t loom_aie2p_native_config_submit(
       path->ingress
           ? LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_MM2S_TASK_QUEUE_START_BD_ID
           : LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_S2MM_TASK_QUEUE_START_BD_ID;
-  uint32_t local_task = loom_xdna_register_field_encode(
-      local_queue, task->local_descriptor->sequence.descriptor);
-  uint32_t shim_task = loom_xdna_register_field_encode(
-      shim_queue, task->shim_descriptor->sequence.descriptor);
-  if (!path->ingress) {
-    shim_task |= loom_xdna_register_field_encode(
-        LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_S2MM_TASK_QUEUE_ENABLE_TOKEN_ISSUE,
-        1);
-  }
-  const uint16_t local_engine = path->local_engine;
-  const uint16_t shim_engine = path->shim_engine;
-  const uint64_t local_address =
-      loom_xdna_register_field_address(config->context->family, local_queue,
-                                       path->local->coordinate, &local_engine);
-  const uint64_t shim_address =
-      loom_xdna_register_field_address(config->context->family, shim_queue,
-                                       path->shim->coordinate, &shim_engine);
   // Enqueue the receiver before the sender, as in core-issued movement.
-  IREE_RETURN_IF_ERROR(loom_aie2p_native_config_write(
-      config, path->ingress ? local_address : shim_address,
-      path->ingress ? local_task : shim_task));
-  return loom_aie2p_native_config_write(
-      config, path->ingress ? shim_address : local_address,
-      path->ingress ? shim_task : local_task);
-}
-
-static iree_status_t loom_aie2p_native_config_queue_sequence(
-    loom_aie2p_native_configuration_t* config, uint64_t address,
-    const loom_aie2p_native_dma_sequence_t* sequence) {
-  for (uint8_t i = 0; i < sequence->task_count; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_aie2p_native_config_write(config, address, sequence->tasks[i]));
+  for (unsigned endpoint = 0; endpoint < 2; ++endpoint) {
+    const bool shim = (endpoint != 0) == path->ingress;
+    IREE_RETURN_IF_ERROR(loom_aie2p_native_config_queue_sequence(
+        config, shim ? path->shim : path->local,
+        shim ? path->shim_engine : path->local_engine,
+        shim ? shim_queue : local_queue,
+        shim ? &task->shim_descriptor->sequence
+             : &task->local_descriptor->sequence));
   }
   return iree_ok_status();
 }
 
-static iree_status_t loom_aie2p_native_config_submit_ingress(
+static iree_status_t loom_aie2p_native_config_wait_output(
     loom_aie2p_native_configuration_t* config,
-    const loom_aie2p_native_transfer_task_t* task) {
-  const loom_aie2p_native_dma_path_t* path = task->path;
-  const uint16_t local_engine = path->local_engine;
-  const uint64_t local_address = loom_xdna_register_field_address(
-      config->context->family, path->local->memory_layout->directions[1].start,
-      path->local->coordinate, &local_engine);
-  const uint16_t shim_engine = path->shim_engine;
-  const uint64_t shim_address = loom_xdna_register_field_address(
-      config->context->family,
-      LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_MM2S_TASK_QUEUE_START_BD_ID,
-      path->shim->coordinate, &shim_engine);
-  IREE_RETURN_IF_ERROR(loom_aie2p_native_config_queue_sequence(
-      config, local_address, &task->local_descriptor->sequence));
-  return loom_aie2p_native_config_queue_sequence(
-      config, shim_address, &task->shim_descriptor->sequence);
+    const loom_aie2p_native_dma_path_t* path) {
+  const uint64_t values[] = {path->shim->coordinate.column,
+                             path->shim->coordinate.row,
+                             LOOM_XDNA_DMA_DIRECTION_STREAM_TO_MEMORY,
+                             path->shim_engine,
+                             1,
+                             1};
+  return loom_aie2p_native_config_op(
+      config, AIE2P_CONFIGURATION_DESCRIPTOR_REF_CONFIGURATION_DMA_WAIT, values,
+      IREE_ARRAYSIZE(values), loom_named_attr_slice_empty());
 }
 
 static iree_status_t loom_aie2p_native_config_submit_distribution_endpoint(
     loom_aie2p_native_configuration_t* config,
     const loom_aie2p_native_distribution_endpoint_t* endpoint,
     loom_xdna_dma_direction_t direction) {
-  const loom_xdna_register_field_id_t queue =
-      endpoint->tile->memory_layout->directions[direction - 1].start;
-  const uint16_t engine = endpoint->engine;
-  const uint64_t address = loom_xdna_register_field_address(
-      config->context->family, queue, endpoint->tile->coordinate, &engine);
-  return loom_aie2p_native_config_queue_sequence(config, address,
-                                                 &endpoint->sequence);
+  return loom_aie2p_native_config_queue_sequence(
+      config, endpoint->tile, endpoint->engine,
+      endpoint->tile->memory_layout->directions[direction - 1].start,
+      &endpoint->sequence);
 }
 
 static iree_status_t loom_aie2p_native_config_submit_distribution(
@@ -738,9 +733,11 @@ static iree_status_t loom_aie2p_native_config_wait_queue(
     const loom_aie2p_native_tile_t* tile, uint16_t engine,
     loom_xdna_dma_direction_t direction) {
   const loom_aie2p_native_queue_status_t status =
-      loom_aie2p_native_queue_status(config->context->family, tile->coordinate,
-                                     tile->memory_layout, engine, direction);
-  const uint64_t values[] = {status.address, status.pending_mask, 0};
+      loom_aie2p_native_queue_status(tile->memory_layout, engine, direction);
+  const uint64_t values[] = {
+      loom_xdna_array_tile_address(config->context->family, tile->coordinate,
+                                   status.offset),
+      status.pending_mask, 0};
   return loom_aie2p_native_config_op(
       config, AIE2P_CONFIGURATION_DESCRIPTOR_REF_CONFIGURATION_WAIT_MASK32,
       values, IREE_ARRAYSIZE(values), loom_named_attr_slice_empty());
@@ -825,16 +822,8 @@ static iree_status_t loom_aie2p_native_config_communicate(
                   config, path->local->coordinate, arrival->lock, 0));
             }
           } else {
-            const uint64_t values[] = {path->shim->coordinate.column,
-                                       path->shim->coordinate.row,
-                                       LOOM_XDNA_DMA_DIRECTION_STREAM_TO_MEMORY,
-                                       path->shim_engine,
-                                       1,
-                                       1};
-            IREE_RETURN_IF_ERROR(loom_aie2p_native_config_op(
-                config,
-                AIE2P_CONFIGURATION_DESCRIPTOR_REF_CONFIGURATION_DMA_WAIT,
-                values, IREE_ARRAYSIZE(values), loom_named_attr_slice_empty()));
+            IREE_RETURN_IF_ERROR(
+                loom_aie2p_native_config_wait_output(config, path));
           }
           complete = complete->next;
         }
@@ -884,8 +873,13 @@ static iree_status_t loom_aie2p_native_config_communicate(
         if (channel->grant && action->lock == channel->free_lock &&
             action->expected < 0 &&
             action != channel->configuration_returns.last) {
-          IREE_RETURN_IF_ERROR(loom_aie2p_native_config_write(
-              config, channel->grant->address, channel->grant->task));
+          const loom_aie2p_native_grant_t* grant = channel->grant;
+          const uint64_t address = loom_xdna_array_tile_address(
+              config->context->family,
+              grant->distribution->sender.tile->coordinate,
+              grant->queue_offset);
+          IREE_RETURN_IF_ERROR(
+              loom_aie2p_native_config_write(config, address, grant->task));
         }
         break;
       }
@@ -942,25 +936,12 @@ iree_status_t loom_aie2p_native_emit_configuration(
   const loom_symbol_ref_t entry_symbol =
       loom_func_like_callee(realization->function);
   const loom_location_id_t location = realization->function.op->location;
-  loom_kernel_launch_config_program_t* launch_program =
-      loom_kernel_launch_config_program_from_pass(context->pass);
-  if (launch_program) {
-    // One invocation owns the entire spatial array. Tile storage and worker
-    // distribution are in the executable, not HAL workgroup-local storage.
-    const loom_kernel_launch_config_t launch_config = {
-        .workgroup_count = {1, 1, 1},
-        .workgroup_size = {1, 1, 1},
-        .workgroup_cluster_size = {1, 1, 1},
-        .subgroup_size = 1,
-        .workgroup_storage_bytes = 0,
-    };
-    IREE_RETURN_IF_ERROR(loom_kernel_launch_config_program_capture_static(
-        launch_program,
-        loom_string_table_get(
-            &module->strings,
-            module->symbols.entries[entry_symbol.symbol_id].name_id),
-        &launch_config));
-  }
+  const bool has_requirements =
+      loom_func_like_has_requires(realization->function);
+  const loom_parameterized_attr_array_t requirements =
+      loom_func_like_requires(realization->function);
+  IREE_RETURN_IF_ERROR(
+      loom_xdna_array_capture_launch(context->pass, module, entry_symbol));
   const uint8_t visibility = loom_func_like_visibility(realization->function);
   const uint8_t retain =
       iree_any_bit_set(module->symbols.entries[entry_symbol.symbol_id].flags,
@@ -976,7 +957,8 @@ iree_status_t loom_aie2p_native_emit_configuration(
   }
   loom_op_t* initialize;
   IREE_RETURN_IF_ERROR(loom_aie2p_native_config_function(
-      &config, initialize_symbol, 0, 0, location, &initialize));
+      &config, initialize_symbol, 0, 0, false,
+      loom_parameterized_attr_array_empty(), location, &initialize));
   loom_builder_enter_region(&config.builder, initialize,
                             loom_low_func_def_body(initialize));
   for (iree_host_size_t i = 0; i < realization->invocations.worker_count; ++i) {
@@ -1023,7 +1005,8 @@ iree_status_t loom_aie2p_native_emit_configuration(
 
   loom_op_t* invoke;
   IREE_RETURN_IF_ERROR(loom_aie2p_native_config_function(
-      &config, invoke_symbol, 0, 0, location, &invoke));
+      &config, invoke_symbol, 0, 0, false,
+      loom_parameterized_attr_array_empty(), location, &invoke));
   loom_builder_enter_region(&config.builder, invoke,
                             loom_low_func_def_body(invoke));
   IREE_RETURN_IF_ERROR(loom_aie2p_native_config_bindings(&config, realization));
@@ -1098,8 +1081,8 @@ iree_status_t loom_aie2p_native_emit_configuration(
       }
     }
     if (worker->execution == LOOM_AIE2P_NATIVE_EXECUTION_DMA) {
-      IREE_RETURN_IF_ERROR(loom_aie2p_native_config_submit_ingress(
-          &config, worker->transfer_tasks));
+      IREE_RETURN_IF_ERROR(
+          loom_aie2p_native_config_submit(&config, worker->transfer_tasks));
     }
     if (worker->input && !worker->input->invocation->ordinal) {
       for (iree_host_size_t j = 0; j < worker->input->source->phase_count;
@@ -1153,7 +1136,18 @@ iree_status_t loom_aie2p_native_emit_configuration(
   // This runs once at epoch completion, before a later invocation can rewind
   // an immutable descriptor or reuse its storage.
   for (iree_host_size_t i = 0; i < realization->invocations.worker_count; ++i) {
-    const loom_aie2p_native_input_t* input = context->workers[i].input;
+    const loom_aie2p_native_worker_t* worker = &context->workers[i];
+    // Returning a slot witnesses the local read. Retire the sender's final
+    // descriptor updates and the write to caller memory before rebinding.
+    if (worker->execution == LOOM_AIE2P_NATIVE_EXECUTION_DMA &&
+        !worker->transfer_tasks->path->ingress) {
+      const loom_aie2p_native_dma_path_t* path = worker->transfer_tasks->path;
+      IREE_RETURN_IF_ERROR(loom_aie2p_native_config_wait_queue(
+          &config, path->local, path->local_engine,
+          LOOM_XDNA_DMA_DIRECTION_MEMORY_TO_STREAM));
+      IREE_RETURN_IF_ERROR(loom_aie2p_native_config_wait_output(&config, path));
+    }
+    const loom_aie2p_native_input_t* input = worker->input;
     if (input && input == input->path->first) {
       IREE_RETURN_IF_ERROR(loom_aie2p_native_config_wait_queue(
           &config, input->path->shim, input->path->input_engine,
@@ -1167,8 +1161,8 @@ iree_status_t loom_aie2p_native_emit_configuration(
                 LOOM_XDNA_DMA_DIRECTION_STREAM_TO_MEMORY));
       }
     }
-    for (const loom_aie2p_native_refill_t* refill = context->workers[i].refills;
-         refill; refill = refill->next) {
+    for (const loom_aie2p_native_refill_t* refill = worker->refills; refill;
+         refill = refill->next) {
       for (const loom_aie2p_native_refill_queue_t* queue = refill->queues;
            queue; queue = queue->next) {
         IREE_RETURN_IF_ERROR(loom_aie2p_native_config_wait_queue(
@@ -1191,7 +1185,8 @@ iree_status_t loom_aie2p_native_emit_configuration(
   IREE_RETURN_IF_ERROR(loom_rewriter_erase(rewriter, realization->function.op));
   loom_op_t* entry;
   IREE_RETURN_IF_ERROR(loom_aie2p_native_config_function(
-      &config, entry_symbol, visibility, retain, location, &entry));
+      &config, entry_symbol, visibility, retain, has_requirements, requirements,
+      location, &entry));
   loom_builder_enter_region(&config.builder, entry,
                             loom_low_func_def_body(entry));
   loom_string_id_t initialize_name, invoke_name;

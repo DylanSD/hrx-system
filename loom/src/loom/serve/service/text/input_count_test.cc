@@ -57,7 +57,7 @@ class InputCountTest : public SourceTextServiceTest {
 
   std::string Count(const std::string& body, const std::string& headers = "") {
     const int client = Send(body, headers, kInputTokens);
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* connection = nullptr;
     Accept(client, interface_, &connection);
     AdvanceUntil(interface_, [&] { return Idle(); });
     return Read(client);
@@ -135,7 +135,7 @@ TEST_F(InputCountTest, CountingProgressesWithEveryExecutionRowOccupied) {
   StalledClient generation;
   ASSERT_NO_FATAL_FAILURE(
       generation.Send(server_, Request(Message("user", "abxa"), 4)));
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   ASSERT_NO_FATAL_FAILURE(AcceptLoopback(interface_, &connection));
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] {
     const auto snapshot = interface_.snapshot(interface_.runtime.self);
@@ -162,7 +162,7 @@ TEST_F(InputCountTest, CountingProgressesWithEveryExecutionRowOccupied) {
 
 TEST_F(InputCountTest, StopJoinsBorrowedHeadAndCancelsQueuedQueries) {
   const auto body = Request(Message("user", "abxa"));
-  loom_serve_http_connection_t* connections[2] = {};
+  loom_serve_http_claim_t* connections[2] = {};
   const loom_serve_http_request_t* requests[2] = {};
   const int first = Send(body, "", kInputTokens);
   IREE_ASSERT_OK(http_.TakeRequest(first, &connections[0], &requests[0]));
@@ -170,8 +170,7 @@ TEST_F(InputCountTest, StopJoinsBorrowedHeadAndCancelsQueuedQueries) {
   IREE_ASSERT_OK(http_.TakeRequest(second, &connections[1], &requests[1]));
   OwnerTurn::Run(loom_runtime_host_executor(host_), [&] {
     for (size_t i = 0; i < 2; ++i) {
-      IREE_ASSERT_OK(interface_.accept(interface_.runtime.self, connections[i],
-                                       requests[i], 0));
+      interface_.http.accept(interface_.http.self, connections[i], 0);
     }
     bool progress = false;
     EXPECT_FALSE(
@@ -181,6 +180,9 @@ TEST_F(InputCountTest, StopJoinsBorrowedHeadAndCancelsQueuedQueries) {
     EXPECT_TRUE(progress);
     // The sole worker is still running this owner turn, so the first query
     // cannot have released its CPU loan. Stopping may cancel only the tail.
+    const auto topics = Sample(interface_);
+    EXPECT_FALSE(topics.count("text_work_wait"));
+    EXPECT_EQ(topics.at("text_cpu_count_input").at("published"), 0u);
     IREE_ASSERT_OK(interface_.runtime.vtable->advance(
         interface_.runtime.self, LOOM_RUNTIME_SERVICE_FLAG_STOPPING,
         &progress));
@@ -201,7 +203,7 @@ TEST_F(InputCountTest, StopJoinsBorrowedHeadAndCancelsQueuedQueries) {
 TEST_F(InputCountTest, FullQueueRejectsWithoutDisturbingAcceptedQueries) {
   const auto body = Request(Message("user", "abxa"));
   int clients[3];
-  loom_serve_http_connection_t* connections[3] = {};
+  loom_serve_http_claim_t* connections[3] = {};
   const loom_serve_http_request_t* requests[3] = {};
   for (size_t i = 0; i < 3; ++i) {
     clients[i] = Send(body, "", kInputTokens);
@@ -210,8 +212,7 @@ TEST_F(InputCountTest, FullQueueRejectsWithoutDisturbingAcceptedQueries) {
   }
   OwnerTurn::Run(loom_runtime_host_executor(host_), [&] {
     for (size_t i = 0; i < 3; ++i) {
-      IREE_ASSERT_OK(interface_.accept(interface_.runtime.self, connections[i],
-                                       requests[i], 0));
+      interface_.http.accept(interface_.http.self, connections[i], 0);
     }
     EXPECT_EQ(interface_.snapshot(interface_.runtime.self).queued_requests, 2u);
     EXPECT_EQ(interface_.snapshot(interface_.runtime.self).active_requests, 0u);
@@ -236,7 +237,7 @@ TEST_F(InputCountTest, FullQueueRejectsWithoutDisturbingAcceptedQueries) {
 
 TEST_F(InputCountTest, DisconnectRetiresTheHeadBeforeReusingItsClaim) {
   const auto body = Request(Message("user", "abxa"));
-  loom_serve_http_connection_t* connections[2] = {};
+  loom_serve_http_claim_t* connections[2] = {};
   const loom_serve_http_request_t* requests[2] = {};
   // Claims follow server readiness, not client send order. Claim each peer
   // before sending the next so closing first cancels the borrowed head.
@@ -246,8 +247,7 @@ TEST_F(InputCountTest, DisconnectRetiresTheHeadBeforeReusingItsClaim) {
   IREE_ASSERT_OK(http_.TakeRequest(second, &connections[1], &requests[1]));
   OwnerTurn::Run(loom_runtime_host_executor(host_), [&] {
     for (size_t i = 0; i < 2; ++i) {
-      IREE_ASSERT_OK(interface_.accept(interface_.runtime.self, connections[i],
-                                       requests[i], 0));
+      interface_.http.accept(interface_.http.self, connections[i], 0);
     }
     bool progress = false;
     IREE_ASSERT_OK(interface_.runtime.vtable->advance(interface_.runtime.self,
@@ -261,8 +261,8 @@ TEST_F(InputCountTest, DisconnectRetiresTheHeadBeforeReusingItsClaim) {
   ASSERT_TRUE(iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* self) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(self));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(self));
       },
       connections[0], iree_infinite_timeout()));
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
@@ -317,12 +317,12 @@ class InputCountOutcomeTest : public SourceTextServiceTest {
 
   void Enqueue(int* out_client) {
     *out_client = Send(Request(Message("user", "a")), "", kInputTokens);
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* claim = nullptr;
     const loom_serve_http_request_t* request = nullptr;
-    IREE_ASSERT_OK(http_.TakeRequest(*out_client, &connection, &request));
-    IREE_ASSERT_OK(loom_serve_text_input_count_enqueue(
-        &queries_, connection, request,
-        loom_serve_text_telemetry_begin(&telemetry_), &telemetry_));
+    IREE_ASSERT_OK(http_.TakeRequest(*out_client, &claim, &request));
+    loom_serve_text_input_count_enqueue(
+        &queries_, claim, loom_serve_text_telemetry_begin(&telemetry_),
+        &telemetry_);
   }
 
   // Real HTTP claims retained until their task outcomes are consumed.
@@ -343,13 +343,13 @@ TEST_F(InputCountOutcomeTest, DisconnectCannotHideFatalSourceFailure) {
   ASSERT_TRUE(iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* self) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(self));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(self));
       },
-      queries_.requests[0].connection, iree_infinite_timeout()));
+      queries_.requests[0].claim, iree_infinite_timeout()));
   iree_status_t status = loom_serve_text_input_count_complete(
       &queries_, false, iree_make_status(IREE_STATUS_INTERNAL, "source failed"),
-      &telemetry_, &scratch_);
+      iree_ok_status(), &telemetry_, &scratch_);
   EXPECT_EQ(iree_status_code(status), IREE_STATUS_INTERNAL);
   iree_status_free(status);
   EXPECT_EQ(queries_.count, 0u);
@@ -362,7 +362,7 @@ TEST_F(InputCountOutcomeTest, StopCannotHideFatalSourceFailure) {
   ASSERT_NO_FATAL_FAILURE(Enqueue(&client));
   iree_status_t status = loom_serve_text_input_count_complete(
       &queries_, true, iree_make_status(IREE_STATUS_INTERNAL, "source failed"),
-      &telemetry_, &scratch_);
+      iree_ok_status(), &telemetry_, &scratch_);
   EXPECT_EQ(iree_status_code(status), IREE_STATUS_INTERNAL);
   iree_status_free(status);
   EXPECT_TRUE(Read(client, true).empty());
@@ -389,7 +389,8 @@ TEST_F(InputCountOutcomeTest, ModelFailureAccountsBothBorrowedAndQueuedClaims) {
   EXPECT_EQ(queries_.count, 1u);
   EXPECT_EQ(telemetry_.counters.failed, 1u);
   IREE_ASSERT_OK(loom_serve_text_input_count_complete(
-      &queries_, true, iree_ok_status(), &telemetry_, &scratch_));
+      &queries_, true, iree_ok_status(), iree_ok_status(), &telemetry_,
+      &scratch_));
   EXPECT_TRUE(Read(first, true).empty());
   EXPECT_TRUE(Read(second, true).empty());
   EXPECT_EQ(telemetry_.counters.failed, 2u);
@@ -426,7 +427,8 @@ TEST_F(InputCountOutcomeTest, ValidationFailuresRemainRequestLocal) {
     int client = -1;
     ASSERT_NO_FATAL_FAILURE(Enqueue(&client));
     IREE_ASSERT_OK(loom_serve_text_input_count_complete(
-        &queries_, false, iree_make_status(code), &telemetry_, &scratch_));
+        &queries_, false, iree_ok_status(), iree_make_status(code), &telemetry_,
+        &scratch_));
     const auto response = Read(client);
     EXPECT_EQ(response.find(code == IREE_STATUS_UNIMPLEMENTED ? "HTTP/1.1 501"
                             : code == IREE_STATUS_RESOURCE_EXHAUSTED
@@ -438,6 +440,32 @@ TEST_F(InputCountOutcomeTest, ValidationFailuresRemainRequestLocal) {
   EXPECT_EQ(telemetry_.counters.rejected, 4u);
   EXPECT_EQ(telemetry_.counters.failed, 0u);
   EXPECT_EQ(telemetry_.counters.cancelled, 0u);
+}
+
+TEST_F(InputCountOutcomeTest, ResponseEncodingFailureRemainsRequestLocal) {
+  int failed = -1;
+  ASSERT_NO_FATAL_FAILURE(Enqueue(&failed));
+  iree_string_builder_deinitialize(&scratch_);
+  char constrained_response[1];
+  iree_string_builder_initialize_with_storage(
+      constrained_response, sizeof(constrained_response), &scratch_);
+  IREE_ASSERT_OK(loom_serve_text_input_count_complete(
+      &queries_, false, iree_ok_status(), iree_ok_status(), &telemetry_,
+      &scratch_));
+  EXPECT_TRUE(Read(failed, /*allow_empty=*/true).empty());
+  EXPECT_EQ(telemetry_.counters.failed, 1u);
+
+  iree_string_builder_deinitialize(&scratch_);
+  iree_string_builder_initialize(host_allocator_, &scratch_);
+  int subsequent = -1;
+  ASSERT_NO_FATAL_FAILURE(Enqueue(&subsequent));
+  queries_.input_tokens = 3;
+  IREE_ASSERT_OK(loom_serve_text_input_count_complete(
+      &queries_, false, iree_ok_status(), iree_ok_status(), &telemetry_,
+      &scratch_));
+  ExpectInputTokens(Read(subsequent), 3);
+  EXPECT_EQ(telemetry_.counters.failed, 1u);
+  EXPECT_EQ(telemetry_.counters.completed, 1u);
 }
 
 }  // namespace

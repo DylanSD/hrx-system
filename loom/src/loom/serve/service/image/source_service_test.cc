@@ -35,8 +35,10 @@
 #include "loom/runtime/telemetry/stream.h"
 #include "loom/runtime/testing/application.h"
 #include "loom/runtime/testing/stalled_stderr.h"
+#include "loom/runtime/testing/worker_gate.h"
 #include "loom/serve/server/model_registration.h"
 #include "loom/serve/server/router.h"
+#include "loom/serve/service/image/http.h"
 #include "loom/serve/service/image/model.h"
 #include "loom/serve/service/image/output.h"
 #include "loom/serve/service/image/service.h"
@@ -54,9 +56,13 @@ struct ImageRequest {
 
   iree_status_t Initialize(iree_string_view_t body, uint32_t width,
                            uint32_t height) {
-    return loom_serve_image_request_initialize(body, IREE_SV("fixture-image"),
-                                               width, height,
-                                               iree_allocator_system(), &value);
+    const loom_serve_image_request_options_t options = {
+        .model = IREE_SV("fixture-image"),
+        .width = width,
+        .height = height,
+        .host_allocator = iree_allocator_system(),
+    };
+    return loom_serve_image_http_parse(body, &options, &value);
   }
 
   // Decoded input remains live until source cohort capture has finished.
@@ -89,6 +95,9 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     const std::string source = source_path;
     directory_ = source.substr(0, source.find_last_of('/'));
     auto options = loom_serve_http_server_options_default();
+    // Six-way geometry coverage requires six slots. The seventh makes delivery
+    // retirement observable while four accepted image claims remain live.
+    options.connection_capacity = 7;
     IREE_ASSERT_OK(
         loom_serve_http_server_allocate(loom_runtime_host_proactor_pool(host_),
                                         &options, host_allocator_, &server_));
@@ -160,7 +169,7 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
       iree_status_t status = loom_serve_image_service_allocate(
           host_, generator, &options, nullptr, host_allocator_, &service);
       if (iree_status_is_ok(status)) {
-        const auto interface = loom_serve_image_service_interface(service);
+        const auto interface = loom_serve_image_http_interface(service);
         loom_serve_registry_t* registry = nullptr;
         status = loom_serve_registry_allocate(1, &interface, 0, {},
                                               host_allocator_, &registry);
@@ -222,7 +231,8 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
           loom_runtime_host_executor(host_), server_, registry,
           {
               .request_quota = 16,
-              .holding_capacity = 8,
+              .holding_capacity =
+                  loom_serve_http_server_connection_capacity(server_) - 1,
               .resources = {.device_group = group_},
           },
           host_allocator_);
@@ -236,13 +246,21 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     ImageRequest input;
     IREE_RETURN_IF_ERROR(input.Initialize(body, width, height));
     loom_service_prepared_request_t request = {};
-    IREE_RETURN_IF_ERROR(
-        loom_serve_image_model_prepare_request(model_, &input.value, &request));
+    iree_status_t rejection = iree_ok_status();
+    IREE_RETURN_IF_ERROR(loom_serve_image_model_prepare_request(
+        model_, &input.value, &request, &rejection));
+    if (!iree_status_is_ok(rejection)) {
+      return rejection;
+    }
     const iree_host_size_t output_length = (iree_host_size_t)width * height * 4;
     const iree_status_t status = loom_serve_image_model_prepare_batch(
-        model_, 1, &request, &output_length, out_prepared);
+        model_, 1, &request, &output_length, out_prepared, &rejection);
     iree_vm_buffer_release(request.bytes);
-    return status;
+    if (!iree_status_is_ok(status)) {
+      iree_status_free(rejection);
+      return status;
+    }
+    return rejection;
   }
 
   std::string Declaration(const std::string& name, const std::string& source,
@@ -366,6 +384,25 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     return result;
   }
 
+  static double Decimal(const std::string& response, const char* field,
+                        const char* object = nullptr) {
+    double result = 0;
+    [&] {
+      const auto start = response.find("\r\n\r\n");
+      ASSERT_NE(start, std::string::npos) << response;
+      auto value = iree_make_string_view(response.data() + start + 4,
+                                         response.size() - start - 4);
+      if (object) {
+        IREE_ASSERT_OK(iree_json_lookup_object_value(
+            value, iree_make_cstring_view(object), &value));
+      }
+      IREE_ASSERT_OK(iree_json_lookup_object_value(
+          value, iree_make_cstring_view(field), &value));
+      IREE_ASSERT_OK(iree_json_parse_double(value, &result));
+    }();
+    return result;
+  }
+
   std::string SelectVariant(uint64_t variant, uint64_t expected,
                             const char* name = "fixture-image") {
     return Read(Send("POST", "/v1/models/variants/select",
@@ -394,19 +431,18 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
           host_, loom_serve_image_model_generator(model_), &options, nullptr,
           host_allocator_, &value));
       service.reset(value);
-      interface = loom_serve_image_service_interface(value);
+      interface = loom_serve_image_http_interface(value);
       Observe(interface);
     };
     ASSERT_NO_FATAL_FAILURE(create_service());
-    auto accept = [&](int client, loom_serve_http_connection_t** connection) {
+    auto accept = [&](int client, loom_serve_http_claim_t** connection) {
       const loom_serve_http_request_t* request = nullptr;
       IREE_ASSERT_OK(http_.TakeRequest(client, connection, &request));
-      IREE_ASSERT_OK(
-          interface.accept(interface.runtime.self, *connection, request, 0));
+      interface.http.accept(interface.http.self, *connection, 0);
     };
 
     std::array<int, 2> clients;
-    std::array<loom_serve_http_connection_t*, 2> connections = {};
+    std::array<loom_serve_http_claim_t*, 2> connections = {};
     for (size_t i = 0; i < clients.size(); ++i) {
       clients[i] = Send("POST", "/v1/images/generations",
                         R"({"model":"fixture-image","prompt":"ab"})");
@@ -427,8 +463,8 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
         iree_notification_await(
             notification,
             [](void* self) {
-              return loom_serve_http_connection_failed(
-                  static_cast<loom_serve_http_connection_t*>(self));
+              return !loom_serve_http_claim_is_open(
+                  static_cast<loom_serve_http_claim_t*>(self));
             },
             connections[i], iree_infinite_timeout());
       }
@@ -482,7 +518,7 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     IREE_ASSERT_OK(loom_serve_image_service_allocate(
         host_, loom_serve_image_model_generator(model_), &options, nullptr,
         host_allocator_, &value));
-    const auto interface = loom_serve_image_service_interface(value);
+    const auto interface = loom_serve_image_http_interface(value);
     auto* notification = loom_serve_http_server_notification(server_);
     Observe(interface);
 
@@ -503,11 +539,10 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     };
     std::unique_ptr<loom_serve_image_service_t, decltype(destroy)> service(
         value, destroy);
-    auto accept = [&](int client, loom_serve_http_connection_t** connection) {
+    auto accept = [&](int client, loom_serve_http_claim_t** connection) {
       const loom_serve_http_request_t* request = nullptr;
       IREE_ASSERT_OK(http_.TakeRequest(client, connection, &request));
-      IREE_ASSERT_OK(
-          interface.accept(interface.runtime.self, *connection, request, 0));
+      interface.http.accept(interface.http.self, *connection, 0);
     };
     const std::array<std::string, 4> inputs = {
         R"({"model":"fixture-image","prompt":"ab","seed":0,"loras":[{"id":"red","scale":-0.75},{"id":"green","scale":-0.5}]})",
@@ -516,7 +551,7 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
         R"({"model":"fixture-image","prompt":"ab","loras":[{"id":"red"},{"id":"\u0072ed","scale":0}]})",
     };
     std::array<loom_serve::testing::HttpClient, 4> clients;
-    std::array<loom_serve_http_connection_t*, 4> connections = {};
+    std::array<loom_serve_http_claim_t*, 4> connections = {};
     for (size_t i = 0; i < inputs.size(); ++i) {
       *clients[i].put() = Send("POST", "/v1/images/generations", inputs[i]);
       ASSERT_NO_FATAL_FAILURE(accept(clients[i].get(), &connections[i]));
@@ -525,15 +560,62 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     // rejected before any source task; it cannot grow the pending snapshot.
     loom_serve::testing::HttpClient overflow(
         Send("POST", "/v1/images/generations", inputs[0]));
-    loom_serve_http_connection_t* overflow_connection = nullptr;
+    loom_serve_http_claim_t* overflow_connection = nullptr;
     ASSERT_NO_FATAL_FAILURE(accept(overflow.get(), &overflow_connection));
     EXPECT_EQ(Read(overflow.release()).find("HTTP/1.1 503"), 0u);
+    std::unique_ptr<loom_runtime::testing::WorkerGate> preparation_gate;
+    if (reset_phase && std::strcmp(reset_phase, "preparing") == 0) {
+      preparation_gate = std::make_unique<loom_runtime::testing::WorkerGate>(
+          loom_runtime_host_executor(host_));
+      ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
+        return std::string(interface.snapshot(interface.runtime.self).phase) ==
+               "preparing";
+      }));
+      const linger reset = {1, 0};
+      ASSERT_EQ(setsockopt(clients[0].get(), SOL_SOCKET, SO_LINGER, &reset,
+                           sizeof(reset)),
+                0);
+      ASSERT_EQ(close(clients[0].release()), 0);
+      iree_notification_await(
+          notification,
+          [](void* self) {
+            return !loom_serve_http_claim_is_open(
+                static_cast<loom_serve_http_claim_t*>(self));
+          },
+          connections[0], iree_infinite_timeout());
+      bool progress = false;
+      IREE_ASSERT_OK(interface.runtime.vtable->advance(interface.runtime.self,
+                                                       0, &progress));
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(interface.snapshot(interface.runtime.self).active_requests, 4u);
+      EXPECT_EQ(interface.telemetry.counters->cancelled, 0u);
+
+      // Three surviving original claims plus four new claimed requests exactly
+      // fill the transport. The fourth successor cannot publish unless the
+      // dead delivery receipt retired while the preparation process is still
+      // queued behind the worker gate.
+      std::array<loom_serve::testing::HttpClient, 4> successors;
+      std::array<loom_serve_http_claim_t*, 4> successor_connections = {};
+      for (size_t i = 0; i < successors.size(); ++i) {
+        *successors[i].put() = Send("GET", "/healthz");
+        const loom_serve_http_request_t* successor_request = nullptr;
+        IREE_ASSERT_OK(http_.TakeRequest(successors[i].get(),
+                                         &successor_connections[i],
+                                         &successor_request));
+      }
+      for (auto* successor : successor_connections) {
+        loom_serve_http_claim_abort(successor);
+      }
+      preparation_gate.reset();
+    }
     ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
       return std::string(interface.snapshot(interface.runtime.self).phase) ==
              "generating";
     }));
     const auto snapshot = interface.snapshot(interface.runtime.self);
-    EXPECT_EQ(snapshot.active_requests, 2u);
+    EXPECT_EQ(
+        snapshot.active_requests,
+        reset_phase && std::strcmp(reset_phase, "preparing") == 0 ? 1u : 2u);
     EXPECT_EQ(snapshot.queued_requests, 1u);
     EXPECT_EQ(interface.telemetry.counters->rejected, 2u);
     EXPECT_EQ(Read(clients[3].release()).find("HTTP/1.1 400"), 0u);
@@ -542,14 +624,20 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     loom_service_request_snapshot_t request;
     ASSERT_TRUE(
         interface.inspection.request_at(interface.runtime.self, 0, &request));
-    EXPECT_EQ(request.id, 2u);
+    EXPECT_EQ(
+        request.id,
+        reset_phase && std::strcmp(reset_phase, "preparing") == 0 ? 3u : 2u);
     ASSERT_TRUE(
         interface.inspection.request_at(interface.runtime.self, 1, &request));
-    EXPECT_EQ(request.id, 1u);
-    ASSERT_TRUE(
-        interface.inspection.request_at(interface.runtime.self, 2, &request));
-    EXPECT_EQ(request.id, 3u);
-    if (reset_phase) {
+    EXPECT_EQ(
+        request.id,
+        reset_phase && std::strcmp(reset_phase, "preparing") == 0 ? 2u : 1u);
+    if (!reset_phase || std::strcmp(reset_phase, "preparing") != 0) {
+      ASSERT_TRUE(
+          interface.inspection.request_at(interface.runtime.self, 2, &request));
+      EXPECT_EQ(request.id, 3u);
+    }
+    if (reset_phase && std::strcmp(reset_phase, "preparing") != 0) {
       ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
         return std::string(interface.snapshot(interface.runtime.self).phase) ==
                reset_phase;
@@ -562,8 +650,8 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
       iree_notification_await(
           notification,
           [](void* self) {
-            return loom_serve_http_connection_failed(
-                static_cast<loom_serve_http_connection_t*>(self));
+            return !loom_serve_http_claim_is_open(
+                static_cast<loom_serve_http_claim_t*>(self));
           },
           connections[0], iree_infinite_timeout());
     }
@@ -573,18 +661,25 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
              3;
     }));
     if (!reset_phase) {
-      EXPECT_NE(Read(clients[0].release())
-                    .find("\"b64_json\":\"" +
-                          EncodedPixels(2, 0, 7, 5, 0.25f, 0.5f) + "\""),
+      const std::string response = Read(clients[0].release());
+      EXPECT_NE(response.find("\"b64_json\":\"" +
+                              EncodedPixels(2, 0, 7, 5, 0.25f, 0.5f) + "\""),
                 std::string::npos);
+      EXPECT_EQ(Number(response, "batch_size", "timings"), 2u);
     }
-    EXPECT_NE(Read(clients[2].release())
-                  .find("\"b64_json\":\"" +
-                        EncodedPixels(3, 1, 5, 7, -0.5f, 0.75f) + "\""),
+    const std::string compatible_response = Read(clients[2].release());
+    EXPECT_NE(
+        compatible_response.find(
+            "\"b64_json\":\"" + EncodedPixels(3, 1, 5, 7, -0.5f, 0.75f) + "\""),
+        std::string::npos);
+    EXPECT_EQ(
+        Number(compatible_response, "batch_size", "timings"),
+        reset_phase && std::strcmp(reset_phase, "preparing") == 0 ? 1u : 2u);
+    const std::string independent_response = Read(clients[1].release());
+    EXPECT_NE(independent_response.find("\"b64_json\":\"" +
+                                        EncodedPixels(2, 2, 6, 6) + "\""),
               std::string::npos);
-    EXPECT_NE(Read(clients[1].release())
-                  .find("\"b64_json\":\"" + EncodedPixels(2, 2, 6, 6) + "\""),
-              std::string::npos);
+    EXPECT_EQ(Number(independent_response, "batch_size", "timings"), 1u);
     EXPECT_EQ(interface.telemetry.counters->completed, reset_phase ? 2u : 3u);
     EXPECT_EQ(interface.telemetry.counters->cancelled, reset_phase ? 1u : 0u);
     EXPECT_EQ(interface.telemetry.counters->failed, 0u);
@@ -607,7 +702,11 @@ class SourceImageServiceTest : public ::testing::TestWithParam<uint32_t> {
     service.reset();
     IREE_ASSERT_OK(loom_serve_image_model_free(model_));
     model_ = nullptr;
-    ASSERT_EQ(prepared_records.size(), 3u);
+    // The disconnected slot retires after the gated CPU loan, before source
+    // batch capture. Only the two surviving jobs publish prepared events.
+    ASSERT_EQ(
+        prepared_records.size(),
+        reset_phase && std::strcmp(reset_phase, "preparing") == 0 ? 2u : 3u);
     for (const auto& record : prepared_records) {
       loom_service_image_prepared_t expected;
       std::memcpy(&expected, record.data.words, sizeof(expected));
@@ -856,15 +955,19 @@ TEST_P(SourceImageServiceTest, PreparedShapePinsCodeAcrossSelectionAndRemoval) {
                        &compilation});
 
   auto complete = [&](uint64_t expected_seed, uint32_t expected_parts) {
-    bool resolved = false;
-    while (!resolved) {
+    loom_service_specialization_result_t result = {
+        .rejection = iree_ok_status(),
+    };
+    while (!result.complete) {
       uint64_t before;
       {
         std::lock_guard<std::mutex> lock(compilation.mutex);
         before = compilation.wakes;
       }
-      IREE_ASSERT_OK(generator.advance_batch(generator.self, false, &resolved));
-      if (!resolved) {
+      IREE_ASSERT_OK(generator.advance_batch(
+          generator.self, LOOM_SERVICE_SPECIALIZATION_FLAG_NONE, &result));
+      IREE_ASSERT_OK(result.rejection);
+      if (!result.complete) {
         std::unique_lock<std::mutex> lock(compilation.mutex);
         compilation.condition.wait(lock,
                                    [&] { return compilation.wakes != before; });
@@ -922,7 +1025,7 @@ TEST_P(SourceImageServiceTest, SelectionWaitsForWholeImageAndEncoderRelease) {
   std::unique_ptr<loom_serve_image_service_t,
                   decltype(&loom_serve_image_service_free)>
       service(value, loom_serve_image_service_free);
-  const auto interface = loom_serve_image_service_interface(value);
+  const auto interface = loom_serve_image_http_interface(value);
   Observe(interface);
 
   loom_serve::testing::ModelDocument document;
@@ -947,11 +1050,10 @@ TEST_P(SourceImageServiceTest, SelectionWaitsForWholeImageAndEncoderRelease) {
   const int client =
       Send("POST", "/v1/images/generations",
            R"({"model":"fixture-image","prompt":"aba","seed":1})");
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   const loom_serve_http_request_t* request = nullptr;
   IREE_ASSERT_OK(http_.TakeRequest(client, &connection, &request));
-  IREE_ASSERT_OK(
-      interface.accept(interface.runtime.self, connection, request, 0));
+  interface.http.accept(interface.http.self, connection, 0);
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
     return std::string(interface.snapshot(interface.runtime.self).phase) ==
            "generating";
@@ -1175,6 +1277,43 @@ TEST_P(SourceImageServiceTest, RequestGeometryOwnsPixelsAndPreservesDefault) {
   const uint64_t recorded_pixels =
       std::stoull(events.substr(position + pixel_count.size()));
   EXPECT_EQ(recorded_pixels, generated_pixels);
+}
+
+TEST_P(SourceImageServiceTest, ResponseReportsCompletedHostWork) {
+  ASSERT_NO_FATAL_FAILURE(CreateStandaloneModel());
+  Start();
+  const std::string encoded = EncodedPixels(3, 1);
+  const std::string response =
+      Read(Send("POST", "/v1/images/generations",
+                R"({"model":"fixture-image","prompt":"aba","seed":1})"));
+  ASSERT_EQ(response.find("HTTP/1.1 200 OK\r\n"), 0u) << response;
+  EXPECT_NE(response.find("\"b64_json\":\"" + encoded + "\""),
+            std::string::npos);
+
+  iree_host_size_t png_bytes = 0;
+  IREE_ASSERT_OK(loom_serve_image_rgba8_png_size(kWidth, kHeight, &png_bytes));
+  EXPECT_EQ(Number(response, "batch_size", "timings"), 1u);
+  EXPECT_GT(Number(response, "submission_n", "timings"), 0u);
+  EXPECT_EQ(Number(response, "pixels", "timings"), kPixels);
+  EXPECT_EQ(Number(response, "png_bytes", "timings"), png_bytes);
+  EXPECT_EQ(Number(response, "base64_bytes", "timings"), encoded.size());
+
+  const char* const phases[] = {
+      "queue_ms",      "prepare_ms",       "specialization_ms",
+      "admission_ms",  "submission_ms",    "completion_wait_ms",
+      "png_encode_ms", "base64_encode_ms", "image_ready_ms",
+      "service_ms",
+  };
+  for (const char* phase : phases) {
+    EXPECT_GE(Decimal(response, phase, "timings"), 0.0) << phase;
+  }
+  const double image_ready_ms = Decimal(response, "image_ready_ms", "timings");
+  const double service_ms = Decimal(response, "service_ms", "timings");
+  EXPECT_GE(service_ms + 0.001, image_ready_ms);
+  EXPECT_GE(service_ms + 0.001,
+            Decimal(response, "base64_encode_ms", "timings"));
+  EXPECT_EQ(response.find("\"execution_ms\""), std::string::npos);
+  EXPECT_EQ(response.find("\"json_ms\""), std::string::npos);
 }
 
 TEST_P(SourceImageServiceTest, ClosedTransportTerminatesModelPolling) {
@@ -1590,6 +1729,11 @@ TEST_P(SourceImageServiceTest, CohortPeerResetPreservesSurvivingHttpOutput) {
 }
 
 TEST_P(SourceImageServiceTest,
+       CohortPeerResetDuringPreparationPreservesNextOutput) {
+  CheckHttpCohort("preparing");
+}
+
+TEST_P(SourceImageServiceTest,
        CohortPeerResetDuringEncodingPreservesNextOutput) {
   CheckHttpCohort("encoding");
 }
@@ -1604,9 +1748,11 @@ TEST_P(SourceImageServiceTest, FailedPartReadinessPreservesActualRetirement) {
   IREE_ASSERT_OK(PrepareSingle(IREE_SV(R"({"prompt":"aba","seed":1})"), kWidth,
                                kHeight, &prepared));
   const auto generator = loom_serve_image_model_generator(model_);
-  bool resolved = false;
-  IREE_ASSERT_OK(generator.advance_batch(generator.self, false, &resolved));
-  ASSERT_TRUE(resolved);
+  loom_service_specialization_result_t result;
+  IREE_ASSERT_OK(generator.advance_batch(
+      generator.self, LOOM_SERVICE_SPECIALIZATION_FLAG_NONE, &result));
+  IREE_ASSERT_OK(result.rejection);
+  ASSERT_TRUE(result.complete);
   loom_runtime_residency_admission_t admission;
   IREE_ASSERT_OK(generator.try_admit(generator.self, &admission));
   ASSERT_EQ(admission, LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED);
@@ -1632,7 +1778,7 @@ class ImageSpecializationTest : public SourceImageServiceTest {
   void TearDown() override {
     ReleaseCompiler();
     if (prepared_) {
-      IREE_EXPECT_OK(Resolve(true));
+      IREE_EXPECT_OK(Resolve(LOOM_SERVICE_SPECIALIZATION_FLAG_CANCEL));
       loom_serve_image_model_discard_batch(model_);
     }
     SourceImageServiceTest::TearDown();
@@ -1662,18 +1808,20 @@ class ImageSpecializationTest : public SourceImageServiceTest {
     test->condition_.notify_all();
   }
 
-  iree_status_t Resolve(bool cancel) {
-    bool complete = false;
-    while (!complete) {
+  iree_status_t Resolve(loom_service_specialization_flags_t flags) {
+    loom_service_specialization_result_t result = {
+        .rejection = iree_ok_status(),
+    };
+    while (!result.complete && iree_status_is_ok(result.rejection)) {
       const auto before = wakes_.load();
       IREE_RETURN_IF_ERROR(
-          loom_serve_image_model_advance_batch(model_, cancel, &complete));
-      if (!complete) {
+          loom_serve_image_model_advance_batch(model_, flags, &result));
+      if (!result.complete && iree_status_is_ok(result.rejection)) {
         std::unique_lock<std::mutex> lock(mutex_);
         condition_.wait(lock, [&] { return wakes_.load() != before; });
       }
     }
-    return iree_ok_status();
+    return result.rejection;
   }
 
   void Run(uint32_t width, uint32_t height, bool reuse) {
@@ -1716,8 +1864,10 @@ class ImageSpecializationTest : public SourceImageServiceTest {
       // Independent CPU payloads retained until the batch captures its copy.
       std::array<loom_service_prepared_request_t, 2> requests = {};
     } prepared;
+    iree_status_t rejection = iree_ok_status();
     IREE_ASSERT_OK(loom_serve_image_model_prepare_request(
-        model_, &inputs[0].value, &prepared.requests[0]));
+        model_, &inputs[0].value, &prepared.requests[0], &rejection));
+    IREE_ASSERT_OK(rejection);
     // Rejection of another request cannot release or replace a prepared peer.
     for (
         const char* body : {
@@ -1730,25 +1880,27 @@ class ImageSpecializationTest : public SourceImageServiceTest {
       IREE_ASSERT_OK(
           input.Initialize(iree_make_cstring_view(body), kWidth, kHeight));
       loom_service_prepared_request_t rejected = {};
-      IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
-                            loom_serve_image_model_prepare_request(
-                                model_, &input.value, &rejected));
+      IREE_ASSERT_OK(loom_serve_image_model_prepare_request(
+          model_, &input.value, &rejected, &rejection));
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, rejection);
       EXPECT_EQ(rejected.bytes, nullptr);
       iree_vm_buffer_release(rejected.bytes);
     }
     IREE_ASSERT_OK(loom_serve_image_model_prepare_request(
-        model_, &inputs[1].value, &prepared.requests[1]));
+        model_, &inputs[1].value, &prepared.requests[1], &rejection));
+    IREE_ASSERT_OK(rejection);
     EXPECT_EQ(prepared.requests[0].units, 1u);
     EXPECT_EQ(prepared.requests[0].tag, prepared.requests[1].tag);
     const iree_host_size_t lengths[] = {kPixels * 4, kPixels * 4};
     loom_service_image_prepared_t batch;
     IREE_ASSERT_OK(loom_serve_image_model_prepare_batch(
         model_, prepared.requests.size(), prepared.requests.data(), lengths,
-        &batch));
+        &batch, &rejection));
+    IREE_ASSERT_OK(rejection);
     prepared_ = true;
     EXPECT_EQ(batch.input_bytes, 2u * (16u + 32u));
     loom_serve_image_model_set_observer(model_, {Wake, this});
-    IREE_ASSERT_OK(Resolve(false));
+    IREE_ASSERT_OK(Resolve(LOOM_SERVICE_SPECIALIZATION_FLAG_NONE));
     EXPECT_EQ(compiler_allocations_.load() == before, reuse);
     const auto generator = loom_serve_image_model_generator(model_);
     IREE_ASSERT_OK(loom_runtime_residency_acquire_wait(
@@ -1838,7 +1990,7 @@ TEST_P(ImageSpecializationTest, PeerAdmissionRetainsWholeInvocationWorkingSet) {
                                  kExtent, kExtent, &prepared));
     prepared_ = true;
     loom_serve_image_model_set_observer(model_, {Wake, this});
-    IREE_ASSERT_OK(Resolve(false));
+    IREE_ASSERT_OK(Resolve(LOOM_SERVICE_SPECIALIZATION_FLAG_NONE));
     loom_serve_image_model_set_observer(model_, {});
   };
   ASSERT_NO_FATAL_FAILURE(CreateStandaloneModel());
@@ -1916,18 +2068,21 @@ TEST_P(ImageSpecializationTest, CancellationJoinsAcceptedCompilerBeforeReuse) {
     std::lock_guard<std::mutex> lock(mutex_);
     holding_ = true;
   }
-  bool complete = true;
-  IREE_ASSERT_OK(
-      loom_serve_image_model_advance_batch(model_, false, &complete));
-  EXPECT_FALSE(complete);
+  loom_service_specialization_result_t result;
+  IREE_ASSERT_OK(loom_serve_image_model_advance_batch(
+      model_, LOOM_SERVICE_SPECIALIZATION_FLAG_NONE, &result));
+  IREE_ASSERT_OK(result.rejection);
+  EXPECT_FALSE(result.complete);
   {
     std::unique_lock<std::mutex> lock(mutex_);
     condition_.wait(lock, [&] { return entered_; });
   }
-  IREE_ASSERT_OK(loom_serve_image_model_advance_batch(model_, true, &complete));
-  EXPECT_FALSE(complete);
+  IREE_ASSERT_OK(loom_serve_image_model_advance_batch(
+      model_, LOOM_SERVICE_SPECIALIZATION_FLAG_CANCEL, &result));
+  IREE_ASSERT_OK(result.rejection);
+  EXPECT_FALSE(result.complete);
   ReleaseCompiler();
-  IREE_ASSERT_OK(Resolve(true));
+  IREE_ASSERT_OK(Resolve(LOOM_SERVICE_SPECIALIZATION_FLAG_CANCEL));
   loom_serve_image_model_discard_batch(model_);
   prepared_ = false;
   loom_serve_image_model_set_observer(model_, {});

@@ -481,11 +481,13 @@ identifies the primary checkpoint.
 Resident capacity grows independently of the work in each packet. Source control
 exports `resize_state(control_state, resident_capacity)`, returning replacement
 control state followed by the same five storage records used at preparation.
-Existing private views, recurrent slots, and KV planes retain their byte offsets;
-only the resident directory, its tables, and append-only storage grow. The native
-owner joins accepted model work before growth. A task evaluates source layout
-and allocates host session records, then the server owner submits native growth
-and publishes the replacement after its queue frontier completes. Other models
+Existing private views, recurrent slots, and KV planes retain their byte offsets.
+The model can extend its primary workspace along with the resident directory
+and tables. Bytes already present in that workspace survive growth, and future
+submissions see the enlarged buffer. The native owner joins accepted model work
+before growth. A task evaluates the source layout and allocates host session
+records, then the server owner submits native growth and publishes the
+replacement after its queue frontier completes. Other models
 remain schedulable throughout preparation and the asynchronous device wait.
 Programs and weights remain loaded. Virtual backing
 remaps the same physical slabs; fixed backing copies retained bytes at this cold
@@ -577,6 +579,12 @@ needed for its own prompt, sampling, and output representation.
 `render_tool` must preserve the call data when formatting the next turn, and
 `complete_text` can authorize retained state reuse only when its canonical
 bytes match the generated history.
+Opacity begins after `parse_tools` returns a record. It does not require a
+source parser to accept every malformed spelling, nor can the host turn a
+source parse failure into a record. A source that returns malformed argument
+JSON must also represent those exact bytes through `render_tool` and its
+checkpoint policy; strict parsing or canonicalization at either boundary means
+that spelling is not a lossless source contract.
 `truncated` is one when generation reaches its token limit without EOS, and zero
 after EOS. A truncated response can retain complete calls while omitting an
 unfinished final call; its finish reason remains `length`, not `tool_calls`.
@@ -603,8 +611,10 @@ on each side of a parameter is removed; other string whitespace, JSON-looking
 text, and XML entities remain literal. With `truncated=1`, an unfinished grammar
 prefix at the end is omitted, and preceding complete calls are retained. No
 closing syntax or argument data is invented. Malformed framing still fails the
-complete call list without publishing a prefix; with `truncated=0`, unfinished
-framing fails too. Missing required arguments, unknown names,
+complete call list without publishing a prefix. Its diagnostic names the
+expected marker and source-owned ordinal/offset without echoing generated
+bytes. With `truncated=0`, unfinished framing fails too. Missing required
+arguments, unknown names,
 and schema-invalid values are representable calls for the harness to handle.
 Other grammars can return argument strings directly, including malformed JSON,
 provided their source history formatter can retain those strings faithfully.
@@ -671,6 +681,31 @@ as `first_token_count` and `next_token_count`. A missing continuation has zero
 tokens and zero spans. Mixed input stores projected feature data after the
 records for both submitted packets. The device may subsequently accept fewer
 tokens during verification. The reservation keeps those feature offsets valid.
+
+A generative package can accept per-span speculative-verification boundaries by
+setting `"llm.verification_stops": 4` in its selected variant configuration and
+exporting `text_encode_epoch_stops` and `text_encode_epoch_stops_v2`. This role
+has the `encode_epoch` arguments followed by a `stops` buffer. The package
+should continue to export the corresponding `encode_epoch` roles for older
+runtimes. A current runtime selects the stop-aware role only when the package
+declares the fixed capacity of four; an absent declaration selects the legacy
+role, and any other declared capacity is invalid.
+
+The `stops` buffer contains one 20-byte record for each first-plan span. Each
+record is five little-endian u32 fields: a count followed by four token IDs.
+Counts range from zero through four; active IDs are distinct, nonnegative, and
+different from the model's terminal token. No additional records describe a
+continuation: it inherits the record of its original first-plan span. A zero
+count preserves ordinary greedy verification.
+
+A nonempty record applies only when that first-plan span owns speculative work,
+either directly or through its continuation. If its pending anchor is already a
+stop, submission rejects before changing retained state so the caller can enter
+its controlled path directly. When verification selects a stop, that token
+remains the final pending output and is not consumed into retained model state;
+later candidates and the continuation do not advance. This contract bounds
+acceptance of already proposed IDs. It does not constrain which IDs a drafter,
+sampler, or future constrained decoder may produce.
 
 `encode_epoch` writes metadata and input packets, then returns
 `(output_count, transfer_plan, byte_offset, byte_length)`. The plan view contains
@@ -826,6 +861,17 @@ inspected frames before committing the plan. Input preparation then maps those
 projections into logical input spans. The
 [ordered-media contract](https://github.com/ROCm/hrx-system/blob/main/loom/src/loom/serve/service/text/media.h)
 defines these records and retained identity.
+
+The chat formatter can carry decisions from the whole request into message
+rendering. For example, a tool reply may name only the ID of a call from
+an earlier turn, while a photo in that reply needs the frame dimensions
+available to `chat_message`. To keep an index for the duration of rendering,
+return `(fragment: buffer, state: i64, context: buffer)` from `chat_begin`.
+Both `chat_message` and `chat_end` then take `context: buffer` as their last
+argument. The service lends them a read-only view of the same bytes and
+releases it when rendering ends, including on errors. An empty buffer is a
+valid context. Returning just `(fragment, state)` selects the scalar-only
+signatures. The service checks the three signatures together at registration.
 
 On a media-prefix miss, codecs realize packed RGB8/RGBA8 pixels without
 resizing or normalizing them. The projector receives an

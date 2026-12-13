@@ -125,9 +125,12 @@ def _evaluate(rule: DescriptorRule, input_value: int | tuple[int, int]) -> int:
                 value = operands["s0"] & 0xFF
             elif descriptor_key == "extend.unsigned.i16":
                 value = operands["s0"] & 0xFFFF
+            elif descriptor_key == "move.fx2flt-scale":
+                value = operands["src"]
             elif descriptor_key == "convert.signed.i32.to.f32":
-                assert operands["m"] == 0
-                value = _float_bits(float(_s32(operands["s0"])))
+                value = _float_bits(
+                    math.ldexp(_s32(operands["s0"]), -_s32(operands["m"]))
+                )
             elif descriptor_key == "convert.round-nearest.f32.to.signed.i32":
                 scale = _s32(operands["m"])
                 value = round(math.ldexp(_bits_float(operands["s0"]), scale))
@@ -345,12 +348,14 @@ def _evaluate_packet_lane_descriptor(
             value = _s32(value)
         return value << operands["su"]
     if descriptor_key.startswith("narrow.2x.c-to-x."):
-        assert state["rounding"] == 0
+        assert state["rounding"] in (0, 2)
         assert state["saturation"] == 0
         assert state["srs-mode"] == 1
         value = operands["src"]
         if ".unsigned." in descriptor_key:
             value &= (1 << 64) - 1
+        if state["rounding"] == 2 and value < 0:
+            return -(-value >> operands["su"]) & 0xFFFFFFFF
         return (value >> operands["su"]) & 0xFFFFFFFF
     if descriptor_key.startswith(("widen.2x.w-to-b.", "widen.4x.w-to-c.")):
         if state["saturation"] == 1:
@@ -473,24 +478,25 @@ def _evaluate_packet_lane(
                 assert state["ups-mode"] == 0
                 assert operands["su"] == 0
                 value = operands["src"] & 0xFFFF
-            elif descriptor_key == "narrow.2x.b-to-w.unsigned.configured":
+            elif descriptor_key in (
+                "narrow.2x.b-to-w.signed.configured",
+                "narrow.2x.b-to-w.unsigned.configured",
+            ):
                 assert state["saturation"] in (0, 1)
                 assert state["rounding"] in (0, 12)
                 assert state["srs-mode"] == 0
-                value = operands["src"] & 0xFFFFFFFF
+                # The accumulator is signed. The sign control selects
+                # the saturation range of the destination halfword.
+                value = _s32(operands["src"])
                 value = (
-                    _round_unsigned_to_even(value, operands["su"])
+                    _round_signed_to_even(value, operands["su"])
                     if state["rounding"] == 12
                     else value >> operands["su"]
                 )
                 if state["saturation"]:
-                    value = min(value, 0xFFFF)
-            elif descriptor_key == "narrow.2x.b-to-w.signed.configured":
-                assert state["saturation"] == 1
-                assert state["rounding"] == 12
-                assert state["srs-mode"] == 0
-                rounded = _round_signed_to_even(_s32(operands["src"]), operands["su"])
-                value = min(max(rounded, -(1 << 15)), (1 << 15) - 1) & 0xFFFF
+                    minimum = -(1 << 15) if ".signed." in descriptor_key else 0
+                    value = min(max(value, minimum), minimum + 0xFFFF)
+                value &= 0xFFFF
             elif descriptor_key in (
                 "pack.w.trunc.configured",
                 "pack.x.trunc.configured",

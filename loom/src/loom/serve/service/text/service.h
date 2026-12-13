@@ -51,6 +51,9 @@ typedef struct loom_serve_text_service_options_t {
   // Exact intermediate token prefixes shared across sessions; zero disables.
   // Native endpoints are reserved separately from idle histories/explicit pins.
   iree_host_size_t prefix_cache_capacity;
+  // Soft target for one contended scheduling turn in nanoseconds. Zero keeps
+  // exact wide scheduling. An indivisible turn may exceed this target.
+  iree_duration_t scheduling_quantum;
   // Reporting interval in nanoseconds; zero disables periodic heartbeats.
   iree_duration_t heartbeat_interval;
   // Execution choice; the planner and HTTP lifecycle are shared by all modes.
@@ -141,8 +144,9 @@ iree_status_t loom_serve_text_service_try_open_checkpoint(
 // replacement fits. Host image bytes are reported separately from device pages.
 // prefix_cache_capacity enables exact consumed-token reuse across fresh named
 // and untagged requests. Natural intermediate prefill frontiers cover new
-// branches. Spare records can retain a descendant near the prompt's end;
-// extending an existing branch never evicts another endpoint.
+// branches. Spare records retain descendants near the prompt's end. When full,
+// a descendant can replace its deepest ancestor only while an earlier matching
+// checkpoint remains. New branches use ordinary LRU replacement.
 // Lookup leaves at least one known input to establish selection normally.
 // Automatic prefixes yield before idle histories under admission pressure,
 // including replaying a selected prefix if keeping it prevents admission.

@@ -116,6 +116,14 @@ typedef iree_status_t (*loom_greedy_rewrite_op_fn_t)(
     void* user_data, loom_greedy_rewrite_driver_t* driver, loom_op_t* op,
     loom_greedy_rewrite_result_t* result, bool* out_changed);
 
+// Builds a replacement for one regionless, single-result root, or returns
+// LOOM_VALUE_ID_INVALID. New operations precede the root and may read its
+// inputs. Existing operations and their operand edges stay intact until all
+// replacements in the batch have been built.
+typedef iree_status_t (*loom_greedy_build_value_fn_t)(
+    void* user_data, loom_rewriter_t* rewriter, loom_op_t* op,
+    loom_value_id_t* out_value);
+
 typedef void (*loom_greedy_rewrite_changed_fn_t)(
     void* user_data, loom_greedy_rewrite_driver_t* driver);
 
@@ -134,8 +142,8 @@ typedef struct loom_greedy_rewrite_callbacks_t {
   loom_greedy_rewrite_cleanup_region_fn_t cleanup_region;
 
   // Optional hook called once per fixed-point iteration after any
-  // fact-independent rewrite batch has completed and the worklist has been
-  // reseeded. Pending facts are published first.
+  // fact-independent rewrite batch. Pending facts are published first.
+  // Two-phase runs then seed the ordinary worklist from the surviving IR.
   loom_greedy_rewrite_before_worklist_fn_t before_worklist;
 
   // Optional fact-independent rewrite hook. When present, the driver drains a
@@ -186,16 +194,31 @@ void loom_greedy_rewrite_result_record_change(
     loom_greedy_rewrite_result_t* result, const loom_rewriter_t* rewriter,
     loom_greedy_rewrite_change_flags_t flags);
 
-// Publishes pending facts, prepares one action per matching root, then applies
-// the complete batch in reverse preorder without intervening fact publication.
-// All decisions are made before the first mutation; preparation failure leaves
-// IR unchanged. Action storage is released before returning. The active
-// driver's next fact observer must publish the resulting mutations as usual.
+// Publishes pending facts and prepares one action per matching live root.
+// Applies regionless actions in reverse preorder, then inlines the selected
+// alternatives using live tuples and preserving source effect order.
+// Preparation failure leaves IR unchanged. The next fact observer must
+// publish the resulting mutations as usual.
 iree_status_t loom_greedy_rewrite_apply_prepared(
     loom_greedy_rewrite_driver_t* driver, loom_region_t* region,
     loom_rewrite_prepare_callback_t prepare,
     const loom_greedy_rewrite_callbacks_t* callbacks,
     loom_greedy_rewrite_result_t* result);
+
+// Builds expressions against their original inputs, then substitutes the
+// results in reverse SSA order and publishes the batch. A builder may forward
+// an existing input, including the result of another root in the same block.
+iree_status_t loom_greedy_rewrite_block_values(
+    loom_rewriter_t* rewriter, loom_block_t* block,
+    loom_greedy_build_value_fn_t build, void* user_data,
+    loom_greedy_rewrite_result_t* result);
+
+// Applies a value builder to every block, visiting nested blocks first.
+iree_status_t loom_greedy_rewrite_values(loom_rewriter_t* rewriter,
+                                         loom_region_t* region,
+                                         loom_greedy_build_value_fn_t build,
+                                         void* user_data,
+                                         loom_greedy_rewrite_result_t* result);
 
 // Runs greedy rewriting on an explicit region tree. |function| and |parent_op|
 // describe the region to policy callbacks; the driver does not rediscover or

@@ -96,6 +96,7 @@ class LowAllocationTargetConstraintsTest : public ::testing::Test {
         /*arg_types=*/nullptr, /*arg_types_count=*/0,
         /*result_types=*/nullptr, /*result_count=*/0,
         /*tied_results=*/nullptr, /*tied_result_count=*/0,
+        loom_parameterized_attr_array_empty(),
         /*predicates=*/nullptr, /*predicates_count=*/0, LOOM_LOCATION_UNKNOWN,
         &function_op_));
     loom_builder_enter_region(&builder, function_op_,
@@ -415,6 +416,7 @@ TEST_F(LowAllocationTargetConstraintsTest,
       &constraints));
 
   const loom_low_call_clobber_t common_clobber = {spillable_id, r1, 1};
+  // The assignment uses candidate zero, but the clobber names r2 itself.
   const loom_low_call_clobber_t callee_clobber = {fixed_r2_id, r2, 1};
   EXPECT_EQ(
       loom_low_allocation_target_constraints_reg_class_call_preserved_unit_capacity(

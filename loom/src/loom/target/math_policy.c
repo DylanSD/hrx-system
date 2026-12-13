@@ -400,6 +400,8 @@ bool loom_target_math_policy_prefers_fma(
   _(ATAN2F, op_atan2f, "atan2f")                         \
   _(TANF, op_tanf, "tanf")                               \
   _(ERFCF, op_erfcf, "erfcf")                            \
+  _(SINPIF, op_sinpif, "sinpif")                         \
+  _(COSPIF, op_cospif, "cospif")                         \
   _(REMF, op_remf, "remf")
 
 #define LOOM_TARGET_MATH_LANE_DOMAIN_NAMES(_) \
@@ -412,12 +414,19 @@ bool loom_target_math_policy_prefers_fma(
   _(LOGISTIC_EXP2_F32, recipe_logistic_exp2_f32, "logistic-exp2-f32")          \
   _(SILU_LOGISTIC_F32, recipe_silu_logistic_f32, "silu-logistic-f32")          \
   _(SOFTPLUS_EXP2_F32, recipe_softplus_exp2_f32, "softplus-exp2-f32")          \
+  _(FIXED_POWER, recipe_fixed_power, "fixed-power")                            \
+  _(GRADUAL_EXP2_F32, recipe_gradual_exp2_f32, "gradual-exp2-f32")             \
   _(EXP_EXP2_F32, recipe_exp_exp2_f32, "exp-exp2-f32")                         \
   _(GELU_TANH_F32, recipe_gelu_tanh_f32, "gelu-tanh-f32")                      \
   _(GELU_LOGISTIC_F32, recipe_gelu_logistic_f32, "gelu-logistic-f32")          \
   _(ERF_RATIONAL_F32, recipe_erf_rational_f32, "erf-rational-f32")             \
   _(GELU_ERF_F32, recipe_gelu_erf_f32, "gelu-erf-f32")                         \
   _(WIDEN_F32_ROUND, recipe_widen_f32_round, "widen-f32-round")                \
+  _(REMAINDER_U32, recipe_remainder_u32, "remainder-u32")                      \
+  _(REMAINDER_U64, recipe_remainder_u64, "remainder-u64")                      \
+  _(FP8_QUOTIENT_F32, recipe_fp8_quotient_f32, "fp8-quotient-f32")             \
+  _(FP8_FINITE_ARITHMETIC, recipe_fp8_finite_arithmetic,                       \
+    "fp8-finite-arithmetic")                                                   \
   _(LOG_LOG2_F32, recipe_log_log2_f32, "log-log2-f32")                         \
   _(SIN_TURNS_F32, recipe_sin_turns_f32, "sin-turns-f32")                      \
   _(COS_TURNS_F32, recipe_cos_turns_f32, "cos-turns-f32")                      \
@@ -438,10 +447,12 @@ bool loom_target_math_policy_prefers_fma(
   _(TRIGONOMETRIC_F32, recipe_trigonometric_f32, "trigonometric-f32")          \
   _(PRESERVE_TRIGONOMETRIC_ZEROS, recipe_preserve_trigonometric_zeros,         \
     "preserve-trigonometric-zeros")                                            \
-  _(APPROXIMATE_LOGARITHM, recipe_approximate_logarithm,                       \
-    "approximate-logarithm")                                                   \
-  _(APPROXIMATE_EXPONENTIAL, recipe_approximate_exponential,                   \
-    "approximate-exponential")
+  _(RANGE_REDUCED_LOGARITHM, recipe_range_reduced_logarithm,                   \
+    "range-reduced-logarithm")                                                 \
+  _(RANGE_REDUCED_EXPONENTIAL, recipe_range_reduced_exponential,               \
+    "range-reduced-exponential")                                               \
+  _(FOLDED_TURNS, recipe_folded_turns, "folded-turns")                         \
+  _(REDUCED_RADIANS, recipe_reduced_radians, "reduced-radians")
 
 typedef struct loom_target_math_name_strings_t {
 #define LOOM_TARGET_MATH_NAME_FIELD(name, field, value) \

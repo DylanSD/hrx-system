@@ -51,7 +51,7 @@ iree_status_t loom_aie2p_native_select_progress(
     if (!input) {
       continue;
     }
-    const loom_pipeline_transport_input_phase_t* tail =
+    const loom_pipeline_transport_phase_t* tail =
         &input->source->phases[input->source->phase_count - 1];
     if (!input->repeat &&
         (input->source->admissions != 1 || tail->period != tail->transfers)) {
@@ -148,7 +148,7 @@ iree_status_t loom_aie2p_native_select_progress(
              ++j) {
           phases[phase_index++] = loom_pipeline_invocations_channel_index(
               &realization->invocations,
-              worker->transport.input->phases[j].reservation->channel);
+              worker->transport.input->phases[j].admission->channel);
         }
       }
       for (iree_host_size_t j = 0; j < worker->channels.action_count; ++j) {
@@ -301,14 +301,8 @@ iree_status_t loom_aie2p_native_add_refill(
     worker->refills = group;
   }
   const uint16_t queue_index = engine;
-  const uint64_t base =
-      (uint64_t)tile->coordinate.column << context->family->column_shift |
-      (uint64_t)tile->coordinate.row << context->family->row_shift;
-  const uint32_t address =
-      (uint32_t)(loom_xdna_register_field_address(
-                     context->family, layout->directions[direction - 1].start,
-                     tile->coordinate, &queue_index) -
-                 base);
+  const uint32_t address = loom_xdna_register_field_offset(
+      layout->directions[direction - 1].start, &queue_index);
   const uint32_t tail = repetitions % window;
   const uint32_t final_task =
       loom_xdna_register_field_encode(layout->directions[direction - 1].start,

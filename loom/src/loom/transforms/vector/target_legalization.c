@@ -147,7 +147,13 @@ static iree_status_t loom_vector_legalize_descriptor(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
     loom_target_legalizer_result_t* out_result) {
-  (void)entry;
+  return loom_vector_legalize_bounded_lanes(UINT32_MAX, context, op,
+                                            out_result);
+}
+
+iree_status_t loom_vector_legalize_bounded_lanes(
+    uint32_t max_unrolled_lanes, loom_target_legalization_context_t* context,
+    loom_op_t* op, loom_target_legalizer_result_t* out_result) {
   *out_result = (loom_target_legalizer_result_t){
       .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
   };
@@ -165,8 +171,8 @@ static iree_status_t loom_vector_legalize_descriptor(
     return iree_ok_status();
   }
   bool rewritten = false;
-  IREE_RETURN_IF_ERROR(loom_vector_descriptor_to_scalar_rewrite_op(
-      context->pass, context->rewriter, op, &rewritten));
+  IREE_RETURN_IF_ERROR(loom_vector_descriptor_to_scalar_bounded_rewrite_op(
+      context->pass, context->rewriter, op, max_unrolled_lanes, &rewritten));
   if (rewritten) {
     *out_result = (loom_target_legalizer_result_t){
         .action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN,
@@ -274,7 +280,8 @@ static iree_status_t loom_vector_legalize_bitstream(
       if (source_op != NULL && loom_vector_load_isa(source_op)) {
         if (context->vector_packet_policy != NULL) {
           IREE_RETURN_IF_ERROR(loom_vector_packet_legalize_load(
-              context, source_op, context->vector_packet_policy, &rewritten));
+              context, source_op, context->vector_packet_policy,
+              /*require_native_memory=*/false, &rewritten));
         } else {
           IREE_RETURN_IF_ERROR(loom_vector_packet_prepare_bitstream_source_load(
               context, source_op, &rewritten));
@@ -1120,13 +1127,12 @@ static iree_status_t loom_vector_legalize_mma(
   *out_result = (loom_target_legalizer_result_t){
       .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
   };
-  if (context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
-    *out_result = (loom_target_legalizer_result_t){
-        .action = LOOM_TARGET_LEGALIZER_ACTION_DEFER,
-    };
-    return iree_ok_status();
-  }
-  if (loom_vector_mma_has_fragment_store_user(context->module, op)) {
+  // Form the clamp before packetizing its comparisons and selections, even
+  // if a fragment store can take over the inner wrapping reduction.
+  if (!iree_any_bit_set(loom_vector_mma_flags(op),
+                        LOOM_VECTOR_MMAFLAGS_SATURATE) &&
+      (context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL ||
+       loom_vector_mma_has_fragment_store_user(context->module, op))) {
     *out_result = (loom_target_legalizer_result_t){
         .action = LOOM_TARGET_LEGALIZER_ACTION_DEFER,
     };
@@ -1138,6 +1144,10 @@ static iree_status_t loom_vector_legalize_mma(
       loom_vector_mma_options(context);
   IREE_RETURN_IF_ERROR(loom_vector_mma_to_scalar_rewrite_op(
       context->pass, context->rewriter, op, options, &rewritten));
+  if (!rewritten && context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
+    return iree_ok_status();
+  }
   *out_result = (loom_target_legalizer_result_t){
       .action = rewritten
                     ? LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN
@@ -1232,7 +1242,7 @@ static iree_status_t loom_vector_legalize_extract(
   if (!rewritten && context->vector_packet_policy != NULL &&
       !iree_any_bit_set(
           context->vector_packet_policy->flags,
-          LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_STORE_COMPUTED_PACKETS_ONLY) &&
+          LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_SCALAR_MEMORY_FOR_COMPUTE) &&
       !context->source_function_has_unsupported_vector_carrier) {
     const loom_value_id_t source = loom_vector_extract_source(op);
     const loom_value_t* source_value =
@@ -1241,10 +1251,11 @@ static iree_status_t loom_vector_legalize_extract(
                                ? NULL
                                : loom_value_def_op(source_value);
     if (source_op != NULL && loom_vector_load_isa(source_op)) {
-      // Native-memory targets preserve the load's selected packets before
-      // scalar extraction. Scalar-memory targets keep pure loads scalar.
+      // A native-memory target can project the captured load before extraction.
+      // Targets that scalarize computation inputs select memory at the load.
       IREE_RETURN_IF_ERROR(loom_vector_packet_legalize_load(
-          context, source_op, context->vector_packet_policy, &rewritten));
+          context, source_op, context->vector_packet_policy,
+          /*require_native_memory=*/false, &rewritten));
     }
   }
   // Keep the flat access normal form through a structural alias.

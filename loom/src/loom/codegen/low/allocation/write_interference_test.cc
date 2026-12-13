@@ -172,7 +172,8 @@ class WriteInterferenceTest : public ::testing::Test {
     IREE_CHECK_OK(loom_low_func_def_build(
         &builder, 0, 0, 0, 0, 0, 0, 0, 0, 0, name, {}, 0, {}, {},
         LOOM_STRING_ID_INVALID, {}, loom_symbol_ref_t{0, symbol}, &type, 1,
-        nullptr, 0, nullptr, 0, nullptr, 0, LOOM_LOCATION_UNKNOWN, &function_));
+        nullptr, 0, nullptr, 0, {}, nullptr, 0, LOOM_LOCATION_UNKNOWN,
+        &function_));
     loom_region_t* body = loom_low_func_def_body(function_);
     loom_builder_enter_region(&builder, function_, body);
     values_[0] = loom_region_entry_arg_id(body, 0);
@@ -340,8 +341,9 @@ class WriteInterferenceTest : public ::testing::Test {
     IREE_ASSERT_OK(loom_low_storage_identity_build(&domain_, 0, &module_->arena,
                                                    &storage_origins));
     IREE_ASSERT_OK(loom_low_allocation_placement_build(
-        &constraints, body, &domain_, storage_origins, &liveness_, nullptr, 0,
-        {}, {}, &module_->arena, &module_->arena, &placement_, &preferences));
+        &constraints, &loop_nest_, &domain_, storage_origins, &liveness_,
+        nullptr, 0, {}, {}, &module_->arena, &module_->arena, &placement_,
+        &preferences));
     assignments_.resize(domain_.value_count);
     assignment_indices_.resize(domain_.value_count);
     for (uint32_t i = 0; i < domain_.value_count; ++i) {

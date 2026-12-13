@@ -25,7 +25,7 @@ func.def @float_arithmetic_bf16(%a: bf16, %b: bf16) -> (bf16, bf16) {
 low.func.def target<spirv.logical.core> abi(shader_entry_point) @float_arithmetic_bf16(%a: reg<spirv.id : bf16>, %b: reg<spirv.id : bf16>) -> (reg<spirv.id : bf16>, reg<spirv.id : bf16>) asm {
   %18 = OpFConvert.bf16.f32 %a
   %19 = OpFConvert.bf16.f32 %b
-  %20 = OpFAdd.f32 %18, %19 {allow_contraction = 1}
+  %20 = OpFAdd.f32 %18, %19 {fastmath = 32}
   %21 = OpBitcast.f32.i32 %20 : reg<spirv.id>
   %22 = OpConstant.i32 16 : reg<spirv.id>
   %23 = OpShiftRightLogical %21, %22 : reg<spirv.id>
@@ -44,7 +44,7 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @float_arithmeti
   %36 = OpSelect %33, %35, %29 : reg<spirv.id>
   %37 = OpBitcast.i32.v2bf16 %36 : reg<spirv.id>
   %sum = OpCompositeExtract.v2bf16.bf16 %37, 0
-  %39 = OpFMul.f32 %18, %19 {allow_contraction = 1}
+  %39 = OpFMul.f32 %18, %19 {fastmath = 32}
   %40 = OpBitcast.f32.i32 %39 : reg<spirv.id>
   %42 = OpShiftRightLogical %40, %22 : reg<spirv.id>
   %44 = OpBitwiseAnd %42, %24 : reg<spirv.id>
@@ -59,3 +59,18 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @float_arithmeti
   %product = OpCompositeExtract.v2bf16.bf16 %56, 0
   return %sum, %product
 }
+
+// ====
+// RUN: with-checks compile-report target=spirv:vulkan1.3+bda+extended-types pipeline=source-low
+
+// Three operations share two FP8 operands. Eager legalization should expand
+// each source conversion once, however many instructions it uses to do so.
+func.def @shared_fp8_operands(%lhs: f8E4M3, %rhs: f8E4M3) -> (f8E4M3, f8E4M3, f8E4M3) {
+  %sum = scalar.addf %lhs, %rhs : f8E4M3
+  %difference = scalar.subf %lhs, %rhs : f8E4M3
+  %product = scalar.mulf %lhs, %rhs : f8E4M3
+  func.return %sum, %difference, %product : f8E4M3, f8E4M3, f8E4M3
+}
+
+// ----
+CHECK-COUNT-2: *function=shared_fp8_operands source_op=scalar.extf mode=eager *action=rewritten *

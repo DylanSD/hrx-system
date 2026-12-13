@@ -12,6 +12,8 @@
 #include "iree/testing/status_matchers.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/input.h"
 #include "loom/target/arch/amd/xdna/array/facts.h"
+#include "loom/target/arch/amd/xdna/error_catalog.h"
+#include "loom/testing/diagnostic_matchers.h"
 
 namespace {
 
@@ -82,7 +84,7 @@ class DmaQueuesTest : public ::testing::Test {
     iree_arena_deinitialize(&arena_);
     iree_arena_block_pool_deinitialize(&blocks_);
   }
-  void Assign() {
+  void Assign(bool expect_valid = true) {
     std::vector<iree_host_size_t> distributions;
     for (size_t i = 0; i < realization_.invocations.worker_count; ++i) {
       if (context_.workers[i].distribution_plan) {
@@ -93,7 +95,7 @@ class DmaQueuesTest : public ::testing::Test {
     IREE_ASSERT_OK(loom_aie2p_native_assign_dma_queues(
         &context_, &realization_, distributions.data(), distributions.size(),
         &valid));
-    ASSERT_TRUE(valid);
+    ASSERT_EQ(valid, expect_valid);
   }
 
   // Root state coexists with two children of one serial scope.
@@ -351,6 +353,50 @@ TEST_F(DmaQueuesTest, ShimOverflowPreservesCompleteSerialLifetimeClasses) {
           1);
     }
   }
+}
+
+TEST_F(DmaQueuesTest, ReceivePressurePreservesAvailableSendQueues) {
+  auto shim = *tiles_[0].facts;
+  shim.dma.channel_counts[1] = 1;
+  tiles_[0].facts = &shim;
+  // Two simultaneous senders fit. Only one of two simultaneous receivers
+  // can stay on their preferred shim. The other uses the adjacent column.
+  loom_aie2p_native_dma_path_t paths[4] = {};
+  for (size_t i = 0; i < IREE_ARRAYSIZE(paths); ++i) {
+    paths[i].ingress = i < 2;
+    paths[i].local = &tiles_[1];
+    paths[i].shim = &tiles_[0];
+    if (i) {
+      paths[i - 1].next_demand = &paths[i];
+    }
+  }
+  for (auto& worker : workers_) {
+    worker = {};
+  }
+  workers_[0].transfer_paths = paths;
+  context_.dma_queue_count = 8;
+  Assign();
+  EXPECT_EQ(paths[0].shim, &tiles_[0]);
+  EXPECT_EQ(paths[1].shim, &tiles_[0]);
+  EXPECT_NE(paths[0].shim_engine, paths[1].shim_engine);
+  EXPECT_EQ(paths[2].shim, &tiles_[0]);
+  EXPECT_EQ(paths[3].shim, &tiles_[context_.family->row_count]);
+  EXPECT_EQ(paths[2].shim_engine, paths[3].shim_engine);
+}
+
+TEST_F(DmaQueuesTest, ShimOverflowCannotBorrowOutsideThePartition) {
+  context_.family = &loom_xdna_npu2_partitions[0];
+  // Two long-lived inputs plus one phased input need three send queues.
+  loom_aie2p_native_dma_path_t extra = ordinary_;
+  extra.local = &tiles_[2];
+  ordinary_.next_demand = &extra;
+  context_.dma_queue_count += 2;
+
+  loom::testing::DiagnosticEmissionCapture capture;
+  pass_.diagnostic_emitter = capture.emitter();
+  Assign(/*expect_valid=*/false);
+  ASSERT_EQ(capture.emissions.size(), 1u);
+  EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_066);
 }
 
 TEST_F(DmaQueuesTest, OrdinaryAndPhasedIngressShareRelocatedSerialQueue) {

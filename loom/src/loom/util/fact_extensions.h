@@ -569,6 +569,12 @@ bool loom_value_facts_query_uniform_element(
     const loom_fact_context_t* context, loom_value_facts_t facts,
     loom_value_fact_uniform_element_t* out);
 
+// True if the numeric summary or every retained vector lane is positive,
+// normal, and finite. A null context uses the numeric summary alone.
+bool loom_value_facts_all_positive_normal_finite(
+    const loom_fact_context_t* context, loom_type_t type,
+    loom_value_facts_t facts);
+
 // Creates common facts for an all-static vector and retains explicit per-lane
 // facts when the vector is small.
 // Float predicates and exact destination formats common to every lane are also
@@ -618,8 +624,9 @@ bool loom_value_fact_vector_iota_bounds(loom_value_fact_vector_iota_t iota,
                                         uint64_t maximum_lane_count,
                                         int64_t* out_lower, int64_t* out_upper);
 
-// Returns inclusive integer bounds across every logical lane represented by a
-// uniform-element, small-static-lanes, or vector-iota extension. Iota bounds
+// Returns inclusive integer bounds across every logical lane from a numeric
+// summary or a uniform-element, small-static-lanes, or vector-iota extension.
+// A numeric summary bounds each lane independently of the other lanes. Iotas
 // use |maximum_lane_count| as either the exact static lane count or a proven
 // upper bound; UINT64_MAX means the lane count is unavailable. Empty explicit
 // lane lists and zero-count iotas report the canonical empty interval [0, -1].
@@ -650,6 +657,11 @@ iree_status_t loom_value_facts_make_encoding_summary(
 bool loom_value_facts_query_encoding_summary(
     const loom_fact_context_t* context, loom_value_facts_t facts,
     loom_value_fact_encoding_summary_t* out);
+
+// Returns the storage memory space of a buffer or view reference. An absent
+// reference fact or a different value domain yields UNKNOWN.
+loom_value_fact_memory_space_t loom_value_facts_reference_memory_space(
+    const loom_fact_context_t* context, loom_value_facts_t facts);
 
 // Creates facts for a buffer storage root.
 iree_status_t loom_value_facts_make_buffer_reference(

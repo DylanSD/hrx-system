@@ -9,8 +9,9 @@
 // Cleanup separates fact-independent rewrites from four observing phases.
 // Fact-independent patterns may prepare root-local actions from coherent facts
 // once, then run structural callbacks in the driver's non-observing batch.
-// Region-initialization patterns run once in region preorder before the first
-// worklist is processed.
+// Region-initialization patterns run once in region preorder. After edge
+// initialization and preservation of pending relations, the first pre-fold
+// pattern for a root may prepare a rewrite or a structured branch choice.
 // Universal pre-fold patterns run before constant folding, universal post-type
 // patterns run after type propagation, and source-combine patterns run after
 // structural canonicalization only while source representations remain legal.
@@ -41,6 +42,16 @@ typedef struct loom_cleanup_pattern_context_t {
   loom_symbolic_expr_context_t* symbolic_expression_context;
 } loom_cleanup_pattern_context_t;
 
+// Builds a replacement without changing existing operands or erasing the root.
+// A miss returns LOOM_VALUE_ID_INVALID. The normal dialect canonicalizer owns
+// the same rule when its root cannot join a block of substitutions.
+typedef iree_status_t (*loom_cleanup_build_value_fn_t)(
+    loom_op_t* op, loom_rewriter_t* rewriter, loom_value_id_t* out_value);
+
+// Selects the root-local part of an operation's dialect canonicalizer, if any.
+typedef loom_cleanup_build_value_fn_t (*loom_cleanup_lookup_value_builder_fn_t)(
+    loom_op_kind_t kind);
+
 // Ordered provider lists selected by one compiler composition.
 typedef struct loom_cleanup_pattern_provider_set_t {
   // Structural patterns with optional initial read-only preparation.
@@ -53,6 +64,8 @@ typedef struct loom_cleanup_pattern_provider_set_t {
   loom_rewrite_pattern_provider_list_t universal_post_type;
   // Source representation combines disabled after target legalization.
   loom_rewrite_pattern_provider_list_t source_combine;
+  // Optional operation-kind lookup for batched dialect substitutions.
+  loom_cleanup_lookup_value_builder_fn_t lookup_value_builder;
   // Dialect-backed special-value recognition and builders, or NULL.
   const loom_cleanup_special_value_policy_t* special_value_policy;
   // Dialect-backed SSA fact and carrier refinement builders, or NULL.
@@ -71,6 +84,8 @@ typedef struct loom_cleanup_pattern_registry_t {
   const loom_rewrite_pattern_registry_t* universal_post_type;
   // Source representation combines disabled after target legalization.
   const loom_rewrite_pattern_registry_t* source_combine;
+  // Optional operation-kind lookup for batched dialect substitutions.
+  loom_cleanup_lookup_value_builder_fn_t lookup_value_builder;
   // Dialect-backed special-value recognition and builders, or NULL.
   const loom_cleanup_special_value_policy_t* special_value_policy;
   // Dialect-backed SSA fact and carrier refinement builders, or NULL.

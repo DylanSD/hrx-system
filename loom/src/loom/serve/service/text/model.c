@@ -421,6 +421,7 @@ iree_status_t loom_serve_text_load_allocate(
       (uint64_t)options->pool_capacity > INT64_MAX ||
       options->checkpoint_capacity > INT32_MAX ||
       (options->checkpoint_capacity && !pooled) ||
+      (options->cache_reservation_limit_bytes && !pooled) ||
       (options->pool_capacity && options->cache_limit_bytes) ||
       (pooled && !options->span_capacity)) {
     return iree_make_status(
@@ -428,6 +429,12 @@ iree_status_t loom_serve_text_load_allocate(
         "invalid model capacities; pooled KV and drafting "
         "require a positive span budget, "
         "and draft depth must fit the result token capacity");
+  }
+  if (options->draft_depth >= options->prefill_capacity) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "prefill_capacity %zu must fit the anchor and %zu draft proposals",
+        options->prefill_capacity, options->draft_depth);
   }
   loom_serve_text_load_t* load = NULL;
   IREE_RETURN_IF_ERROR(
@@ -980,6 +987,11 @@ iree_host_size_t loom_serve_text_model_draft_depth(
   return model->draft_depth;
 }
 
+iree_host_size_t loom_serve_text_model_verification_stop_capacity(
+    const loom_serve_text_model_t* model) {
+  return model->source.verification_stop_capacity;
+}
+
 iree_host_size_t loom_serve_text_model_checkpoint_capacity(
     const loom_serve_text_model_t* model) {
   return model->state.checkpoints.capacity;
@@ -1118,7 +1130,6 @@ static iree_status_t loom_serve_text_submit_step(
     loom_serve_text_row_t* row, int32_t initialize,
     loom_runtime_execution_frontier_t* out_frontier) {
   loom_serve_text_model_t* model = row->model;
-  IREE_RETURN_IF_ERROR(loom_runtime_residency_acquire(model->residency));
   iree_vm_variant_t arguments[TEXT_BINDING_COUNT + 4] = {
       iree_vm_buffer_variant_from_ptr_borrowed(&model->source.vm_types,
                                                model->source.control_state),
@@ -2064,19 +2075,91 @@ static void loom_serve_text_logprobs_complete(loom_serve_text_model_t* model,
   result->has_logprob = true;
 }
 
-iree_status_t loom_serve_text_model_submit_epoch(
+enum {
+  TEXT_VERIFICATION_STOP_FIELD_COUNT =
+      1 + LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY,
+};
+
+static iree_status_t loom_serve_text_validate_verification_stops(
+    const loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    bool* out_has_stops) {
+  *out_has_stops = false;
+  if (!verification_stops) {
+    return iree_ok_status();
+  }
+  for (iree_host_size_t i = 0; i < span_count; ++i) {
+    const loom_serve_text_verification_stops_t* stops = &verification_stops[i];
+    if (stops->count > LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY) {
+      return iree_make_status(
+          IREE_STATUS_OUT_OF_RANGE,
+          "verification stop count for span %zu exceeds capacity %d", i,
+          LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY);
+    }
+    *out_has_stops |= stops->count != 0;
+    for (uint32_t j = 0; j < stops->count; ++j) {
+      const int32_t token = stops->token_ids[j];
+      if (token < 0 || token == model->source.eos_token) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "invalid verification stop token for span %zu",
+                                i);
+      }
+      for (uint32_t k = 0; k < j; ++k) {
+        if (token == stops->token_ids[k]) {
+          return iree_make_status(
+              IREE_STATUS_INVALID_ARGUMENT,
+              "duplicate verification stop token for span %zu", i);
+        }
+      }
+    }
+  }
+  return iree_ok_status();
+}
+
+static void loom_serve_text_write_verification_stops(
+    iree_host_size_t span_count,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    iree_byte_span_t target) {
+  const iree_host_size_t record_bytes =
+      TEXT_VERIFICATION_STOP_FIELD_COUNT * sizeof(uint32_t);
+  memset(target.data, 0, span_count * record_bytes);
+  if (!verification_stops) {
+    return;
+  }
+  for (iree_host_size_t i = 0; i < span_count; ++i) {
+    uint8_t* record = target.data + i * record_bytes;
+    const loom_serve_text_verification_stops_t* stops = &verification_stops[i];
+    iree_unaligned_store_le_u32(record, stops->count);
+    for (uint32_t j = 0; j < stops->count; ++j) {
+      iree_unaligned_store_le_u32(record + (j + 1) * sizeof(uint32_t),
+                                  (uint32_t)stops->token_ids[j]);
+    }
+  }
+}
+
+static iree_status_t loom_serve_text_model_submit_epoch_impl(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
     const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
     loom_serve_text_capture_t** out_capture,
     loom_runtime_execution_frontier_t* out_frontier) {
+  *out_admission = LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   if (out_capture) {
     *out_capture = NULL;
   }
+  if (!span_count || span_count > model->span_capacity) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "epoch span count exceeds the submission budget");
+  }
+  bool has_verification_stops = false;
+  IREE_RETURN_IF_ERROR(loom_serve_text_validate_verification_stops(
+      model, span_count, verification_stops, &has_verification_stops));
   const bool encodes = model->source.mode == LOOM_SERVE_TEXT_MODE_ENCODE;
   if (encodes != (out_capture != NULL) ||
-      (encodes && (output_limits || continuation))) {
+      (encodes && (output_limits || continuation || has_verification_stops))) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "known-input encoding requires capture ownership "
                             "without speculative continuation");
@@ -2085,14 +2168,20 @@ iree_status_t loom_serve_text_model_submit_epoch(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "continuation requires speculative output limits");
   }
+  if (has_verification_stops && !output_limits) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "verification stops require speculative output limits");
+  }
+  if (has_verification_stops && !model->source.verification_stop_capacity) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "source package does not support speculative verification stops");
+  }
   if (output_limits &&
       !iree_any_bit_set(model->state.flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT)) {
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "draft artifacts were not loaded");
-  }
-  if (!span_count || span_count > model->span_capacity) {
-    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                            "epoch span count exceeds the submission budget");
   }
   // Validate the caller's plan before changing reusable payloads or submitting
   // any work. The device consumes this one established partition invariant.
@@ -2251,6 +2340,32 @@ iree_status_t loom_serve_text_model_submit_epoch(
     }
   }
 
+  if (verification_stops) {
+    for (iree_host_size_t i = 0; i < span_count; ++i) {
+      const loom_serve_text_verification_stops_t* stops =
+          &verification_stops[i];
+      if (!stops->count) {
+        continue;
+      }
+      const bool continues =
+          iree_unaligned_load_le_u32(continued + i * sizeof(uint32_t)) != 0;
+      if (!output_limits[i] && !continues) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "verification stops require speculative span %zu", i);
+      }
+      if (output_limits[i]) {
+        for (uint32_t j = 0; j < stops->count; ++j) {
+          if (spans[i].token_ids[0] == stops->token_ids[j]) {
+            return iree_make_status(
+                IREE_STATUS_INVALID_ARGUMENT,
+                "speculative span %zu already has a verification stop", i);
+          }
+        }
+      }
+    }
+  }
+
   for (iree_host_size_t i = 0; i < span_count; ++i) {
     const loom_serve_text_state_row_t* row =
         model->rows[spans[i].row_index]->state;
@@ -2282,6 +2397,9 @@ iree_status_t loom_serve_text_model_submit_epoch(
         (iree_host_size_t)next.capacity, model->host_allocator, &media));
   }
   iree_status_t status = iree_ok_status();
+  loom_serve_text_write_verification_stops(
+      span_count, verification_stops,
+      model->control.host.bytes[TEXT_HOST_VERIFICATION_STOPS]);
   iree_host_size_t input_count = loom_serve_text_epoch_plan_write(
       model->state.rows, model->control.host.bytes[TEXT_HOST_PLAN],
       model->control.host.bytes[TEXT_HOST_INPUT], span_count, spans,
@@ -2306,9 +2424,11 @@ iree_status_t loom_serve_text_model_submit_epoch(
         LOOM_SERVE_TEXT_MEDIA_PACKET_FEATURE_ALIGNMENT);
   }
   if (iree_status_is_ok(status)) {
-    status = loom_runtime_residency_acquire(model->residency);
+    status =
+        loom_runtime_residency_try_acquire(model->residency, out_admission);
   }
-  if (!iree_status_is_ok(status)) {
+  if (!iree_status_is_ok(status) ||
+      *out_admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
     loom_serve_text_media_epoch_deinitialize(&media);
     loom_serve_text_capture_release(capture);
     return status;
@@ -2354,12 +2474,18 @@ iree_status_t loom_serve_text_model_submit_epoch(
           model->control.host.buffers[TEXT_HOST_METADATA]),
       iree_vm_buffer_variant_from_ptr_borrowed(&model->source.vm_types,
                                                input_packet),
+      iree_vm_buffer_variant_from_ptr_borrowed(
+          &model->source.vm_types,
+          model->control.host.buffers[TEXT_HOST_VERIFICATION_STOPS]),
   };
   iree_vm_variant_t encode_results[4] = {0};
   if (iree_status_is_ok(status)) {
     status = loom_serve_text_invoke(
         model, model->control.encode_epoch,
-        iree_vm_variant_span_from_array(encode_arguments),
+        iree_vm_variant_span_from_ptr(
+            encode_arguments, model->source.verification_stop_capacity
+                                  ? IREE_ARRAYSIZE(encode_arguments)
+                                  : IREE_ARRAYSIZE(encode_arguments) - 1),
         iree_vm_variant_span_from_array(encode_results));
   }
   int32_t output_count = 0;
@@ -2489,6 +2615,67 @@ iree_status_t loom_serve_text_model_submit_epoch(
   return status;
 }
 
+iree_status_t loom_serve_text_model_try_submit_epoch(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  return loom_serve_text_model_submit_epoch_impl(
+      model, span_count, spans, output_limits, NULL, continuation,
+      out_admission, out_capture, out_frontier);
+}
+
+iree_status_t loom_serve_text_model_submit_epoch(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  loom_runtime_residency_admission_t admission;
+  IREE_RETURN_IF_ERROR(loom_serve_text_model_try_submit_epoch(
+      model, span_count, spans, output_limits, continuation, &admission,
+      out_capture, out_frontier));
+  if (admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "model residency is waiting for capacity");
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_model_try_submit_epoch_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  return loom_serve_text_model_submit_epoch_impl(
+      model, span_count, spans, output_limits, verification_stops, continuation,
+      out_admission, out_capture, out_frontier);
+}
+
+iree_status_t loom_serve_text_model_submit_epoch_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  loom_runtime_residency_admission_t admission;
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_model_try_submit_epoch_with_verification_stops(
+          model, span_count, spans, output_limits, verification_stops,
+          continuation, &admission, out_capture, out_frontier));
+  if (admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "model residency is waiting for capacity");
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_model_complete_epoch(
     loom_serve_text_model_t* model, loom_serve_text_result_t* out_results) {
   const loom_serve_text_media_epoch_t* media = &model->invocation.media;
@@ -2602,11 +2789,14 @@ iree_status_t loom_serve_text_model_complete_epoch(
 static iree_status_t loom_serve_text_epoch(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
     const loom_serve_text_continuation_t* continuation,
     loom_serve_text_result_t* out_results) {
   loom_runtime_execution_frontier_t frontier;
-  IREE_RETURN_IF_ERROR(loom_serve_text_model_submit_epoch(
-      model, span_count, spans, output_limits, continuation, NULL, &frontier));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_model_submit_epoch_with_verification_stops(
+          model, span_count, spans, output_limits, verification_stops,
+          continuation, NULL, &frontier));
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(model->execution));
   return loom_serve_text_model_complete_epoch(model, out_results);
 }
@@ -2614,7 +2804,8 @@ static iree_status_t loom_serve_text_epoch(
 iree_status_t loom_serve_text_model_epoch(loom_serve_text_model_t* model,
                                           iree_host_size_t span_count,
                                           const loom_serve_text_span_t* spans) {
-  return loom_serve_text_epoch(model, span_count, spans, NULL, NULL, NULL);
+  return loom_serve_text_epoch(model, span_count, spans, NULL, NULL, NULL,
+                               NULL);
 }
 
 iree_status_t loom_serve_text_model_verify(
@@ -2626,13 +2817,29 @@ iree_status_t loom_serve_text_model_verify(
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "draft artifacts were not loaded");
   }
-  return loom_serve_text_epoch(model, span_count, spans, output_limits,
+  return loom_serve_text_epoch(model, span_count, spans, output_limits, NULL,
                                continuation, out_results);
 }
 
-iree_status_t loom_serve_text_row_submit_prefill(
+iree_status_t loom_serve_text_model_verify_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_result_t* out_results) {
+  if (!iree_any_bit_set(model->state.flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "draft artifacts were not loaded");
+  }
+  return loom_serve_text_epoch(model, span_count, spans, output_limits,
+                               verification_stops, continuation, out_results);
+}
+
+iree_status_t loom_serve_text_row_try_submit_prefill(
     loom_serve_text_row_t* row, iree_host_size_t count,
-    const int32_t* token_ids, loom_runtime_execution_frontier_t* out_frontier) {
+    const int32_t* token_ids, loom_runtime_residency_admission_t* out_admission,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  *out_admission = LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   loom_serve_text_model_t* model = row->model;
   if (!count || count > model->source.prefill_capacity ||
@@ -2642,9 +2849,7 @@ iree_status_t loom_serve_text_row_submit_prefill(
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "prefill exceeds stage, context or reservation");
   }
-  row->step.kind = TEXT_STEP_PREFILL;
-  row->step.token_count = count;
-  row->step.start_time = iree_time_now();
+  const iree_time_t start_time = iree_time_now();
   if (iree_any_bit_set(model->state.flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT) ||
       model->state.cache.capacity) {
     const loom_serve_text_span_t span = {
@@ -2653,9 +2858,24 @@ iree_status_t loom_serve_text_row_submit_prefill(
         token_ids,
         LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
     };
-    return loom_serve_text_model_submit_epoch(model, 1, &span, NULL, NULL, NULL,
-                                              out_frontier);
+    iree_status_t status = loom_serve_text_model_try_submit_epoch(
+        model, 1, &span, NULL, NULL, out_admission, NULL, out_frontier);
+    if (iree_status_is_ok(status) &&
+        *out_admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+      row->step.kind = TEXT_STEP_PREFILL;
+      row->step.token_count = count;
+      row->step.start_time = start_time;
+    }
+    return status;
   }
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_residency_try_acquire(model->residency, out_admission));
+  if (*out_admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_ok_status();
+  }
+  row->step.kind = TEXT_STEP_PREFILL;
+  row->step.token_count = count;
+  row->step.start_time = start_time;
   IREE_RETURN_IF_ERROR(loom_serve_text_state_row_activate(row->state));
   uint8_t* input = model->control.host.bytes[TEXT_HOST_INPUT].data;
   const iree_host_size_t input_length =
@@ -2694,9 +2914,24 @@ iree_status_t loom_serve_text_row_submit_prefill(
   return status;
 }
 
-iree_status_t loom_serve_text_row_submit_decode(
+iree_status_t loom_serve_text_row_submit_prefill(
+    loom_serve_text_row_t* row, iree_host_size_t count,
+    const int32_t* token_ids, loom_runtime_execution_frontier_t* out_frontier) {
+  loom_runtime_residency_admission_t admission;
+  IREE_RETURN_IF_ERROR(loom_serve_text_row_try_submit_prefill(
+      row, count, token_ids, &admission, out_frontier));
+  if (admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "model residency is waiting for capacity");
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_row_try_submit_decode(
     loom_serve_text_row_t* row,
+    loom_runtime_residency_admission_t* out_admission,
     loom_runtime_execution_frontier_t* out_frontier) {
+  *out_admission = LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   if (!row->has_prediction) {
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
@@ -2711,9 +2946,7 @@ iree_status_t loom_serve_text_row_submit_decode(
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "decode exceeds request completion reservation");
   }
-  row->step.kind = TEXT_STEP_DECODE;
-  row->step.token_count = 1;
-  row->step.start_time = iree_time_now();
+  const iree_time_t start_time = iree_time_now();
   if (iree_any_bit_set(row->model->state.flags,
                        LOOM_SERVE_TEXT_STATE_FLAG_DRAFT) ||
       row->model->state.cache.capacity) {
@@ -2724,9 +2957,24 @@ iree_status_t loom_serve_text_row_submit_decode(
         &token,
         LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
     };
-    return loom_serve_text_model_submit_epoch(row->model, 1, &span, NULL, NULL,
-                                              NULL, out_frontier);
+    iree_status_t status = loom_serve_text_model_try_submit_epoch(
+        row->model, 1, &span, NULL, NULL, out_admission, NULL, out_frontier);
+    if (iree_status_is_ok(status) &&
+        *out_admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+      row->step.kind = TEXT_STEP_DECODE;
+      row->step.token_count = 1;
+      row->step.start_time = start_time;
+    }
+    return status;
   }
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_residency_try_acquire(row->model->residency, out_admission));
+  if (*out_admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_ok_status();
+  }
+  row->step.kind = TEXT_STEP_DECODE;
+  row->step.token_count = 1;
+  row->step.start_time = start_time;
   // The host row owns the input position and prediction regardless of which
   // schedule produced it. The isolated decode command consumes that snapshot.
   row->transfer.control[0] = (int32_t)row->state->position;
@@ -2759,6 +3007,19 @@ iree_status_t loom_serve_text_row_submit_decode(
     status = loom_serve_text_submit_step(row, 0, out_frontier);
   }
   return status;
+}
+
+iree_status_t loom_serve_text_row_submit_decode(
+    loom_serve_text_row_t* row,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  loom_runtime_residency_admission_t admission;
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_row_try_submit_decode(row, &admission, out_frontier));
+  if (admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "model residency is waiting for capacity");
+  }
+  return iree_ok_status();
 }
 
 iree_status_t loom_serve_text_row_complete_step(loom_serve_text_row_t* row) {

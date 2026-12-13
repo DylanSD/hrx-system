@@ -24,11 +24,11 @@ typedef struct loom_serve_text_consumer_vtable_t {
   bool (*is_blocked)(void* self);
   // Starts admitted output on the owner; metadata is borrowed for this call.
   iree_status_t (*begin)(void* self,
-                         const loom_serve_text_chat_response_t* response);
+                         const loom_serve_text_response_t* response);
   // Encodes one source-classified span on the finite CPU output loan. Scratch
   // is shared by that loan; no source view or scratch borrow escapes this call.
   iree_status_t (*append)(void* self,
-                          const loom_serve_text_chat_response_t* response,
+                          const loom_serve_text_response_t* response,
                           const loom_serve_text_chat_output_t* output,
                           iree_string_builder_t* scratch);
   // Encodes the complete successful source transaction on the same CPU loan.
@@ -36,7 +36,7 @@ typedef struct loom_serve_text_consumer_vtable_t {
   // and empty. Canonical retained history is independent of these outputs.
   // finish_reason is a process-lifetime classification, safe to retain.
   iree_status_t (*complete)(void* self,
-                            const loom_serve_text_chat_response_t* response,
+                            const loom_serve_text_response_t* response,
                             iree_string_builder_t* content,
                             iree_string_builder_t* reasoning,
                             loom_serve_text_tool_calls_t* calls,
@@ -57,15 +57,17 @@ typedef struct loom_serve_text_consumer_vtable_t {
                                    iree_const_byte_span_t bytes, bool final);
   // Consumes translation failure on the CPU loan, discarding partial staged
   // output and retaining a terminal result. Only encoding allocation can fail.
-  iree_status_t (*fail)(void* self, loom_serve_text_chat_flags_t flags,
+  iree_status_t (*fail)(void* self, loom_serve_text_request_flags_t flags,
                         iree_status_t failure);
   // Owner-only publication after CPU retirement. ready means the stage is
-  // empty and another epoch may run; progress means a stage was transferred.
+  // empty, the destination remains open, and another epoch may run; progress
+  // means a stage was transferred or terminal delivery closed the destination.
   // Output pressure returns OK/false without changing either slot.
   iree_status_t (*publish)(void* self, bool* out_ready, bool* out_progress);
   // Consumes a rejected receipt and its failure after preparation borrowers
-  // retire. Error-response allocation may fail; ownership is always consumed.
-  iree_status_t (*reject)(void* self, iree_status_t failure);
+  // retire. Error-response allocation failure belongs to this receipt and is
+  // consumed with it.
+  void (*reject)(void* self, iree_status_t failure);
   // Consumes the receipt after request storage and every borrower retire.
   // complete means final output was delivered, including a translated error;
   // false discards undelivered output. code preserves failure/cancellation.

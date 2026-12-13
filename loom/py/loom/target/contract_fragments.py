@@ -46,6 +46,13 @@ CONTRACT_FRAGMENT_REGISTRATIONS = (
         aliases=("amd_xdna_aie2p_core",),
     ),
     ContractFragmentRegistration(
+        key="amd.xdna.aie4.core",
+        module_name="loom.target.arch.amd.xdna.aie4.core_contract",
+        symbol_name="AIE4_CORE_CONTRACT_FRAGMENT",
+        dialect_ops_symbol_name="AIE4_CORE_CONTRACT_DIALECT_OPS",
+        aliases=("amd_xdna_aie4_core",),
+    ),
+    ContractFragmentRegistration(
         key="amdgpu.async",
         module_name="loom.target.arch.amdgpu.contracts.async",
         symbol_name="AMDGPU_ASYNC_CONTRACT_FRAGMENT",
@@ -178,6 +185,13 @@ CONTRACT_FRAGMENT_REGISTRATIONS = (
         aliases=("x86_avx2",),
     ),
     ContractFragmentRegistration(
+        key="x86.avx2.half",
+        module_name="loom.target.arch.x86.contracts.half_conversion",
+        symbol_name="X86_AVX2_HALF_CONTRACT_FRAGMENT",
+        dialect_ops_symbol_name="X86_AVX2_HALF_CONTRACT_DIALECT_OPS",
+        aliases=("x86_avx2_half",),
+    ),
+    ContractFragmentRegistration(
         key="x86.avx512",
         module_name="loom.target.arch.x86.contracts.avx512",
         symbol_name="X86_AVX512_CONTRACT_FRAGMENT",
@@ -204,13 +218,6 @@ CONTRACT_FRAGMENT_REGISTRATIONS = (
         symbol_name="X86_AVX_NE_CONVERT_CONTRACT_FRAGMENT",
         dialect_ops_symbol_name="X86_AVX_NE_CONVERT_CONTRACT_DIALECT_OPS",
         aliases=("x86_avx_ne_convert",),
-    ),
-    ContractFragmentRegistration(
-        key="x86.f16c",
-        module_name="loom.target.arch.x86.contracts.f16c",
-        symbol_name="X86_F16C_CONTRACT_FRAGMENT",
-        dialect_ops_symbol_name="X86_F16C_CONTRACT_DIALECT_OPS",
-        aliases=("x86_f16c",),
     ),
     ContractFragmentRegistration(
         key="x86.packed_dot",

@@ -12,6 +12,8 @@
 #include "loom/runtime/program/program.h"
 #include "loom/serve/service/reasoning.h"
 #include "loom/serve/service/text/media.h"
+#include "loom/serve/service/text/request.h"
+#include "loom/serve/service/text/response.h"
 #include "loom/serve/service/text/tool_calls.h"
 
 #ifdef __cplusplus
@@ -49,12 +51,16 @@ typedef struct loom_serve_text_chat_policy_t {
     // Per-image compressed-byte and encoded-geometry bounds.
     loom_serve_media_image_limits_t limits;
   } images;
-  // Initial prompt fragment and opaque rendering state.
+  // True when chat_begin returns a third buffer for this request. The same
+  // read-only buffer is the final argument to each chat_message and chat_end.
+  bool has_render_context;
+  // Initial fragment, opaque scalar state, and optional request context.
   iree_vm_function_t chat_begin;
   // chat_message(raw, role, text, parts, frames, reasoning, calls, state,
-  // ordinal, fields, part_count) returns (fragment, next_state, plan, count).
-  // The first seven arguments and fragment/plan are buffers; the others are
-  // i64. fields reports reasoning, calls, and tool ID in bits 0, 1, and 2.
+  // ordinal, fields, part_count[, context]) returns (fragment, next_state,
+  // plan, count). The first seven arguments, context, fragment, and plan are
+  // buffers. The other values are i64. Bits 0, 1, and 2 of fields indicate
+  // reasoning, calls, and tool ID.
   // parts, frames, and plan use the ordered records defined in media.h.
   iree_vm_function_t chat_message;
   // Final prompt fragment, conversation validation and initial output state.
@@ -127,14 +133,6 @@ iree_status_t loom_serve_text_chat_prepare_input(
     loom_serve_text_media_span_t** out_media_spans,
     iree_host_size_t* out_media_span_count);
 
-enum loom_serve_text_chat_flag_bits_e {
-  // Publish incremental semantic spans; HTTP encodes them as SSE events.
-  LOOM_SERVE_TEXT_CHAT_FLAG_STREAM = 1u << 0,
-  // Append a final usage chunk and include usage:null on preceding chunks.
-  LOOM_SERVE_TEXT_CHAT_FLAG_INCLUDE_USAGE = 1u << 1,
-};
-typedef uint32_t loom_serve_text_chat_flags_t;
-
 // One validated chat request. The prompt owns its canonical rendered
 // text; tool and encoded-image views borrow the consumer-owned request body.
 typedef struct loom_serve_text_chat_t {
@@ -158,9 +156,10 @@ typedef struct loom_serve_text_chat_t {
     iree_string_builder_t reasoning;
   } output;
   // Maximum selected output tokens, including a terminal EOS prediction.
+  // Preparation fits the deployment default to the input before admission.
   iree_host_size_t max_tokens;
-  // Validated transport and usage options.
-  loom_serve_text_chat_flags_t flags;
+  // Validated request options.
+  loom_serve_text_request_flags_t flags;
   // KS logprobs: 0 off, otherwise top_logprobs + 1.
   uint32_t logprobs;
   // KS logprobs: comma-separated OpenAI content entries, one per token.
@@ -230,6 +229,20 @@ iree_status_t loom_serve_text_chat_initialize(
     iree_host_size_t default_max_tokens, iree_allocator_t host_allocator,
     loom_serve_text_chat_t* out_chat);
 void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat);
+
+// Infallibly initializes storage shared by chat and raw-completion request
+// parsing. This does not render input or resolve source request options. The
+// caller deinitializes out_chat after its parsing transaction completes.
+void loom_serve_text_chat_initialize_storage(
+    const loom_serve_text_chat_policy_t* policy,
+    iree_host_size_t default_max_tokens, iree_allocator_t host_allocator,
+    loom_serve_text_chat_t* out_chat);
+
+// Resolves source-owned execution options from the complete original request.
+// The initialized request retains the returned opaque buffer through row bind.
+iree_status_t loom_serve_text_chat_resolve_options(loom_serve_text_chat_t* chat,
+                                                   iree_string_view_t body,
+                                                   uint64_t request_id);
 
 // Source output phase. Final text releases incomplete marker prefixes; complete
 // tool syntax remains withheld for structured parsing in either phase.
@@ -313,6 +326,31 @@ typedef struct loom_serve_text_chat_scratch_t {
   iree_string_builder_t arguments;
 } loom_serve_text_chat_scratch_t;
 
+// Owner of a failed generated-response translation step. Coordinates are
+// meaningful only for the stages that name them and never reference response
+// bytes. This record is safe to retain after the source status is consumed.
+typedef enum loom_serve_text_chat_completion_failure_stage_e {
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_NONE = 0,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_OUTPUT_NEXT,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_PARSE_TOOLS,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_TOOL_RECORDS,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_TOOL_RECORD,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_RENDER_TOOL,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_COMPLETE_TEXT,
+  LOOM_SERVE_TEXT_CHAT_COMPLETION_FAILURE_MEDIA_IDENTITY,
+} loom_serve_text_chat_completion_failure_stage_t;
+
+typedef struct loom_serve_text_chat_completion_failure_t {
+  // Native failure code, independent of the source-authored status message.
+  iree_status_code_t code;
+  // Translation owner that produced or received the failure.
+  loom_serve_text_chat_completion_failure_stage_t stage;
+  // Absolute beginning of the suffix passed to parse_tools.
+  iree_host_size_t response_offset;
+  // Zero-based returned call ordinal for record-local failures.
+  iree_host_size_t call_ordinal;
+} loom_serve_text_chat_completion_failure_t;
+
 // Initializes empty builders; backing grows lazily and is reused by completion.
 void loom_serve_text_chat_scratch_initialize(
     iree_allocator_t host_allocator,
@@ -332,9 +370,10 @@ void loom_serve_text_chat_scratch_deinitialize(
 // reusability.
 //
 // Replaces completion only on success, releasing its prior storage. Failure
-// leaves completion unchanged and tool_calls empty. The checkpoint validates
-// subsequent client history; it does not replace original generated tokens in
-// device state.
+// leaves completion unchanged and tool_calls empty. out_failure receives the
+// content-free owning stage and only coordinates available at that boundary;
+// it is empty on success. The checkpoint validates subsequent client history;
+// it does not replace original generated tokens in device state.
 //
 // scratch_allocator owns call-local argument wrappers only. Retained history
 // uses the request's host allocator, independent of temporary formatting work.
@@ -343,44 +382,17 @@ iree_status_t loom_serve_text_chat_complete(
     loom_serve_text_chat_t* chat, iree_string_view_t response, bool truncated,
     uint64_t request_id, loom_serve_text_tool_calls_t* tool_calls,
     loom_serve_text_chat_scratch_t* scratch, iree_allocator_t scratch_allocator,
-    loom_serve_text_chat_completion_t* completion);
-
-// Borrowed output metadata copied from a session at each publication. Identity
-// and creation time remain fixed across a response; counters include only
-// committed tokens, never rejected speculative predictions.
-typedef struct loom_serve_text_chat_response_t {
-  // Deployment identity borrowed for the encoder call.
-  iree_string_view_t model_name;
-  // Server-assigned request identity shared by every chunk and tool call.
-  uint64_t request_id;
-  // Wall-clock Unix seconds at response creation, shared by all chunks.
-  int64_t created_unix_seconds;
-  // Validated request output options.
-  loom_serve_text_chat_flags_t flags;
-  // Complete client transcript accounting, independent of output format.
-  struct {
-    // Total input tokens, including any retained prefix.
-    iree_host_size_t input_tokens;
-    // Input tokens reused from retained state.
-    iree_host_size_t cached_tokens;
-    // Selected output tokens, including a terminal EOS prediction.
-    iree_host_size_t output_tokens;
-  } usage;
-  // KS logprobs: when set, the response carries {"content":[...]} built from
-  // these entries instead of null.
-  bool logprobs;
-  iree_string_view_t logprobs_content;
-} loom_serve_text_chat_response_t;
+    loom_serve_text_chat_completion_t* inout_completion,
+    loom_serve_text_chat_completion_failure_t* out_failure);
 
 // Appends one SSE chat event. Delta is already serialized JSON; finish_reason
 // is empty for nonterminal events. Requested usage is null until the final
 // usage-only chunk, emitted by chat_usage.
 iree_status_t loom_serve_text_chat_event(
-    const loom_serve_text_chat_response_t* response, iree_string_view_t delta,
+    const loom_serve_text_response_t* response, iree_string_view_t delta,
     iree_string_view_t finish_reason, iree_string_builder_t* output);
 iree_status_t loom_serve_text_chat_usage(
-    const loom_serve_text_chat_response_t* response,
-    iree_string_builder_t* output);
+    const loom_serve_text_response_t* response, iree_string_builder_t* output);
 
 // KS logprobs: appends one OpenAI logprobs content entry. Token texts are raw
 // decoded bytes; invalid UTF-8 is replaced and the bytes field keeps them.
@@ -394,7 +406,7 @@ iree_status_t loom_serve_text_chat_append_logprob(
 // omitted from the wire when empty. tool_calls is the validated table or NULL
 // when no tools were produced. Nonstreamed completions always include usage.
 iree_status_t loom_serve_text_chat_response(
-    const loom_serve_text_chat_response_t* response, iree_string_view_t content,
+    const loom_serve_text_response_t* response, iree_string_view_t content,
     iree_string_view_t reasoning,
     const loom_serve_text_tool_calls_t* tool_calls,
     iree_string_view_t finish_reason, iree_string_builder_t* output);

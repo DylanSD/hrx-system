@@ -1,0 +1,1035 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""AIE4 core instructions shared by Low selection and physical issue.
+
+Each allocated operand supplies both the native field bits and the issue
+port. Matrix accumulators and wide vectors are pairs of storage registers.
+Implicit matrix and arithmetic state are ordinary Low defs and uses.
+"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+
+from loom.target import low_descriptors as d
+from loom.target.arch.amd.xdna.aie import schedule
+from loom.target.arch.amd.xdna.aie.descriptor import (
+    RegisterEvent,
+    event_separations,
+    immediate_descriptor,
+    lock_issue_separation,
+    pipeline_issue_uses,
+    schedule_latency,
+)
+from loom.target.arch.amd.xdna.aie.machine import (
+    MachineOperandKind,
+    aggregate_register_units,
+    has_property,
+    storage_unit_count,
+)
+from loom.target.arch.amd.xdna.aie4.core_encoding_data import CORE_ENCODING_TABLE
+from loom.target.arch.amd.xdna.aie4.core_machine_data import (
+    CORE_MACHINE_TABLE,
+    CORE_REGISTER_ENCODINGS,
+)
+from loom.target.arch.amd.xdna.aie4.core_schedule_data import register_schedule
+
+_KEY = "amd.xdna.aie4.core"
+_REGISTERS = {r.name: r for r in CORE_MACHINE_TABLE.physical_registers}
+_CLASSES = {c.name: c for c in CORE_MACHINE_TABLE.register_classes}
+_IMMEDIATES = {
+    i.name: (ordinal, i) for ordinal, i in enumerate(CORE_MACHINE_TABLE.immediates, 1)
+}
+_FORMS = {f.name: f for f in CORE_MACHINE_TABLE.forms}
+_ENCODINGS = {i.name: i for i in CORE_ENCODING_TABLE.instructions}
+
+
+# Prefer alternating ports when assigning independent whole accumulators.
+def _candidates(name: str) -> tuple[str, ...]:
+    return tuple(
+        sorted(_CLASSES[name].candidates, key=lambda n: _REGISTERS[n].hardware_encoding)
+    )
+
+
+# A native pair starts at any even ordinal in its storage class.
+def _pairs(whole: str, half: str) -> dict[str, tuple[str, ...]]:
+    source, target = _CLASSES[whole], _CLASSES[half]
+    views = {
+        name: aggregate_register_units(_REGISTERS, source, target, name)
+        for name in _candidates(whole)
+    }
+    halves = [name for parts in views.values() for name in parts]
+    if storage_unit_count(source, target) != 2 or sorted(halves) != sorted(
+        target.candidates
+    ):
+        raise ValueError(f"{whole} pairs must partition the {half} register file")
+    return views
+
+
+_PAIRS = {
+    "dm": ("cm", _pairs("eDM", "eCM")),
+    "y": ("x", _pairs("eY", "mXv")),
+    "l": ("r", _pairs("eL", "eR")),
+}
+_HALVES = {
+    bank: tuple(name for parts in views.values() for name in parts)
+    for bank, views in _PAIRS.values()
+}
+
+AIE4_ADDRESS_INDEX_BITS = _CLASSES["eDJ"].layout.register_size_bits
+
+# Arithmetic and control fields name overlapping subsets of the R and S
+# files. Address and loop values can still use the full R bank.
+_SCALAR_BANKS = {
+    "r": (32, _candidates("eR")),
+    "rv8": (32, _candidates("mRv8")),
+    "rs8": (32, _candidates("mRS8a")),
+    "rcmp": (32, _candidates("mRS16m")),
+    "rsel": (32, _candidates("mR27_select")),
+    "rinsert": (32, _candidates("mR29_insert")),
+    "rdiv": (32, _candidates("mR31_divs")),
+    "racq": (32, _candidates("mR_acq")),
+    "rrel": (32, _candidates("mR_rel")),
+    "s": (32, _candidates("eS")),
+    "s2": (32, _candidates("mS2")),
+}
+
+_CONTROL_REGISTERS = {
+    "rnd": "crRnd",
+    "ups": "crUPSMode",
+    "srs": "crSRSMode",
+    "sat": "crSat",
+    "fpconv": "crFPConvSat",
+    "vecsat": "crVecSat",
+    "intmode": "crIntMMode",
+}
+
+_BANKS = {
+    **_SCALAR_BANKS,
+    "p": (32, _candidates("eP")),
+    "x": (512, _HALVES["x"]),
+    "x0": (512, _candidates("mX0")),
+    "cm": (1024, _HALVES["cm"]),
+    "za": (32768, ("za",)),
+    "zb": (32768, ("zb",)),
+    "dj": (AIE4_ADDRESS_INDEX_BITS, _candidates("eDJ")),
+    "i": (32, _candidates("eI")),
+    **{bank: (32, (name,)) for bank, name in _CONTROL_REGISTERS.items()},
+}
+
+# Restricted mask operands share their underlying scalar and vector storage.
+_ALIASED_BANKS = {*_SCALAR_BANKS, "x", "x0"}
+
+
+@dataclass(frozen=True)
+class Register:
+    field: str
+    bank: str
+    # A native field may address one half of a two-unit Low operand.
+    part: int | None = None
+
+    @property
+    def candidates(self) -> tuple[str, ...]:
+        if self.bank in _PAIRS:
+            return tuple(_PAIRS[self.bank][1])
+        return _BANKS[self.bank][1]
+
+
+@dataclass(frozen=True)
+class Operation:
+    name: str
+    form: str
+    results: tuple[Register, ...]
+    sources: tuple[Register, ...] = ()
+    # Fields with no independent value, such as the ignored accumulator when
+    # the multiply control selects zero. They still consume a physical port.
+    mirrors: tuple[tuple[str, str], ...] = ()
+    # Storage touched by a memory instruction, independently of register width.
+    access_bits: int = 0
+    # Synchronization event shared by the encodings of one lock operation.
+    lock: str = ""
+
+
+def _locks() -> Iterator[Operation]:
+    for name, verb in (("acq", "acquire"), ("rel", "release")):
+        # Conditional requests encode a unit delta or choose one of two
+        # physical registers for the delta. The predicate uses the full bank.
+        predicate = Register("s2", "r")
+        for suffix, form, operands in (
+            ("", "", (Register("s1", "r"),)),
+            (".cond", f"COND_{verb}_cond_", (Register("s1", f"r{name}"), predicate)),
+            (".cond.one", f"COND_{verb}_cond_imm_", (predicate,)),
+        ):
+            for mode, extension, selector in (
+                ("imm", "", ()),
+                ("reg", ".reg", (Register("s0", "r"),)),
+            ):
+                yield Operation(
+                    f"{name}{suffix}{extension}",
+                    f"{name.upper()}_{form}mLockId_{mode}",
+                    (),
+                    selector + operands,
+                    lock=name,
+                )
+
+
+_SCALAR_TRANSFERS = (
+    (8, "LDA_u8", "ST_s8"),
+    (16, "LDA_u16", "ST_s16"),
+    (32, "LDA_dms_lda_scalar_ld", "ST_dms_sts_scalar_st"),
+)
+
+
+_VECTOR_TRANSFERS = (
+    (128, "VLDB_128", "VST_128_st"),
+    (256, "VLDB_dmw_ldb", "VST_dmw_sts_w_st"),
+    (512, "VLDB_dmx_ldb_x", "VST_dmx_sts_x_st"),
+    (1024, "VLDB_dmy_ldb_y", "VST_dmy_sts_y_st"),
+)
+
+
+AIE4_VECTOR_TRANSFER_BYTES = tuple(bits // 8 for bits, _, _ in _VECTOR_TRANSFERS)
+
+
+def vector_transfer_view(bits: int, *, pair: bool) -> str:
+    """Names an exact transfer into or out of the low end of an X or Y."""
+    bank, capacity = ("y", 1024) if pair else ("x", 512)
+    return bank if bits == capacity else f"{bank}.{bits}"
+
+
+def _transfers(*, register_offset: bool) -> tuple[Operation, ...]:
+    suffix = ".dj" if register_offset else ""
+    form = "idx" if register_offset else "idx_imm"
+    address = (Register("ptr", "p"),)
+    if register_offset:
+        address += (Register("dj", "dj"),)
+    vectors = []
+    for bits, load, store in _VECTOR_TRANSFERS:
+        for pair in (False, True) if bits <= 512 else (True,):
+            view = vector_transfer_view(bits, pair=pair) + suffix
+            bank = "x" if bits <= 512 else "y"
+            part = 0 if pair and bank == "x" else None
+            vectors.append(
+                Operation(
+                    f"load.{view}",
+                    f"{load}_{form}",
+                    (Register("dst", bank, part),),
+                    address,
+                    access_bits=bits,
+                )
+            )
+            vectors.append(
+                Operation(
+                    f"store.{view}",
+                    f"{store}_{form}",
+                    (),
+                    (Register("src", bank, part), *address),
+                    access_bits=bits,
+                )
+            )
+    return (
+        *(
+            Operation(
+                f"load.r.{bits}{suffix}",
+                f"{load}_{form}",
+                (Register("dst", "r"),),
+                address,
+                access_bits=bits,
+            )
+            for bits, load, _ in _SCALAR_TRANSFERS
+        ),
+        *(
+            Operation(
+                f"store.r.{bits}{suffix}",
+                f"{store}_{form}",
+                (),
+                (Register("src", "r"), *address),
+                access_bits=bits,
+            )
+            for bits, _, store in _SCALAR_TRANSFERS
+        ),
+        *vectors,
+        Operation(
+            f"load.cm{suffix}",
+            f"VLDA_dmy_lda_cm_ld_{form}_mCM_imm",
+            (Register("dst", "cm"),),
+            address,
+            access_bits=1024,
+        ),
+        *(
+            Operation(
+                f"store.dm.{half}{suffix}",
+                f"VST_dmy_sts_cm_st_{form}_mCM_imm",
+                (),
+                (Register("src", "cm", part), *address),
+                access_bits=1024,
+            )
+            for part, half in enumerate(("low", "high"))
+        ),
+    )
+
+
+def _cursor_transfers() -> Iterator[Operation]:
+    pointer = Register("ptr", "p")
+    advanced = Register("ptr_out", "p")
+    for bits, load, store in _SCALAR_TRANSFERS:
+        yield Operation(
+            f"load.r.{bits}.post",
+            f"{load}_pstm_nrm_imm",
+            (Register("dst", "r"), advanced),
+            (pointer,),
+            access_bits=bits,
+        )
+        yield Operation(
+            f"store.r.{bits}.post",
+            f"{store}_pstm_nrm_imm",
+            (advanced,),
+            (Register("src", "r"), pointer),
+            access_bits=bits,
+        )
+
+
+_MMAC = "MMAC_i_mmac_i_X_Z_mDM_imm"
+_PRODUCT = (Register("acc_dst", "dm"),)
+_FACTORS = (Register("src1", "x"), Register("c", "rv8"), Register("zb", "zb"))
+_R_SOURCES = (Register("s0", "r"), Register("s1", "r"))
+_R_RESULT = (Register("d0", "r"),)
+
+
+def _vector_logic() -> Iterator[Operation]:
+    for bank, suffix, destination in (("x", "", "d"), ("y", "_y", "i")):
+        payload = (Register("s1", bank), Register("s2", bank))
+        result = (Register(destination, bank),)
+        for name in ("vband", "vbor", "vbxor"):
+            yield Operation(
+                f"{name}.{bank}", f"{name.upper()}_vec_log{suffix}", result, payload
+            )
+        for width in (8, 16, 32):
+            lanes = (512 if bank == "x" else 1024) // width
+            storage = {16: "rcmp", 32: "rcmp", 64: "l", 128: "x"}[lanes]
+            mask = (Register("cmp", storage),)
+            yield Operation(
+                f"veqz.{width}.{bank}",
+                f"VEQZ_{width}_vec_eqz{suffix}",
+                mask,
+                payload[1:],
+            )
+            yield Operation(
+                f"vsel.{width}.{bank}",
+                f"VSEL_{width}_vec_add_select{suffix}",
+                result,
+                (*payload, Register("sel", "x0" if lanes == 128 else storage)),
+            )
+            for order, mode in (("u", 0), ("s", 1)):
+                for relation in ("lt", "ge"):
+                    yield Operation(
+                        f"v{relation}.{order}{width}.{bank}",
+                        f"V{relation.upper()}_{width}_vec_compare{suffix}_vaddSign{mode}",
+                        mask,
+                        payload,
+                    )
+
+
+_OPERATIONS = (
+    Operation("mov.r.long", "MOVXM_lng_cg", (Register("dst", "r"),)),
+    Operation("mov.rs8.long", "MOVXM_lng_cg", (Register("dst", "rs8"),)),
+    Operation(
+        "mov.dj.r",
+        "MOV_alu_mv_mv_mv_scl",
+        (Register("dst", "dj"),),
+        (Register("src", "r"),),
+    ),
+    Operation(
+        "mov.r.p",
+        "MOV_alu_mv_mv_mv_scl",
+        (Register("dst", "r"),),
+        (Register("src", "p"),),
+    ),
+    *(
+        Operation(
+            f"add.{bank}", "ADDM_NC_mv_add_rr", (Register("dst", bank),), _R_SOURCES
+        )
+        for bank in ("r", "dj", "p")
+    ),
+    Operation(
+        "mov.dividend",
+        "MOV_alu_mv_mv_mv_scl",
+        (Register("dst", "rdiv"),),
+        (Register("src", "r"),),
+    ),
+    Operation(
+        "mov.quotient",
+        "MOV_alu_mv_mv_mv_scl",
+        (Register("dst", "r"),),
+        (Register("src", "rdiv"),),
+    ),
+    Operation(
+        "divs",
+        "DIVS",
+        (*_R_RESULT, Register("r31_out", "rdiv")),
+        (Register("r31", "rdiv"), *_R_SOURCES),
+    ),
+    Operation("sel.nez", "SEL_NEZ", _R_RESULT, (*_R_SOURCES, Register("r27", "rsel"))),
+    *(
+        Operation(
+            f"{name.lower()}.f",
+            f"{name}_f",
+            (Register("dst", "rs8"),),
+            tuple(Register(field, "rs8") for field in sources),
+        )
+        for name, sources in (
+            ("ADD", ("src0", "src1")),
+            ("SUB", ("src0", "src1")),
+            ("MUL", ("srcx", "srcy")),
+            ("MAC", ("srca", "srcx", "srcy")),
+        )
+    ),
+    Operation("mac.r", "MAC", _R_RESULT, (Register("a0", "r"), *_R_SOURCES)),
+    *(
+        Operation(f"{form.lower()}.r", form, _R_RESULT, _R_SOURCES)
+        for form in (
+            "SUB",
+            "MUL",
+            "LSHL",
+            "ASHL",
+            "AND",
+            "OR",
+            "XOR",
+            "MIN",
+            "MAX",
+            "MINU",
+            "MAXU",
+        )
+    ),
+    *(
+        Operation(f"{form.lower()}.r", form, _R_RESULT, _R_SOURCES[:1])
+        for form in ("CLZ", "POPCOUNT")
+    ),
+    *(
+        Operation(f"cmp.{name}", form, _R_RESULT, _R_SOURCES[:count])
+        for name, form, count in (
+            ("eqz", "EQZ", 1),
+            ("nez", "NEZ", 1),
+            ("eq", "EQ", 2),
+            ("ne", "NE", 2),
+            ("slt", "LT", 2),
+            ("sge", "GE", 2),
+            ("ult", "LTU", 2),
+            ("uge", "GEU", 2),
+        )
+    ),
+    *(
+        Operation(f"extend.{element}", f"EXTEND_{element}", _R_RESULT, _R_SOURCES[:1])
+        for element in ("s8", "u8", "s16", "u16")
+    ),
+    Operation("mov.r", "MOVA", (Register("dst", "r"),)),
+    Operation(
+        "add.r.imm",
+        "ADDM_NC_mv_add_ri",
+        (Register("dst", "r"),),
+        (Register("s0", "r"),),
+    ),
+    Operation("jump", "J_lng_jump_imm", ()),
+    Operation("jz", "JZ_lng_jumpc_imm", (), (Register("s0", "r"),)),
+    Operation("jnz", "JNZ_lng_jumpc_imm", (), (Register("s0", "r"),)),
+    *(
+        Operation(
+            f"copy.{bank}", form, (Register("dst", bank),), (Register("src", bank),)
+        )
+        for bank, form in (
+            ("r", "MOV_alu_mv_mv_mv_scl"),
+            ("dj", "MOV_alu_mv_mv_mv_scl"),
+            ("p", "MOV_alu_mv_mv_mv_scl"),
+            ("x", "VMOV_alu_mv_mv_mv_512_mv_512_x_x"),
+            ("cm", "VMOV_alu_mv_mv_mv_1024_mv_1024_cm_cm_imm_mCM_imm"),
+        )
+    ),
+    Operation("mov.p", "MOVXM_lng_cg", (Register("dst", "p"),)),
+    Operation("mov.rv8", "MOVA", (Register("dst", "rv8"),)),
+    Operation("mov.dj", "MOVXM_lng_cg", (Register("dst", "dj"),)),
+    *_transfers(register_offset=False),
+    *_transfers(register_offset=True),
+    *_cursor_transfers(),
+    *(
+        Operation(
+            f"vpush.hi.{bits}",
+            f"VPUSH_hi_{bits}",
+            (Register("d", "x"),),
+            (Register("s2", "r"), Register("s1", "x")),
+        )
+        for bits, _, _ in _SCALAR_TRANSFERS
+    ),
+    Operation(
+        "vmov.y.low",
+        "VMOV_alu_mv_mv_mv_512_mv_512_x_x",
+        (Register("dst", "x", 0),),
+        (Register("src", "x"),),
+    ),
+    *(
+        Operation(
+            f"vshift.{target}",
+            "VSHIFT",
+            (Register("d", "x", part),),
+            (Register("s1", "x"), Register("s2", "x"), Register("shift", "r")),
+        )
+        for target, part in (("x", None), ("y.low", 0))
+    ),
+    *(
+        Operation(
+            f"vshuffle.{target}",
+            "VSHUFFLE_vec_shuffle_x",
+            (Register("dst", "x", part),),
+            (Register("s1", "x"), Register("s2", "x"), Register("mod", "rv8")),
+        )
+        for target, part in (("x", None), ("y.low", 0))
+    ),
+    *(
+        Operation(
+            f"vbroadcast.{width}.{bank}",
+            f"VBCST_{width}_vec_broadcast_{bank}",
+            (Register("dst", bank),),
+            (Register("src", "r"),),
+        )
+        for width in (8, 16, 32)
+        for bank in ("x", "y")
+    ),
+    *(
+        Operation(
+            f"vinsert.{width}{suffix}",
+            f"VINSERT_{width}_{form}",
+            (Register("dst", "x"),),
+            (Register("s1", "x"), *index, Register("src", "r")),
+        )
+        for width in (8, 16, 32)
+        for suffix, form, index in (
+            (".zero", "mIdxImm0", ()),
+            (".r", "mR29_insert", (Register("r29", "rinsert"),)),
+        )
+    ),
+    *(
+        Operation(
+            f"vextract.{width}{suffix}",
+            f"VEXTRACT_{width}_vec_extract_{kind}_vaddSign0",
+            (Register("dst", "r"),),
+            (Register("s1", "x"), *index),
+        )
+        for width in (8, 16, 32)
+        for suffix, kind, index in (
+            ("", "imm", ()),
+            (".r", "r", (Register("idx", "r"),)),
+        )
+    ),
+    *(
+        Operation(f"mov.{bank}", "MOVX_mvx_cr_imm", (Register("dst", bank),))
+        for bank in _CONTROL_REGISTERS
+    ),
+    Operation("mov.s", "MOV_alu_mv_mv_mv_cg_or", (Register("dst", "s"),)),
+    Operation("mov.s2", "MOV_alu_mv_mv_mv_cg_or", (Register("dst", "s2"),)),
+    Operation(
+        "mov.s2.r",
+        "MOV_alu_mv_mv_mv_scl",
+        (Register("dst", "s2"),),
+        (Register("src", "r"),),
+    ),
+    Operation(
+        "fx2flt",
+        "MOV_alu_mv_alu_fx2flt",
+        _R_RESULT,
+        (Register("s0", "r"), Register("s2", "s2")),
+    ),
+    *(
+        Operation(
+            f"vups.{factor}x.{sign}",
+            f"VUPS_{factor}x_mv_ups_{source}2c_upsSign{bit}",
+            (Register("dst", "y"),),
+            (Register("src", "x"), Register("base", "s"), Register("crUPSMode", "ups")),
+        )
+        for factor, source in ((2, "x"), (4, "w"))
+        for bit, sign in enumerate(("unsigned", "signed"))
+    ),
+    Operation(
+        "vadd.i32.r",
+        "VADD_vadd_int_Y_R",
+        (Register("dst", "y"),),
+        (Register("src0", "y"), Register("src1", "rs8"), Register("c", "rv8")),
+    ),
+    Operation(
+        "vsub.f32.r",
+        "VSUB_f_vsub_f32_Y_R",
+        (Register("dst", "y"),),
+        (Register("src0", "y"), Register("src1", "rs8"), Register("c", "rv8")),
+    ),
+    Operation(
+        "vsrs.2x",
+        "VSRS_2x_mv_x_srs_y_srsSign1",
+        (Register("dst", "x"),),
+        (
+            Register("src", "y"),
+            Register("base", "s"),
+            Register("crRnd", "rnd"),
+            Register("crSRSMode", "srs"),
+            Register("crSat", "sat"),
+        ),
+    ),
+    *(
+        operation
+        for element, native in (("bf16", "bf16"), ("f16", "fp16"))
+        for operation in (
+            Operation(
+                f"vextf.{element}",
+                f"VCONV_fp32_{native}_mv_x_ups_f16",
+                (Register("dst", "y"),),
+                (Register("src", "x"),),
+            ),
+            Operation(
+                f"vfptrunc.{element}",
+                f"VCONV_{native}_fp32_mv_x_srs_{native}_y",
+                (Register("dst", "x"),),
+                (
+                    Register("src", "y"),
+                    Register("crRnd", "rnd"),
+                    Register("crFPConvSat", "fpconv"),
+                ),
+            ),
+        )
+    ),
+    *(
+        Operation(
+            f"{name}.f",
+            f"{name.upper()}_f_{name}_f16_X_X_Y",
+            (Register("dst", "y"),),
+            (*seed, Register("srcx", "x"), Register("srcy", "x"), Register("c", "rv8")),
+        )
+        for name, seed in (("vmul", ()), ("vmac", (Register("srca", "y"),)))
+    ),
+    Operation(
+        "broadcast.za",
+        "VMOV_8x8_mv_exp_x2iz",
+        (Register("za", "za"),),
+        (Register("src", "x"),),
+    ),
+    Operation(
+        "activate.zb",
+        "VMOV_alu_mv_mv_swapm_mv_z",
+        (Register("zb", "zb"),),
+        (Register("za", "za"),),
+    ),
+    Operation(
+        "activate.zb.i4",
+        "VMOV_alu_mv_mv_swapm_mv_i4_z",
+        (Register("zb", "zb"),),
+        (Register("za", "za"),),
+    ),
+    Operation("mov.i", "MOV_alu_mv_mv_mv_idx_cg", (Register("dst", "i"),)),
+    Operation(
+        "load.za",
+        "VLDB_dmy_ldb_zz_idx_int_pstm_nrm_imm_mI_idx_pm_E5",
+        (Register("dst_out", "i"), Register("ptr_out", "p"), Register("za", "za")),
+        (Register("dst", "i"), Register("ptr", "p"), Register("crIntMMode", "intmode")),
+        access_bits=1024,
+    ),
+    *(
+        Operation(
+            f"v{name.lower()}.f32",
+            f"V{name}_f_v{name.lower()}_f32_{lanes}",
+            (Register("dst", "y"),),
+            (*tuple(Register(field, "y") for field in sources), Register("c", "rv8")),
+        )
+        for name, sources, lanes in (
+            ("ADD", ("src0", "src1"), "Y_Y"),
+            ("SUB", ("src0", "src1"), "Y_Y"),
+            ("MUL", ("srcx", "srcy"), "Y_Y_Y"),
+            ("MAC", ("srca", "srcx", "srcy"), "Y_Y_Y"),
+        )
+    ),
+    Operation("mmul.i", _MMAC, _PRODUCT, _FACTORS, (("acc_src", "acc_dst"),)),
+    Operation("mmac.i", _MMAC, _PRODUCT, (Register("acc_src", "dm"), *_FACTORS)),
+    *(
+        Operation(
+            f"vmov.dm.{half}",
+            "VMOV_alu_mv_mv_mv_1024_mv_1024_y_cm_imm_mCM_imm",
+            (Register("dst", "y"),),
+            (Register("src", "cm", part),),
+        )
+        for part, half in enumerate(("low", "high"))
+    ),
+    *(
+        Operation(
+            f"vadd.dm.{half}",
+            "VADD_vadd_int_C_Y_mCM_imm",
+            (Register("dst", "y"),),
+            (
+                Register("src0", "cm", part),
+                Register("src1", "y"),
+                Register("c", "rv8"),
+                Register("crVecSat", "vecsat"),
+            ),
+        )
+        for part, half in enumerate(("low", "high"))
+    ),
+    Operation(
+        "vmov.y",
+        "VMOV_alu_mv_mv_mv_1024_mv_1024_cm_fy_imm_mCM_imm",
+        (Register("dst", "cm"),),
+        (Register("src", "y"),),
+    ),
+    *_locks(),
+    *_vector_logic(),
+)
+
+
+@dataclass(frozen=True)
+class Field:
+    placement: int
+    operand: int
+    first_register: str
+    # Per-register hardware encoding and contribution to the port choice.
+    cells: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class Instruction:
+    form: str
+    # First native register and ordinal shift for each Low operand.
+    registers: tuple[tuple[str, int], ...]
+    fields: tuple[Field, ...]
+    choices: tuple[str, ...]
+
+
+def _project(op: Operation):
+    """Factor the native schedule index over the encoded register fields."""
+    form = _FORMS[op.form]
+    operands = form.outputs + form.inputs
+    order = (*[arg.name for arg in operands], *form.implicit_defs, *form.implicit_uses)
+    registers = op.results + op.sources
+    owners = {r.field: i for i, r in enumerate(registers)}
+    for field, source in op.mirrors:
+        owners[field] = owners[source]
+    ports = register_schedule(op.form)
+    port_values = {}
+    stride = 1
+    for partition in reversed(ports.partitions):
+        port_values[order[partition.operand_index]] = {
+            name: stride * i
+            for i, group in enumerate(partition.groups)
+            for name in group
+        }
+        stride *= len(partition.groups)
+    fields = []
+    immediates = []
+    for field in _ENCODINGS[op.form].fields:
+        argument = operands[order.index(field.name)]
+        if argument.kind is MachineOperandKind.IMMEDIATE:
+            ordinal, immediate = _IMMEDIATES[argument.type_name]
+            immediates.append(immediate_descriptor(op.form, field, immediate, ordinal))
+            continue
+        owner = owners[field.name]
+        reg = registers[owner]
+        names = reg.candidates
+        ports_for_field = port_values.pop(field.name, None)
+        cells = []
+        mask = field.value_mask
+        for physical in names:
+            # Narrow transfers and VUPS.4x encode the low W subregister.
+            # Low owns the enclosing X, preventing independent aliases.
+            if reg.bank == "x" and argument.type_name.startswith("OP_mW"):
+                physical = _REGISTERS[physical].subregisters[0]
+            if argument.kind is MachineOperandKind.REGISTER_ADAPTER:
+                code = CORE_REGISTER_ENCODINGS.adapter_value(
+                    argument.type_name, physical
+                )
+            else:
+                if physical not in _CLASSES[argument.type_name].candidates:
+                    raise ValueError(f"{op.form}.{field.name} cannot encode {physical}")
+                code = _REGISTERS[physical].hardware_encoding
+            port = ports_for_field[physical] if ports_for_field else 0
+            cells.append((code & mask, port))
+        fields.append(Field(field.placement, owner, names[0], tuple(cells)))
+    if port_values:
+        raise ValueError(f"{op.form} has unprojected ports: {port_values.keys()}")
+    # Eliminate itineraries outside the selected banks. Mirrored fields are
+    # correlated; sum their contributions for each single register assignment.
+    indices = {0}
+    for operand in range(len(registers)):
+        maps = [f.cells for f in fields if f.operand == operand]
+        if maps:
+            contributions = {
+                sum(port for _, port in row) for row in zip(*maps, strict=True)
+            }
+            indices = {a + b for a, b in product(indices, contributions)}
+    choices = {i: ports.itineraries[i] for i in sorted(indices)}
+    if len({(v.operand_cycles, v.bypasses, v.memory) for v in choices.values()}) != 1:
+        raise ValueError(f"{op.form} requires register-dependent operand timing")
+    return order, tuple(immediates), tuple(fields), choices
+
+
+def _schedule_class(
+    itinerary: schedule.Itinerary, memory_flags: tuple
+) -> d.ScheduleClass:
+    uses = pipeline_issue_uses(itinerary, str.lower)
+    return d.ScheduleClass(
+        itinerary.name.lower(),
+        d.LatencyKind.EXACT,
+        d.ModelQuality.EXACT,
+        latency_cycles=schedule_latency(itinerary, uses),
+        issue_uses=uses,
+        flags=memory_flags,
+    )
+
+
+def _lock_separations(
+    memories: dict[str, tuple[bool, schedule.MemoryCycles]],
+    itineraries: list[schedule.Itinerary],
+) -> Iterator[d.EventSeparation]:
+    """Data-memory distances from LLVM-AIE's AIE4InstrInfo lock model."""
+    distance = lock_issue_separation(itineraries)
+    for before, after in product(("acq", "rel"), repeat=2):
+        yield d.EventSeparation(before, after, distance, d.ModelQuality.EXACT)
+    for event, (load, memory) in memories.items():
+        # A part-word store first reads the containing word and retains its
+        # lock resource through writeback. Ordinary stores release it two
+        # cycles before writeback and meet a lock request in stage three.
+        rmw = memory.first_cycle != memory.last_cycle
+        before_lock = memory.last_cycle if rmw else memory.last_cycle - 4
+        for lock, resume, stall in (
+            (
+                "acq",
+                7 if load or rmw else 8,
+                memory.last_cycle + 1 if load else before_lock,
+            ),
+            ("rel", 4 if load else 5, 1 if load else before_lock),
+        ):
+            yield d.EventSeparation(
+                lock, event, resume - memory.first_cycle + 1, d.ModelQuality.EXACT
+            )
+            yield d.EventSeparation(event, lock, stall, d.ModelQuality.EXACT)
+
+
+def _descriptors():
+    instructions = []
+    descriptors = []
+    classes = {}
+    events: dict[str, RegisterEvent | schedule.MemoryCycles] = {}
+    memories = {}
+    locks = []
+    for op in _OPERATIONS:
+        order, immediates, fields, choices = _project(op)
+        timing = next(iter(choices.values()))
+        operands = []
+        for ordinal, reg in enumerate(op.results + op.sources):
+            result = ordinal < len(op.results)
+            index = order.index(reg.field)
+            stage = timing.operand_cycles[index]
+            bypass = schedule.bypass_class(timing, index) or "none"
+            event = f"{'w' if result else 'r'}{stage}_{bypass.lower()}"
+            events[event] = RegisterEvent("write" if result else "read", timing, index)
+            state = reg.bank in ("za", "zb", "rdiv") or reg.bank in _CONTROL_REGISTERS
+            kind = d.OperandFlag.STATE_WRITE if result else d.OperandFlag.STATE_READ
+            pair = reg.bank in _PAIRS
+            bank = _PAIRS[reg.bank][0] if pair else reg.bank
+            operands.append(
+                d.Operand(
+                    reg.field,
+                    d.OperandRole.RESULT if result else d.OperandRole.OPERAND,
+                    (d.RegClassAlt(f"aie4.{bank}"),),
+                    unit_count=2 if pair or reg.part is not None else 1,
+                    flags=(kind,) if state else (),
+                    ready_stage=stage if result else 0,
+                    read_stage=0 if result else stage,
+                    write_event=event if result else None,
+                    read_event=None if result else event,
+                )
+            )
+        effects = ()
+        memory_flags = ()
+        if bool(timing.memory) != bool(op.access_bits):
+            raise ValueError(f"{op.form} has an inconsistent memory footprint")
+        if timing.memory:
+            # Cursor updates are register writes on both loads and stores.
+            # Subword stores also read SRAM internally to preserve other bytes.
+            load = not has_property(_FORMS[op.form], "mayStore")
+            prefix = "ld" if load else "st"
+            event = f"{prefix}{timing.memory.first_cycle}_{timing.memory.last_cycle}"
+            events[event] = timing.memory
+            memories[event] = (load, timing.memory)
+            effects = (
+                d.Effect(
+                    d.EffectKind.READ if load else d.EffectKind.WRITE,
+                    d.MemorySpace.GENERIC,
+                    flags=(d.EffectFlag.DEPENDENCY,),
+                    width_bits=op.access_bits,
+                    producer_event=event,
+                    consumer_event=event,
+                ),
+            )
+            memory_flags = (
+                d.ScheduleClassFlag.MAY_LOAD if load else d.ScheduleClassFlag.MAY_STORE,
+            )
+        elif op.lock:
+            locks.extend(choices.values())
+            effects = (
+                d.Effect(
+                    d.EffectKind.BARRIER,
+                    d.MemorySpace.WORKGROUP,
+                    producer_event=op.lock,
+                    consumer_event=op.lock,
+                ),
+            )
+        for variant in choices.values():
+            classes[variant.name.lower()] = _schedule_class(variant, memory_flags)
+        instructions.append(
+            Instruction(
+                op.form,
+                tuple(
+                    (r.candidates[r.part or 0], int(r.bank in _PAIRS))
+                    for r in op.results + op.sources
+                ),
+                fields,
+                tuple(
+                    choices[i].name.lower() if i in choices else ""
+                    for i in range(max(choices) + 1)
+                ),
+            )
+        )
+        operand_names = [o.field_name for o in operands]
+        branch = _ENCODINGS[op.form].delay_slot_count != 0
+        if branch:
+            instruction_classes = (d.InstructionClass.BRANCH,)
+        elif op.lock:
+            instruction_classes = (d.InstructionClass.SCALAR_ALU,)
+        elif op.form == _MMAC:
+            instruction_classes = (d.InstructionClass.MATRIX,)
+        else:
+            instruction_classes = () if effects else (d.InstructionClass.OTHER,)
+        flags = ()
+        if len(op.results) == 1 and d.OperandFlag.STATE_WRITE in operands[0].flags:
+            flags = (d.DescriptorFlag.STATE_ASSIGNMENT,)
+        elif op.lock == "acq":
+            # Acquire gates subsequent execution. Release orders memory and
+            # other locks while allowing independent arithmetic to advance.
+            flags = (d.DescriptorFlag.BARRIER,)
+        descriptors.append(
+            d.Descriptor(
+                key=f"{_KEY}.{op.name}",
+                mnemonic=op.name,
+                semantic_tag=None,
+                op_kind=d.DescriptorOpKind.CONST
+                if op.results and not op.sources
+                else d.DescriptorOpKind.OP,
+                instruction_classes=instruction_classes,
+                operands=tuple(operands),
+                constraints=tuple(
+                    d.Constraint(
+                        d.ConstraintKind.TIED,
+                        operand_names.index(tie.definition),
+                        operand_names.index(tie.use),
+                    )
+                    for tie in _FORMS[op.form].ties
+                ),
+                schedule_class=timing.name.lower(),
+                effects=effects,
+                flags=flags,
+                immediates=immediates,
+                asm_surface=d.DescriptorAsmSurface.STRUCTURAL
+                if branch
+                else d.DescriptorAsmSurface.AUTHORABLE,
+                asm_surface_reason="Low block edges select branch polarity and address."
+                if branch
+                else "",
+                asm_forms=()
+                if branch
+                else (
+                    d.AsmForm(
+                        mnemonic=op.name,
+                        results=tuple(r.field for r in op.results),
+                        operands=tuple(r.field for r in op.sources),
+                        immediates=tuple(
+                            d.AsmImmediate(i.field_name) for i in immediates
+                        ),
+                    ),
+                ),
+            )
+        )
+    names = list(
+        dict.fromkeys(n for _, candidates in _BANKS.values() for n in candidates)
+    )
+    # Every native pair aliases its two disjoint storage registers.
+    units = [u for n in names for u in _REGISTERS[n].atomic_units]
+    if len(set(units)) != len(units):
+        raise ValueError("overlapping AIE4 classes need shared allocation units")
+    ids = {name: i for i, name in enumerate(names)}
+    for bank in _ALIASED_BANKS:
+        _, candidates = _BANKS[bank]
+        first = ids[candidates[0]]
+        if any(ids[n] != first + i for i, n in enumerate(candidates)):
+            raise ValueError(f"{bank} must be contiguous in physical ID order")
+    resources = sorted({use.resource for v in classes.values() for use in v.issue_uses})
+    spec = d.DescriptorSet(
+        key=_KEY,
+        inline_schedule_model_key=_KEY,
+        target_key="amd.xdna.aie4",
+        feature_key=None,
+        c_header_path=Path(
+            "loom/src/loom/target/arch/amd/xdna/aie4/core_descriptors.h"
+        ),
+        c_source_path=Path(
+            "loom/src/loom/target/arch/amd/xdna/aie4/core_descriptors.c"
+        ),
+        header_guard="LOOM_TARGET_ARCH_AMD_XDNA_AIE4_CORE_DESCRIPTORS_H_",
+        public_header="loom/target/arch/amd/xdna/aie4/core_descriptors.h",
+        function_name="loom_aie4_core_descriptor_set",
+        c_table_prefix="Aie4Core",
+        c_enum_prefix="AIE4_CORE",
+        generator_version=1,
+        physical_registers=(
+            *(d.PhysicalRegister(n, (i,)) for n, i in ids.items()),
+            *(
+                d.PhysicalRegister(name, tuple(ids[p] for p in parts))
+                for _, views in _PAIRS.values()
+                for name, parts in views.items()
+            ),
+        ),
+        reg_classes=tuple(
+            d.RegClass(
+                f"aie4.{bank}",
+                width,
+                d.SpillSlotSpace.PRIVATE,
+                flags=(
+                    d.RegClassFlag.PHYSICAL,
+                    d.RegClassFlag.UNSPILLABLE,
+                    *(
+                        (
+                            d.RegClassFlag.EXPLICIT_PHYSICAL_REGISTERS,
+                            d.RegClassFlag.CONTIGUOUS_PHYSICAL_REGISTER_CANDIDATES,
+                        )
+                        if bank in _ALIASED_BANKS
+                        else ()
+                    ),
+                    *((d.RegClassFlag.EVEN_ALIGNED_TUPLES,) if bank in _HALVES else ()),
+                ),
+                target_bank_id=i + 1,
+                allocatable_count=0 if bank in _ALIASED_BANKS else len(candidates),
+                physical_registers=candidates if bank in _ALIASED_BANKS else (),
+            )
+            for i, (bank, (width, candidates)) in enumerate(_BANKS.items())
+        ),
+        resources=tuple(d.Resource(n, 1, d.ResourceKind.PIPELINE) for n in resources),
+        schedule_classes=tuple(classes.values()),
+        descriptors=tuple(descriptors),
+        timing_events=tuple(d.TimingEvent(ev) for ev in (*events, "acq", "rel")),
+        event_separations=(
+            *event_separations(events),
+            *_lock_separations(memories, locks),
+        ),
+        supports_native_scheduling=True,
+        requires_explicit_asm_surface=True,
+    )
+    return spec, tuple(instructions)
+
+
+AIE4_CORE_DESCRIPTOR_SET, AIE4_CORE_INSTRUCTIONS = _descriptors()

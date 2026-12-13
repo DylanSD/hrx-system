@@ -8,13 +8,14 @@
 #define LOOM_TARGET_ARCH_AMD_XDNA_AIE2P_PIPELINE_NATIVE_H_
 
 #include "loom/analysis/pipeline/execution.h"
-#include "loom/target/arch/amd/xdna/aie2p/array/route.h"
 #include "loom/target/arch/amd/xdna/aie2p/facts.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/dma_plan.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/join.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/switch.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/worker.h"
 #include "loom/target/arch/amd/xdna/array/registers.h"
+#include "loom/target/arch/amd/xdna/array/route.h"
+#include "loom/target/arch/amd/xdna/array/worker.h"
 #include "loom/transforms/pipeline/realization.h"
 
 #ifdef __cplusplus
@@ -147,18 +148,6 @@ typedef struct loom_aie2p_native_channel_access_t {
     uint16_t ready;
   } locks;
 } loom_aie2p_native_channel_access_t;
-
-// One buffer or view formal bound to a pipeline-owned local allocation.
-typedef struct loom_aie2p_native_storage_access_t {
-  // Worker entry argument whose uses consume this address.
-  loom_value_id_t argument;
-  // Allocation base load address as seen by this worker.
-  uint32_t address;
-  // Minimum alignment guaranteed at the allocation base.
-  uint64_t alignment;
-  // View displacement from the allocation base, or zero for buffer captures.
-  uint32_t byte_offset;
-} loom_aie2p_native_storage_access_t;
 
 // Explicit caller buffer contract, shared by every borrowing DMA operation.
 typedef struct loom_aie2p_native_binding_t {
@@ -681,7 +670,7 @@ typedef struct loom_aie2p_native_worker_t {
   loom_aie2p_native_configuration_action_t* configuration_actions;
   // Fixed record byte offsets indexed by the source's owned-value domain.
   const uint32_t* configuration_records;
-  // Autonomous descriptor iteration for a regular ingress worker.
+  // Autonomous descriptor iteration for a regular external transfer.
   struct {
     // Local record count; zero for instruction/configuration engines.
     uint32_t count;
@@ -697,12 +686,7 @@ typedef struct loom_aie2p_native_worker_t {
   // Worker-visible selector of its completion semaphore.
   uint16_t completion_selector;
   // Pipeline-owned buffer and view captures selected for this worker.
-  struct {
-    // Access records in worker argument order.
-    loom_aie2p_native_storage_access_t* accesses;
-    // Number of retained storage accesses.
-    iree_host_size_t count;
-  } storage;
+  loom_xdna_worker_storage_t storage;
   // Admitted channel access windows in private cursor-state order.
   struct {
     // Access records owned by this worker occurrence.
@@ -872,7 +856,7 @@ typedef struct loom_aie2p_native_context_t {
   // Number of caller buffer contracts.
   iree_host_size_t binding_count;
   // Physical interconnect allocation shared by payload and control routes.
-  loom_aie2p_array_route_builder_t routing;
+  loom_xdna_array_route_builder_t routing;
   // Packet identity for every physical route edge.
   loom_aie2p_native_route_t* routes;
   // Sparse payload uses in the common lifetime tree, with index zero reserved.
@@ -925,6 +909,15 @@ static inline loom_aie2p_native_channel_t* loom_aie2p_native_channel(
       &realization->invocations, identity)];
 }
 
+// A fixed first record and a retained batch both use one DMA address.
+// Only an advancing record cursor needs an iterator over the physical slots.
+static inline uint32_t loom_aie2p_native_dma_slots(
+    const loom_aie2p_native_channel_t* channel) {
+  return channel->cursor.writer.advances && !channel->replay.record_count
+             ? channel->source->capacity
+             : 1;
+}
+
 iree_status_t loom_aie2p_native_emit_worker(
     void* user_data, loom_rewriter_t* rewriter,
     const loom_pipeline_realization_t* realization,
@@ -950,13 +943,6 @@ iree_status_t loom_aie2p_native_select_joins(
 iree_status_t loom_aie2p_native_join_boundary(
     loom_aie2p_native_context_t* context, loom_builder_t* builder,
     iree_host_size_t engine, const loom_pipeline_invocation_schedule_t* scope);
-
-// Advances an admitted FIFO byte offset by one record, wrapping at capacity.
-// Retains the ring's range and alignment on the returned current record.
-iree_status_t loom_aie2p_native_cursor_advance(
-    loom_builder_t* builder, const loom_aie2p_native_channel_t* channel,
-    loom_value_id_t origin, loom_value_id_t cursor, loom_location_id_t location,
-    loom_value_id_t* out_record, loom_value_id_t* out_next);
 
 // Selects descriptor, engine, route, completion, and relocated-address storage
 // from the canonical movement streams before either executable is rewritten.
@@ -1047,15 +1033,7 @@ bool loom_aie2p_native_packet_route(loom_aie2p_native_context_t* context,
                                     loom_xdna_tile_coordinate_t destination,
                                     loom_xdna_stream_port_t destination_port,
                                     uint8_t packet,
-                                    loom_aie2p_array_route_sharing_t* sharing);
-
-// Selects and retains a regular ingress stream's external descriptor geometry.
-// Stable-source and exact consumer-completion admission precede this query.
-bool loom_aie2p_native_select_ingress_descriptor(
-    const loom_aie2p_native_context_t* context,
-    const loom_pipeline_worker_t* source,
-    const loom_movement_request_t* request, uint32_t byte_stride,
-    uint32_t repetitions, uint32_t period, loom_aie2p_native_worker_t* worker);
+                                    loom_xdna_array_route_sharing_t* sharing);
 
 // Replaces retained copies/groups/waits using the selected transport helpers.
 // Channel access carriers are replaced by the following channel rewrite.

@@ -440,7 +440,7 @@ static void iree_hal_streaming_buffer_release_context(
 }
 
 // Wraps an HRX buffer in a stream buffer and caches exported pointer metadata.
-static iree_status_t iree_hal_streaming_buffer_wrap_hrx_buffer(
+static iree_status_t iree_hal_streaming_buffer_wrap_hrx_buffer_impl(
     iree_hal_streaming_context_t* context, hrx_buffer_t hrx_buf,
     iree_device_size_t logical_size, int memory_type,
     iree_hal_streaming_memory_kind_t memory_kind, void* imported_host_ptr,
@@ -565,7 +565,7 @@ static iree_status_t iree_hal_streaming_buffer_wrap(
               (hrx_memory_type_t)memory_type,
               (size_t)iree_hal_buffer_byte_length(buffer), NULL, &hrx_buf));
 
-  iree_status_t status = iree_hal_streaming_buffer_wrap_hrx_buffer(
+  iree_status_t status = iree_hal_streaming_buffer_wrap_hrx_buffer_impl(
       context, hrx_buf, hrx_buf->size, memory_type, memory_kind,
       imported_host_ptr, allocation_pool, context_ownership, out_wrapper);
   hrx_buffer_release(hrx_buf);
@@ -647,6 +647,21 @@ iree_status_t iree_hal_streaming_memory_wrap_buffer(
       out_buffer);
 }
 
+iree_status_t iree_hal_streaming_memory_wrap_hrx_buffer(
+    iree_hal_streaming_context_t* context, hrx_buffer_t buffer,
+    iree_hal_streaming_buffer_context_ownership_t context_ownership,
+    iree_hal_streaming_buffer_t** out_buffer) {
+  IREE_ASSERT_ARGUMENT(context);
+  IREE_ASSERT_ARGUMENT(buffer);
+  IREE_ASSERT_ARGUMENT(out_buffer);
+  *out_buffer = NULL;
+  return iree_hal_streaming_buffer_wrap_hrx_buffer_impl(
+      context, buffer, buffer->size, (int)buffer->mem_type,
+      IREE_HAL_STREAMING_MEMORY_KIND_DEVICE,
+      /*imported_host_ptr=*/NULL, /*allocation_pool=*/NULL, context_ownership,
+      out_buffer);
+}
+
 iree_status_t iree_hal_streaming_memory_wrap_virtual_reservation(
     iree_hal_streaming_context_t* context, hrx_buffer_t virtual_buffer,
     iree_device_size_t logical_size, iree_hal_streaming_buffer_t** out_buffer) {
@@ -654,7 +669,7 @@ iree_status_t iree_hal_streaming_memory_wrap_virtual_reservation(
   IREE_ASSERT_ARGUMENT(virtual_buffer);
   IREE_ASSERT_ARGUMENT(out_buffer);
   *out_buffer = NULL;
-  return iree_hal_streaming_buffer_wrap_hrx_buffer(
+  return iree_hal_streaming_buffer_wrap_hrx_buffer_impl(
       context, virtual_buffer, logical_size, HRX_MEMORY_TYPE_DEVICE_LOCAL,
       IREE_HAL_STREAMING_MEMORY_KIND_DEVICE,
       /*imported_host_ptr=*/NULL, /*allocation_pool=*/NULL,
@@ -878,6 +893,21 @@ static bool iree_hal_streaming_context_has_enabled_peer(
   return enabled;
 }
 
+hrx_mem_pool_host_import_policy_t iree_hal_streaming_memory_host_import_policy(
+    iree_hal_memory_access_t access,
+    iree_hal_streaming_host_register_flags_t flags) {
+  const iree_hal_streaming_host_register_flags_t coarse_flags =
+      IREE_HAL_STREAMING_HOST_REGISTER_FLAG_HIP_COARSE_GRAINED |
+      IREE_HAL_STREAMING_HOST_REGISTER_FLAG_HIP_NON_COHERENT;
+  const hrx_mem_pool_host_import_policy_t read_policy =
+      iree_any_bit_set(flags, coarse_flags)
+          ? HRX_MEM_POOL_HOST_IMPORT_COARSE_GRAINED_READ
+          : HRX_MEM_POOL_HOST_IMPORT_FINE_GRAINED_READ;
+  return (hrx_mem_pool_host_import_policy_t)(read_policy +
+                                             (access ==
+                                              IREE_HAL_MEMORY_ACCESS_ALL));
+}
+
 iree_status_t iree_hal_streaming_memory_buffer_for_context(
     iree_hal_streaming_context_t* execution_context,
     iree_hal_streaming_buffer_t* buffer, bool allow_peer_device_allocation,
@@ -942,9 +972,17 @@ iree_status_t iree_hal_streaming_memory_buffer_for_context(
 
   iree_hal_pool_t* import_pool = NULL;
   iree_hal_buffer_t* imported_buffer = NULL;
-  status = hrx_mem_pool_backing_retain_import_source(
-      execution_context->device_entry->hrx_device,
-      external_buffer.storage_class, &import_pool);
+  if (import_host_allocation) {
+    const hrx_mem_pool_host_import_policy_t policy =
+        iree_hal_streaming_memory_host_import_policy(
+            iree_hal_buffer_allowed_access(buffer->buffer),
+            buffer->host_register_flags);
+    status = hrx_mem_pool_backing_retain_host_import_source(
+        execution_context->device_entry->hrx_device, policy, &import_pool);
+  } else {
+    status = hrx_mem_pool_backing_retain_device_import_source(
+        execution_context->device_entry->hrx_device, &import_pool);
+  }
   if (iree_status_is_ok(status)) {
     status = iree_hal_pool_import_buffer(
         import_pool, &external_buffer,
@@ -1422,7 +1460,7 @@ iree_status_t iree_hal_streaming_memory_allocate_device_from_pool(
       z0, iree_hal_streaming_mem_pool_allocate_buffer(pool, size, &hrx_buffer));
 
   iree_hal_streaming_buffer_t* wrapper = NULL;
-  iree_status_t status = iree_hal_streaming_buffer_wrap_hrx_buffer(
+  iree_status_t status = iree_hal_streaming_buffer_wrap_hrx_buffer_impl(
       context, hrx_buffer, size, (int)hrx_buffer->mem_type,
       IREE_HAL_STREAMING_MEMORY_KIND_DEVICE,
       /*imported_host_ptr=*/NULL, pool,
@@ -2500,6 +2538,7 @@ iree_status_t iree_hal_streaming_memory_free_host(
 static iree_status_t iree_hal_streaming_memory_register_host_with_context_mode(
     iree_hal_streaming_context_t* context, void* ptr, iree_host_size_t size,
     iree_hal_streaming_host_register_flags_t flags,
+    iree_hal_memory_access_t access,
     iree_hal_streaming_buffer_context_ownership_t context_ownership,
     iree_hal_streaming_memory_kind_t memory_kind,
     iree_hal_streaming_buffer_t** out_buffer) {
@@ -2521,9 +2560,10 @@ static iree_status_t iree_hal_streaming_memory_register_host_with_context_mode(
   };
   iree_hal_pool_t* import_pool = NULL;
   iree_hal_buffer_t* buffer = NULL;
-  iree_status_t status = hrx_mem_pool_backing_retain_import_source(
-      context->device_entry->hrx_device, external_buffer.storage_class,
-      &import_pool);
+  const hrx_mem_pool_host_import_policy_t import_policy =
+      iree_hal_streaming_memory_host_import_policy(access, flags);
+  iree_status_t status = hrx_mem_pool_backing_retain_host_import_source(
+      context->device_entry->hrx_device, import_policy, &import_pool);
   if (iree_status_is_ok(status)) {
     status = iree_hal_pool_import_buffer(
         import_pool, &external_buffer,
@@ -2561,9 +2601,21 @@ static iree_status_t iree_hal_streaming_memory_register_host_with_context_mode(
 iree_status_t iree_hal_streaming_memory_register_host(
     iree_hal_streaming_context_t* context, void* ptr, iree_host_size_t size,
     iree_hal_streaming_host_register_flags_t flags,
-    iree_hal_streaming_buffer_t** out_buffer) {
+    iree_hal_memory_access_t access, iree_hal_streaming_buffer_t** out_buffer) {
+  IREE_ASSERT_ARGUMENT(context);
+  IREE_ASSERT_ARGUMENT(ptr);
+  IREE_ASSERT_ARGUMENT(out_buffer);
+  *out_buffer = NULL;
+  if (access != IREE_HAL_MEMORY_ACCESS_READ &&
+      access != IREE_HAL_MEMORY_ACCESS_ALL) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "host registration access must be READ or READ|WRITE, got 0x%04x",
+        (uint32_t)access);
+  }
   return iree_hal_streaming_memory_register_host_with_context_mode(
-      context, ptr, size, flags, IREE_HAL_STREAMING_BUFFER_CONTEXT_RETAINED,
+      context, ptr, size, flags, access,
+      IREE_HAL_STREAMING_BUFFER_CONTEXT_RETAINED,
       IREE_HAL_STREAMING_MEMORY_KIND_HOST, out_buffer);
 }
 
@@ -2572,7 +2624,7 @@ iree_status_t iree_hal_streaming_memory_import_managed(
     iree_host_size_t size, iree_hal_streaming_buffer_t** out_buffer) {
   return iree_hal_streaming_memory_register_host_with_context_mode(
       context, host_pointer, size,
-      IREE_HAL_STREAMING_HOST_REGISTER_FLAG_DEFAULT,
+      IREE_HAL_STREAMING_HOST_REGISTER_FLAG_DEFAULT, IREE_HAL_MEMORY_ACCESS_ALL,
       IREE_HAL_STREAMING_BUFFER_CONTEXT_BORROWED,
       IREE_HAL_STREAMING_MEMORY_KIND_MANAGED, out_buffer);
 }

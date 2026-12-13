@@ -352,6 +352,7 @@ class TargetProviderTest : public ::testing::Test {
         loom_named_attr_slice_empty(), symbol, &type, 1,
         /*signature_flags=*/iree_const_byte_span_empty(), &type, 1,
         tied_result ? &tie : nullptr, tied_result ? 1 : 0,
+        loom_parameterized_attr_array_empty(),
         /*predicates=*/nullptr, /*predicates_count=*/0, LOOM_LOCATION_UNKNOWN,
         &function_op));
     *out_function = loom_func_like_cast(module, function_op);
@@ -899,7 +900,7 @@ TEST_F(TargetProviderTest, RejectsDuplicateProfileFamilyNames) {
       loom_target_environment_initialize(&provider_set, &environment));
 }
 
-TEST_F(TargetProviderTest, RejectsDuplicateEmitterFormats) {
+TEST_F(TargetProviderTest, SharedFormatRequiresOneEmitter) {
   static const loom_target_emitter_t kFirstEmitter = {
       .name = IREE_SVL("first-emitter"),
       .public_artifact_format = IREE_SVL("shared-format"),
@@ -941,6 +942,15 @@ TEST_F(TargetProviderTest, RejectsDuplicateEmitterFormats) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       loom_target_environment_initialize(&provider_set, &environment));
+
+  second_provider.emitter_list = first_provider.emitter_list;
+  IREE_ASSERT_OK(
+      loom_target_environment_initialize(&provider_set, &environment));
+  EXPECT_EQ(environment.emitter_count, 1u);
+  EXPECT_EQ(loom_target_environment_lookup_emitter(&environment,
+                                                   IREE_SV("shared-format")),
+            &kFirstEmitter);
+  loom_target_environment_deinitialize(&environment);
 }
 
 TEST_F(TargetProviderTest, RejectsIncompleteEmitterDescriptors) {

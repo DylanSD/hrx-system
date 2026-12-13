@@ -17,6 +17,7 @@
 #include "loom/serve/media/image_codec.h"
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/chat_policy_data.h"
+#include "loom/serve/service/text/completion.h"
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/testing/text_policy.h"
 
@@ -137,6 +138,44 @@ TEST_F(SourceChatPolicyTest,
   EXPECT_EQ(policy->reasoning.default_effort, 0);
 }
 
+TEST_F(SourceChatPolicyTest, RenderContextBelongsToOneRequest) {
+  const loom_runtime_sources_t sources = {
+      .control = IREE_SV("portable_chat.loom"),
+      .package = package_,
+  };
+  loom_runtime_compilation_report_t report = {};
+  loom_serve_test_text_policy_t* owner = nullptr;
+  IREE_ASSERT_OK(loom_serve_test_text_policy_allocate(
+      &sources, IREE_SV("tokenizer.json"), IREE_SV("{}"), &report,
+      host_allocator_, &owner));
+  const auto* policy = loom_serve_test_text_policy_chat(owner);
+  constexpr char messages[] =
+      R"({"model":"portable-chat","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}])";
+  const auto render = [&](const std::string& body, const char* expected) {
+    loom_serve_text_chat_t chat = {};
+    iree_status_t status = loom_serve_text_chat_initialize(
+        policy, IREE_SV("portable-chat"), iree_make_cstring_view(body.c_str()),
+        1, 32, host_allocator_, &chat);
+    if (expected) {
+      IREE_EXPECT_OK(status);
+      auto text = iree_string_builder_view(&chat.prompt);
+      EXPECT_EQ(std::string(text.size ? text.data : "", text.size), expected);
+    } else {
+      EXPECT_TRUE(iree_status_is_invalid_argument(status));
+      iree_status_ignore(status);
+    }
+    loom_serve_text_chat_deinitialize(&chat);
+  };
+  render(std::string(messages) + "}", "user> a\nassistant> b\nassistant> ");
+  render(R"({"model":"portable-chat","messages":[{"content":"missing role"}]})",
+         nullptr);
+  render(
+      std::string(messages) +
+          R"(,"tools":[{"type":"function","function":{"name":"find","parameters":{"type":"object"}}}]})",
+      "user: a\nassistant: b\nassistant: ");
+  loom_serve_test_text_policy_free(owner);
+}
+
 TEST_F(SourceChatPolicyTest, OutputBudgetsUseSignedTokenCoordinates) {
   const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
   for (const char* field : {"max_tokens", "max_completion_tokens"}) {
@@ -217,6 +256,45 @@ TEST_F(SourceChatPolicyTest, NullableRequestFieldsStillRejectDuplicates) {
   }
 }
 
+TEST_F(SourceChatPolicyTest, RawCompletionPreservesExactPromptAndOptions) {
+  const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
+  constexpr char body[] =
+      R"({"model":"fixture-text","prompt":"ab\nx","stream":true,"stream_options":{"include_usage":true},"max_tokens":7,"ignore_eos":true,"temperature":0,"seed":42})";
+  loom_serve_text_chat_t request = {};
+  IREE_ASSERT_OK(loom_serve_text_completion_initialize(
+      policy, policy->name, IREE_SV(body), 9, 32, host_allocator_, &request));
+  EXPECT_TRUE(iree_string_view_equal(iree_string_builder_view(&request.prompt),
+                                     IREE_SV("ab\nx")));
+  EXPECT_EQ(request.max_tokens, 7u);
+  EXPECT_TRUE(iree_all_bits_set(
+      request.flags, LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM |
+                         LOOM_SERVE_TEXT_REQUEST_FLAG_INCLUDE_USAGE |
+                         LOOM_SERVE_TEXT_REQUEST_FLAG_EXPLICIT_MAX_TOKENS |
+                         LOOM_SERVE_TEXT_REQUEST_FLAG_IGNORE_EOS));
+  EXPECT_NE(request.options, nullptr);
+  EXPECT_EQ(request.images.count, 0u);
+  EXPECT_EQ(request.projections.count, 0u);
+  loom_serve_text_chat_deinitialize(&request);
+}
+
+TEST_F(SourceChatPolicyTest, RawCompletionRejectsAmbiguousInputContracts) {
+  const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
+  for (const char* body : {
+           R"({"model":"fixture-text","prompt":["a","b"]})",
+           R"({"model":"fixture-text","prompt":"a","ignore_eos":true})",
+           R"({"model":"other","prompt":"a","max_tokens":2})",
+           R"({"model":"fixture-text","max_tokens":2})",
+       }) {
+    SCOPED_TRACE(body);
+    loom_serve_text_chat_t request = {};
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_text_completion_initialize(policy, policy->name,
+                                              iree_make_cstring_view(body), 9,
+                                              32, host_allocator_, &request));
+  }
+}
+
 TEST_F(SourceChatPolicyTest, StreamingBatchesReuseScratchWithoutHeapChurn) {
   const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
   const std::string body = Request(Message("user", "a"), 32);
@@ -271,12 +349,13 @@ TEST_F(SourceChatPolicyTest, CompletionAliasSurvivesBatchAndRequestRetirement) {
   loom_serve_text_tool_calls_initialize(host_allocator_, &tools);
   loom_serve_text_chat_scratch_t scratch;
   loom_serve_text_chat_scratch_initialize(host_allocator_, &scratch);
+  loom_serve_text_chat_completion_failure_t failure;
   loom_serve_text_chat_completion_t completion = {};
   // The fixture returns the prompt itself for an empty response. That source
   // alias must keep owned storage, not retain a temporary argument wrapper.
   IREE_ASSERT_OK(loom_serve_text_chat_complete(
       &chat, iree_string_view_empty(), false, 1, &tools, &scratch,
-      iree_arena_allocator(&arena), &completion));
+      iree_arena_allocator(&arena), &completion, &failure));
   loom_serve_text_chat_deinitialize(&chat);
   iree_arena_reset(&arena);
   void* overwritten = nullptr;
@@ -346,10 +425,11 @@ TEST_F(SourceChatPolicyTest, CompletionFormattingReusesCapacityAcrossRows) {
                                                       "prior tool calls"));
     IREE_ASSERT_OK(loom_serve_text_tool_calls_append(
         &tools, row + 1, IREE_SV("prior"), IREE_SV("{}")));
+    loom_serve_text_chat_completion_failure_t failure;
     loom_serve_text_chat_completion_t completion = {};
     IREE_ASSERT_OK(loom_serve_text_chat_complete(
         &chat, IREE_SV("b"), false, row + 1, &tools, &scratch,
-        iree_arena_allocator(&arena), &completion));
+        iree_arena_allocator(&arena), &completion, &failure));
     if (row == 0) {
       warm_allocations = allocator.allocation_count();
     }
@@ -389,10 +469,11 @@ TEST_F(SourceChatPolicyTest,
   loom_serve_text_tool_calls_initialize(host_allocator_, &tools);
   loom_serve_text_chat_scratch_t completion_scratch;
   loom_serve_text_chat_scratch_initialize(host_allocator_, &completion_scratch);
+  loom_serve_text_chat_completion_failure_t failure;
   loom_serve_text_chat_completion_t completion = {};
-  IREE_ASSERT_OK(loom_serve_text_chat_complete(&first, IREE_SV("b"), false, 1,
-                                               &tools, &completion_scratch,
-                                               host_allocator_, &completion));
+  IREE_ASSERT_OK(loom_serve_text_chat_complete(
+      &first, IREE_SV("b"), false, 1, &tools, &completion_scratch,
+      host_allocator_, &completion, &failure));
   const loom_serve_text_input_prefix_t prefix = {
       .completion = &completion,
       .position = 1,
@@ -785,10 +866,11 @@ TEST_F(SourceChatPolicyTest, RetainedHistoryRequiresExactOrderedMedia) {
   loom_serve_text_tool_calls_initialize(host_allocator_, &tools);
   loom_serve_text_chat_scratch_t completion_scratch;
   loom_serve_text_chat_scratch_initialize(host_allocator_, &completion_scratch);
+  loom_serve_text_chat_completion_failure_t failure;
   loom_serve_text_chat_completion_t completion = {};
-  IREE_ASSERT_OK(loom_serve_text_chat_complete(&first, IREE_SV("b"), false, 10,
-                                               &tools, &completion_scratch,
-                                               host_allocator_, &completion));
+  IREE_ASSERT_OK(loom_serve_text_chat_complete(
+      &first, IREE_SV("b"), false, 10, &tools, &completion_scratch,
+      host_allocator_, &completion, &failure));
   loom_serve_text_chat_completion_t retained = {};
   loom_serve_text_chat_completion_retain(&completion, &retained);
   loom_serve_text_chat_completion_deinitialize(&completion);

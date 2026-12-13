@@ -105,11 +105,33 @@ loom_cc_library(
     deps = ["//runtime/src/iree/base"],
 )
 
+loom_cc_library(
+    name = "scheduling_quantum",
+    srcs = ["scheduling_quantum.c"],
+    hdrs = ["scheduling_quantum.h"],
+    deps = [
+        "//loom/src/loom/runtime/program:variant_pool",
+        "//loom/src/loom/service/text:schedule",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal",
+    ],
+)
+
 loom_cc_test(
     name = "cache_policy_test",
     srcs = ["cache_policy_test.cc"],
     deps = [
         ":cache_policy",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_test(
+    name = "scheduling_quantum_test",
+    srcs = ["scheduling_quantum_test.cc"],
+    deps = [
+        ":scheduling_quantum",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
@@ -148,8 +170,10 @@ loom_cc_library(
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/host",
         "//loom/src/loom/runtime/program:variant_pool",
+        "//loom/src/loom/runtime/telemetry:sample",
         "//loom/src/loom/runtime/telemetry:stream",
         "//loom/src/loom/runtime/testing:application",
+        "//loom/src/loom/runtime/testing:native_allocator",
         "//loom/src/loom/runtime/testing:stalled_stderr",
         "//loom/src/loom/serve/server:model_registration",
         "//loom/src/loom/serve/server:registry",
@@ -182,6 +206,7 @@ loom_cc_library(
     name = "source_lifecycle_tests",
     testonly = True,
     srcs = [
+        "completion_service_test.cc",
         "component_service_test.cc",
         "input_count_test.cc",
         "sequence_service_test.cc",
@@ -265,10 +290,18 @@ loom_cc_library(
 loom_cc_library(
     name = "prefix_service_tests",
     testonly = True,
-    srcs = ["prefix_service_test.cc"],
+    srcs = [
+        "prefix_cache_test.cc",
+        "prefix_service_test.cc",
+    ],
     target_compatible_with = _SOURCE_TEST_COMPATIBILITY,
     visibility = ["//loom/src/loom/serve:implementation"],
-    deps = [":source_service_fixture"],
+    deps = [
+        ":prefix_cache",
+        ":source_service_fixture",
+        "//loom/src/loom/runtime/device:pool",
+        "//loom/src/loom/runtime/execution:workspace",
+    ],
     alwayslink = True,
 )
 
@@ -348,6 +381,7 @@ loom_cc_library(
     testonly = True,
     srcs = [
         "capture_execution_test.cc",
+        "drafted_service_test.cc",
         "epoch_upload_test.cc",
         "model_instance.h",
         "response_service_test.cc",
@@ -376,6 +410,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/testing:compiler",
         "//loom/src/loom/runtime/testing:device",
         "//loom/src/loom/runtime/testing:native_allocator",
+        "//loom/src/loom/service/text:telemetry",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/vm",
         "//runtime/src/iree/vm:test_support",
@@ -542,13 +577,18 @@ loom_cc_library(
     srcs = [
         "adapter_pool.c",
         "chat.c",
+        "completion.c",
         "media.c",
+        "response.c",
         "tool_calls.c",
     ],
     hdrs = [
         "adapter_pool.h",
         "chat.h",
+        "completion.h",
         "media.h",
+        "request.h",
+        "response.h",
         "tool_calls.h",
     ],
     deps = [
@@ -582,6 +622,17 @@ loom_cc_library(
 loom_cc_test(
     name = "chat_test",
     srcs = ["chat_test.cc"],
+    deps = [
+        ":chat",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_test(
+    name = "completion_test",
+    srcs = ["completion_test.cc"],
     deps = [
         ":chat",
         "//runtime/src/iree/base",
@@ -836,6 +887,7 @@ loom_cc_library(
         "//runtime/src/iree/async/util:proactor_pool",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:arena",
+        "//runtime/src/iree/base/internal:json",
         "//runtime/src/iree/base/threading",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/hal/vm:file",
@@ -906,6 +958,7 @@ loom_cc_library(
     deps = [
         ":epoch",
         ":heartbeat",
+        ":scheduling_quantum",
         ":session",
         "//loom/src/loom/runtime/telemetry:stream",
         "//loom/src/loom/service/telemetry:latency",
@@ -996,6 +1049,7 @@ loom_cc_library(
         ":consumer",
         ":media_projector",
         ":model",
+        ":prefix_cache",
         ":sequence",
         "//loom/src/loom/runtime/host:clock",
         "//loom/src/loom/service:inspection",
@@ -1104,6 +1158,7 @@ loom_cc_library(
         ":consumer",
         ":sequence",
         ":telemetry",
+        "//loom/src/loom/serve/http:json_error",
         "//loom/src/loom/serve/transport/http:server",
         "//loom/src/loom/service/telemetry:record",
         "//loom/src/loom/util:json",
@@ -1128,6 +1183,7 @@ loom_cc_test(
         "//loom/src/loom/serve/transport/http:server",
         "//runtime/src/iree/async/util:proactor_pool",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
@@ -1359,6 +1415,7 @@ loom_cc_library(
         ":pending_request",
         ":prefix_cache",
         ":reconfiguration",
+        ":scheduling_quantum",
         ":sequence",
         ":session",
         ":session_cache",

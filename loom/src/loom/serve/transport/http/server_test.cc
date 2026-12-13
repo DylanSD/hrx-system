@@ -6,10 +6,12 @@
 
 #include "loom/serve/transport/http/server.h"
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -25,6 +27,11 @@
 
 namespace {
 
+std::string BodyText(const loom_serve_http_request_t* request) {
+  const iree_string_view_t body = loom_serve_http_request_body_text(request);
+  return std::string(body.data ? body.data : "", body.size);
+}
+
 class HttpServerTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -33,7 +40,7 @@ class HttpServerTest : public ::testing::Test {
         iree_allocator_system(), &pool_));
     auto options = loom_serve_http_server_options_default();
     options.connection_capacity = 24;
-    options.request_limits.body_byte_capacity = 2 * 1024 * 1024;
+    options.request_limits.body_byte_capacity = 10 * 1024 * 1024;
     IREE_ASSERT_OK(loom_serve_http_server_allocate(
         pool_, &options, iree_allocator_system(), &server_));
     IREE_ASSERT_OK(Listen(IREE_SV("127.0.0.1:0"), &listener_));
@@ -78,8 +85,9 @@ class HttpServerTest : public ::testing::Test {
     const auto* address =
         loom_serve_http_listener_address(listener ? listener : listener_);
     const auto* native = reinterpret_cast<const sockaddr*>(address->storage);
-    int client = socket(native->sa_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int client = socket(native->sa_family, SOCK_STREAM, 0);
     EXPECT_GE(client, 0);
+    EXPECT_EQ(fcntl(client, F_SETFD, FD_CLOEXEC), 0);
     EXPECT_EQ(
         connect(client, reinterpret_cast<const sockaddr*>(address->storage),
                 address->length),
@@ -87,20 +95,87 @@ class HttpServerTest : public ::testing::Test {
     return client;
   }
 
-  loom_serve_http_connection_t* Take(
-      const loom_serve_http_request_t** out_request) {
+  loom_serve_http_claim_t* Take(const loom_serve_http_request_t** out_request) {
     auto* notification = loom_serve_http_server_notification(server_);
     while (true) {
       auto token = iree_notification_prepare_wait(notification);
-      auto* connection =
-          loom_serve_http_server_take_request(server_, out_request);
-      if (connection || loom_serve_http_server_is_stopping(server_)) {
+      auto* claim = loom_serve_http_server_take_request(server_);
+      if (claim || loom_serve_http_server_is_stopping(server_)) {
         iree_notification_cancel_wait(notification);
-        return connection;
+        if (claim) {
+          *out_request = loom_serve_http_claim_request(claim);
+        }
+        return claim;
       }
       iree_notification_commit_wait(notification, token, IREE_DURATION_ZERO,
                                     IREE_TIME_INFINITE_FUTURE);
     }
+  }
+
+  static iree_status_t Reply(loom_serve_http_claim_t* claim,
+                             loom_serve_http_status_t status,
+                             iree_string_view_t body) {
+    const loom_serve_http_response_head_t head = {.status = status};
+    const loom_serve_http_packet_t packet =
+        loom_serve_http_packet_from_bytes(body);
+    bool delivered = false;
+    iree_status_t reply_status =
+        loom_serve_http_claim_reply(claim, &head, &packet, &delivered);
+    return iree_status_is_ok(reply_status) && !delivered
+               ? iree_make_status(IREE_STATUS_UNAVAILABLE,
+                                  "HTTP test reply was not delivered")
+               : reply_status;
+  }
+
+  static iree_status_t StartEventStream(loom_serve_http_claim_t* claim,
+                                        iree_string_view_t first_event,
+                                        loom_serve_http_stream_t** out_stream) {
+    const loom_serve_http_response_head_t head = {
+        .status = LOOM_SERVE_HTTP_STATUS_OK,
+        .content_type = IREE_SV("text/event-stream"),
+    };
+    const loom_serve_http_packet_t packet =
+        loom_serve_http_packet_from_bytes(first_event);
+    loom_serve_transport_delivery_t delivery =
+        LOOM_SERVE_TRANSPORT_DELIVERY_CLOSED;
+    IREE_RETURN_IF_ERROR(loom_serve_http_claim_start_event_stream(
+        claim, &head, &packet, out_stream, &delivery));
+    return delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED
+               ? iree_ok_status()
+               : iree_make_status(IREE_STATUS_UNAVAILABLE,
+                                  "HTTP test stream was not accepted");
+  }
+
+  static iree_status_t StartBodyStream(loom_serve_http_claim_t* claim,
+                                       iree_string_view_t first_body,
+                                       loom_serve_http_stream_t** out_stream) {
+    const loom_serve_http_response_head_t head = {
+        .status = LOOM_SERVE_HTTP_STATUS_OK,
+    };
+    const loom_serve_http_packet_t packet =
+        loom_serve_http_packet_from_bytes(first_body);
+    loom_serve_transport_delivery_t delivery =
+        LOOM_SERVE_TRANSPORT_DELIVERY_CLOSED;
+    IREE_RETURN_IF_ERROR(loom_serve_http_claim_start_body_stream(
+        claim, &head, &packet, out_stream, &delivery));
+    return delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED
+               ? iree_ok_status()
+               : iree_make_status(IREE_STATUS_UNAVAILABLE,
+                                  "HTTP test stream was not accepted");
+  }
+
+  static iree_status_t Send(loom_serve_http_stream_t* stream,
+                            iree_string_view_t bytes) {
+    const loom_serve_http_packet_t packet =
+        loom_serve_http_packet_from_bytes(bytes);
+    loom_serve_transport_delivery_t delivery =
+        LOOM_SERVE_TRANSPORT_DELIVERY_CLOSED;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_http_stream_send(stream, &packet, &delivery));
+    return delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED
+               ? iree_ok_status()
+               : iree_make_status(IREE_STATUS_UNAVAILABLE,
+                                  "HTTP test packet was not accepted");
   }
 
   static ::testing::AssertionResult Write(int client,
@@ -144,7 +219,7 @@ class HttpServerTest : public ::testing::Test {
   void ReleaseHeld() {
     auto [client, connection] = held_connections_.back();
     held_connections_.pop_back();
-    loom_serve_http_connection_abort(connection);
+    loom_serve_http_claim_abort(connection);
     EXPECT_EQ(Read(client), "");
     EXPECT_EQ(close(client), 0);
   }
@@ -176,7 +251,7 @@ class HttpServerTest : public ::testing::Test {
   // Server under test, retaining shared progress without private workers.
   loom_serve_http_server_t* server_ = nullptr;
   // Client socket and real application claim held through capacity pressure.
-  std::vector<std::pair<int, loom_serve_http_connection_t*>> held_connections_;
+  std::vector<std::pair<int, loom_serve_http_claim_t*>> held_connections_;
   // Private short socket directory removed after all listeners retire.
   std::string socket_directory_;
 };
@@ -200,13 +275,13 @@ TEST_F(HttpServerTest, BrowserOriginTrustFollowsAcceptedTransport) {
     const loom_serve_http_request_t* request = nullptr;
     auto* connection = Take(&request);
     ASSERT_NE(connection, nullptr);
-    const auto policy = loom_serve_http_connection_origin_policy(connection);
+    const auto policy = loom_serve_http_claim_origin_policy(connection);
     EXPECT_EQ(policy.source, listener == relay ? LOOM_SERVE_HTTP_ORIGIN_RELAY
                                                : LOOM_SERVE_HTTP_ORIGIN_DIRECT);
     IREE_EXPECT_STATUS_IS(
         listener == relay ? IREE_STATUS_OK : IREE_STATUS_PERMISSION_DENIED,
         loom_serve_http_origin_check(request, policy));
-    loom_serve_http_connection_finish(connection);
+    loom_serve_http_claim_abort(connection);
     EXPECT_EQ(Read(client), "");
     EXPECT_EQ(close(client), 0);
   }
@@ -232,8 +307,8 @@ TEST_F(HttpServerTest, BrowserAuthorityMayUseATunnelPort) {
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
   IREE_EXPECT_OK(loom_serve_http_origin_check(
-      request, loom_serve_http_connection_origin_policy(connection)));
-  loom_serve_http_connection_finish(connection);
+      request, loom_serve_http_claim_origin_policy(connection)));
+  loom_serve_http_claim_abort(connection);
   EXPECT_EQ(Read(client), "");
   EXPECT_EQ(close(client), 0);
 }
@@ -241,7 +316,7 @@ TEST_F(HttpServerTest, BrowserAuthorityMayUseATunnelPort) {
 TEST_F(HttpServerTest, FragmentedRequestAndOrderedStreamingResponse) {
   const auto limits = loom_serve_http_server_request_limits(server_);
   EXPECT_EQ(limits.header_byte_capacity, 16384u);
-  EXPECT_EQ(limits.body_byte_capacity, 2 * 1024 * 1024u);
+  EXPECT_EQ(limits.body_byte_capacity, 10 * 1024 * 1024u);
   EXPECT_EQ(limits.header_capacity, 64u);
   EXPECT_EQ(limits.multipart_header_byte_capacity, 64 * 1024u);
   EXPECT_EQ(limits.multipart_part_capacity, 1024u);
@@ -254,17 +329,147 @@ TEST_F(HttpServerTest, FragmentedRequestAndOrderedStreamingResponse) {
   const loom_serve_http_request_t* request = nullptr;
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  EXPECT_EQ(std::string(request->body.data, request->body.size), "hello");
-  EXPECT_TRUE(loom_serve_http_connection_can_send(connection));
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection, IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")));
-  IREE_ASSERT_OK(loom_serve_http_connection_send(connection, IREE_SV("first")));
-  IREE_ASSERT_OK(
-      loom_serve_http_connection_send(connection, IREE_SV("second")));
-  loom_serve_http_connection_finish(connection);
+  EXPECT_EQ(BodyText(request), "hello");
+  loom_serve_http_stream_t* stream = nullptr;
+  IREE_ASSERT_OK(StartBodyStream(connection, IREE_SV("first"), &stream));
+  IREE_ASSERT_OK(Send(stream, IREE_SV("second")));
+  loom_serve_http_stream_finish(stream);
   EXPECT_EQ(Read(client),
             "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirstsecond");
   ASSERT_EQ(close(client), 0);
+}
+
+TEST_F(HttpServerTest, ConfiguredLargeMultipartStreamsThroughTcp) {
+  constexpr size_t kPayloadLength = 9 * 1024 * 1024;
+  std::string payload(kPayloadLength, '\xA5');
+  payload[0] = '\0';
+  payload[kPayloadLength / 2] = '\x7F';
+  payload[kPayloadLength - 1] = '\xFF';
+  const std::string body_prefix =
+      "--video\r\n"
+      "Content-Disposition: form-data; name=\"file\"; "
+      "filename=\"clip.mp4\"\r\n"
+      "Content-Type: video/mp4\r\n\r\n";
+  const std::string body_suffix = "\r\n--video--\r\n";
+  const size_t body_length =
+      body_prefix.size() + payload.size() + body_suffix.size();
+
+  const int client = Connect();
+  ASSERT_TRUE(Write(client,
+                    "POST /v1/video HTTP/1.1\r\n"
+                    "Host: local\r\n"
+                    "Content-Type: multipart/form-data; boundary=video\r\n"
+                    "Content-Length: " +
+                        std::to_string(body_length) + "\r\n\r\n"));
+  ASSERT_TRUE(Write(client, body_prefix));
+  ASSERT_TRUE(Write(client, payload));
+  ASSERT_TRUE(Write(client, body_suffix));
+  ASSERT_EQ(shutdown(client, SHUT_WR), 0);
+
+  const loom_serve_http_request_t* request = nullptr;
+  auto* connection = Take(&request);
+  ASSERT_NE(connection, nullptr);
+  EXPECT_EQ(loom_serve_http_request_body_length(request), body_length);
+  iree_const_byte_span_t contiguous_span;
+  EXPECT_FALSE(iree_byte_sequence_try_get_contiguous_span(request->body,
+                                                          &contiguous_span));
+  ASSERT_NE(request->multipart, nullptr);
+  const auto parts = loom_serve_http_multipart_parts(request->multipart);
+  ASSERT_EQ(parts.count, 1u);
+  EXPECT_TRUE(iree_string_view_equal(parts.values[0].name, IREE_SV("file")));
+  EXPECT_TRUE(
+      iree_string_view_equal(parts.values[0].filename, IREE_SV("clip.mp4")));
+  EXPECT_TRUE(iree_string_view_equal(parts.values[0].content_type,
+                                     IREE_SV("video/mp4")));
+  EXPECT_EQ(iree_byte_sequence_length(parts.values[0].contents),
+            kPayloadLength);
+  EXPECT_FALSE(iree_byte_sequence_try_get_contiguous_span(
+      parts.values[0].contents, &contiguous_span));
+  const size_t sample_offsets[] = {0, kPayloadLength / 2, kPayloadLength - 1};
+  for (size_t offset : sample_offsets) {
+    uint8_t actual = 0;
+    IREE_ASSERT_OK(iree_byte_sequence_read(parts.values[0].contents, offset,
+                                           iree_make_byte_span(&actual, 1)));
+    EXPECT_EQ(actual, static_cast<uint8_t>(payload[offset]));
+  }
+
+  loom_serve_http_claim_abort(connection);
+  EXPECT_EQ(Read(client), "");
+  ASSERT_EQ(close(client), 0);
+}
+
+TEST_F(HttpServerTest, ParserRejectionsReturnHttpErrorsAndPreserveService) {
+  const auto response = [](int code, const char* reason,
+                           const std::string& body) {
+    return "HTTP/1.1 " + std::to_string(code) + " " + reason +
+           "\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+  };
+  const auto reject = [this](const std::string& request) {
+    const int client = Connect();
+    EXPECT_TRUE(Write(client, request));
+    std::string result = Read(client);
+    EXPECT_EQ(close(client), 0);
+    return result;
+  };
+
+  const std::string bad_body =
+      "{\"error\":{\"message\":\"malformed HTTP request\","
+      "\"code\":\"bad_request\",\"type\":\"http_request_error\"}}";
+  EXPECT_EQ(reject("GET / HTTP/1.0\r\nHost: local\r\n\r\n"),
+            response(400, "Bad Request", bad_body));
+
+  const auto limits = loom_serve_http_server_request_limits(server_);
+  const std::string large_body =
+      "{\"error\":{\"message\":\"request body exceeds "
+      "--request_body_bytes=" +
+      std::to_string(limits.body_byte_capacity) +
+      "\",\"code\":\"request_body_too_large\",\"type\":"
+      "\"http_request_error\"}}";
+  EXPECT_EQ(reject("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: " +
+                   std::to_string(limits.body_byte_capacity + 1) + "\r\n\r\n"),
+            response(413, "Content Too Large", large_body));
+  char chunk_size[sizeof(iree_host_size_t) * 2];
+  const auto chunk_size_result =
+      std::to_chars(chunk_size, chunk_size + sizeof(chunk_size),
+                    limits.body_byte_capacity + 1, 16);
+  ASSERT_EQ(chunk_size_result.ec, std::errc());
+  EXPECT_EQ(reject("POST / HTTP/1.1\r\nHost: local\r\n"
+                   "Transfer-Encoding: chunked\r\n\r\n" +
+                   std::string(chunk_size, chunk_size_result.ptr) + "\r\n"),
+            response(413, "Content Too Large", large_body));
+  const std::string content_body =
+      "{\"error\":{\"message\":\"request content exceeds configured "
+      "transport limits\",\"code\":\"request_content_too_large\","
+      "\"type\":\"http_request_error\"}}";
+  EXPECT_EQ(reject("POST / HTTP/1.1\r\nHost: local\r\n"
+                   "Transfer-Encoding: chunked\r\n\r\n0;" +
+                   std::string(limits.header_byte_capacity, 'a')),
+            response(413, "Content Too Large", content_body));
+
+  std::string many_headers = "GET / HTTP/1.1\r\nHost: local\r\n";
+  for (iree_host_size_t i = 1; i <= limits.header_capacity; ++i) {
+    many_headers += "X-" + std::to_string(i) + ": value\r\n";
+  }
+  many_headers += "\r\n";
+  const std::string header_body =
+      "{\"error\":{\"message\":\"request headers exceed configured "
+      "transport limits\",\"code\":\"request_headers_too_large\","
+      "\"type\":\"http_request_error\"}}";
+  EXPECT_EQ(reject(many_headers),
+            response(431, "Request Header Fields Too Large", header_body));
+
+  const int client = Connect();
+  ASSERT_TRUE(Write(client, "GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n"));
+  const loom_serve_http_request_t* request = nullptr;
+  auto* connection = Take(&request);
+  ASSERT_NE(connection, nullptr);
+  EXPECT_TRUE(iree_string_view_equal(request->target, IREE_SV("/healthz")));
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+  EXPECT_EQ(Read(client),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\nOK");
+  EXPECT_EQ(close(client), 0);
 }
 
 TEST_F(HttpServerTest, ConnectionSlotsRecycleAfterDrain) {
@@ -275,10 +480,7 @@ TEST_F(HttpServerTest, ConnectionSlotsRecycleAfterDrain) {
     const loom_serve_http_request_t* request = nullptr;
     auto* connection = Take(&request);
     ASSERT_NE(connection, nullptr);
-    IREE_ASSERT_OK(loom_serve_http_connection_send(
-        connection, IREE_SV("HTTP/1.1 200 OK\r\nContent-Length: "
-                            "2\r\nConnection: close\r\n\r\nOK")));
-    loom_serve_http_connection_finish(connection);
+    IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
     EXPECT_EQ(
         Read(client),
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
@@ -299,16 +501,80 @@ TEST_F(HttpServerTest, ChunkedUploadSurvivesPeerHalfClose) {
   const loom_serve_http_request_t* request = nullptr;
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  EXPECT_EQ(std::string(request->body.data, request->body.size),
-            std::string("abc\0d", 5));
+  EXPECT_EQ(BodyText(request), std::string("abc\0d", 5));
   EXPECT_EQ(request->headers.count, 2u);
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection,
-      IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuploaded")));
-  loom_serve_http_connection_finish(connection);
+  IREE_ASSERT_OK(
+      Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("uploaded")));
   EXPECT_EQ(Read(client),
-            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuploaded");
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n"
+            "Connection: close\r\n\r\nuploaded");
   ASSERT_EQ(close(client), 0);
+}
+
+TEST_F(HttpServerTest, HalfCloseLeavesTheLastSendSlotForAnImmediateResponse) {
+  auto options = loom_serve_http_listener_options_default();
+  options.address = IREE_SV("127.0.0.1:0");
+  options.send.max_send_operations = 1;
+  loom_serve_http_listener_t* listener = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_listener_allocate(
+      server_, &options, iree_allocator_system(), &listener));
+  additional_listeners_.push_back(listener);
+  const int client = Connect(listener);
+  ASSERT_TRUE(Write(client, "GET /held HTTP/1.1\r\nHost: local\r\n\r\n"));
+  const loom_serve_http_request_t* request = nullptr;
+  auto* connection = Take(&request);
+  ASSERT_NE(connection, nullptr);
+
+  // This claim is the only outstanding HTTP work. Join its EOF wake and
+  // collect it on the producer before publishing the selected status.
+  auto* notification = loom_serve_http_server_notification(server_);
+  const auto ticket = iree_notification_prepare_wait(notification);
+  ASSERT_EQ(shutdown(client, SHUT_WR), 0);
+  iree_notification_commit_wait(notification, ticket, IREE_DURATION_ZERO,
+                                IREE_TIME_INFINITE_FUTURE);
+  EXPECT_EQ(loom_serve_http_server_take_request(server_), nullptr);
+  const loom_serve_http_response_head_t head = {
+      .status = LOOM_SERVE_HTTP_STATUS_SERVICE_UNAVAILABLE,
+  };
+  ASSERT_TRUE(loom_serve_http_claim_can_reply(connection, &head, 4));
+  char byte;
+  EXPECT_EQ(recv(client, &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  constexpr char kResponse[] =
+      "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n"
+      "Connection: close\r\n\r\nbusy";
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_SERVICE_UNAVAILABLE,
+                       IREE_SV("busy")));
+  EXPECT_EQ(Read(client), kResponse);
+  ASSERT_EQ(close(client), 0);
+}
+
+TEST_F(HttpServerTest, OrdinaryCloseDuringDeferredReplyPreservesClaimedInput) {
+  const int client = Connect();
+  ASSERT_TRUE(Write(client,
+                    "POST /held HTTP/1.1\r\nHost: local\r\n"
+                    "Content-Length: 5\r\n\r\ninput"));
+  const loom_serve_http_request_t* request = nullptr;
+  auto* connection = Take(&request);
+  ASSERT_NE(connection, nullptr);
+  ASSERT_EQ(close(client), 0);
+
+  // Drive only the HTTP producer. No status or payload is ready to send.
+  auto* notification = loom_serve_http_server_notification(server_);
+  while (!!loom_serve_http_claim_is_open(connection)) {
+    auto ticket = iree_notification_prepare_wait(notification);
+    EXPECT_EQ(loom_serve_http_server_take_request(server_), nullptr);
+    if (!loom_serve_http_claim_is_open(connection)) {
+      iree_notification_cancel_wait(notification);
+    } else {
+      iree_notification_commit_wait(notification, ticket, IREE_DURATION_ZERO,
+                                    IREE_TIME_INFINITE_FUTURE);
+    }
+  }
+  EXPECT_TRUE(iree_string_view_equal(loom_serve_http_request_body_text(request),
+                                     IREE_SV("input")));
+  loom_serve_http_claim_abort(connection);
 }
 
 TEST_F(HttpServerTest, CapacityWaitReturnsTheOriginalRequestAfterRetirement) {
@@ -321,12 +587,11 @@ TEST_F(HttpServerTest, CapacityWaitReturnsTheOriginalRequestAfterRetirement) {
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
   EXPECT_TRUE(iree_string_view_equal(request->target, IREE_SV("/waiting")));
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection,
-      IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nresumed")));
-  loom_serve_http_connection_finish(connection);
+  IREE_ASSERT_OK(
+      Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("resumed")));
   EXPECT_EQ(Read(client),
-            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nresumed");
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n"
+            "Connection: close\r\n\r\nresumed");
   EXPECT_EQ(close(client), 0);
 }
 
@@ -341,11 +606,11 @@ TEST_F(HttpServerTest, StoppingACapacityWaitPreservesAcceptedClaimsAndPeers) {
   // Already accepted response ownership is independent of this listener.
   auto [client, connection] = held_connections_.back();
   held_connections_.pop_back();
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection,
-      IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nalive")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(client), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nalive");
+  IREE_ASSERT_OK(
+      Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("alive")));
+  EXPECT_EQ(Read(client),
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+            "Connection: close\r\n\r\nalive");
   EXPECT_EQ(close(client), 0);
 
   loom_serve_http_listener_t* other = nullptr;
@@ -356,10 +621,10 @@ TEST_F(HttpServerTest, StoppingACapacityWaitPreservesAcceptedClaimsAndPeers) {
   const loom_serve_http_request_t* request = nullptr;
   connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection, IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npeer")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(peer), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npeer");
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("peer")));
+  EXPECT_EQ(Read(peer),
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+            "Connection: close\r\n\r\npeer");
   EXPECT_EQ(close(peer), 0);
 }
 
@@ -372,11 +637,11 @@ TEST_F(HttpServerTest, ServerStopWakesCapacityWaitWithoutRevokingClaims) {
   ReadUnadmittedClose(waiting);
   auto [client, connection] = held_connections_.back();
   held_connections_.pop_back();
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection,
-      IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nalive")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(client), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nalive");
+  IREE_ASSERT_OK(
+      Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("alive")));
+  EXPECT_EQ(Read(client),
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+            "Connection: close\r\n\r\nalive");
   EXPECT_EQ(close(client), 0);
 }
 
@@ -400,16 +665,15 @@ TEST_F(HttpServerTest, TcpAndUnixPollOwnersShareReclaimedCapacity) {
     const int index =
         iree_string_view_equal(request->target, IREE_SV("/tcp")) ? 0 : 1;
     EXPECT_FALSE(completed[index]);
-    EXPECT_EQ(loom_serve_http_connection_origin_policy(connection).source,
+    EXPECT_EQ(loom_serve_http_claim_origin_policy(connection).source,
               index == 0 ? LOOM_SERVE_HTTP_ORIGIN_DIRECT
                          : LOOM_SERVE_HTTP_ORIGIN_RELAY);
     completed[index] = true;
-    IREE_ASSERT_OK(loom_serve_http_connection_send(
-        connection,
-        IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npeer")));
-    loom_serve_http_connection_finish(connection);
+    IREE_ASSERT_OK(
+        Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("peer")));
     EXPECT_EQ(Read(clients[index]),
-              "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npeer");
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+              "Connection: close\r\n\r\npeer");
     EXPECT_EQ(close(clients[index]), 0);
   }
 }
@@ -438,7 +702,7 @@ TEST_F(HttpServerTest, DiagnosticsOwnMessageAfterStatusRetires) {
 
 TEST_F(HttpServerTest, ConfiguredBodiesAndClaimsOutliveOtherPeers) {
   int clients[20];
-  loom_serve_http_connection_t* connections[20];
+  loom_serve_http_claim_t* connections[20];
   const loom_serve_http_request_t* requests[20];
   // Multiple claims wait for application admission independently. A long
   // request is allowed by this server's byte budget.
@@ -455,9 +719,8 @@ TEST_F(HttpServerTest, ConfiguredBodiesAndClaimsOutliveOtherPeers) {
     ASSERT_NE(connections[i], nullptr);
   }
   for (int i = 19; i >= 0; --i) {
-    EXPECT_EQ(std::string(requests[i]->body.data, requests[i]->body.size),
-              i == 0 ? body : std::to_string(i));
-    loom_serve_http_connection_abort(connections[i]);
+    EXPECT_EQ(BodyText(requests[i]), i == 0 ? body : std::to_string(i));
+    loom_serve_http_claim_abort(connections[i]);
     EXPECT_EQ(Read(clients[i]), "");
     ASSERT_EQ(close(clients[i]), 0);
   }
@@ -471,9 +734,9 @@ TEST_F(HttpServerTest, CancellationPreservesClaimedInputThroughPeerRetirement) {
   const loom_serve_http_request_t* request = nullptr;
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  loom_serve_http_connection_cancel(connection);
-  loom_serve_http_connection_cancel(connection);
-  EXPECT_TRUE(loom_serve_http_connection_failed(connection));
+  loom_serve_http_claim_cancel(connection);
+  loom_serve_http_claim_cancel(connection);
+  EXPECT_TRUE(!loom_serve_http_claim_is_open(connection));
   EXPECT_EQ(Read(client), "");
   ASSERT_EQ(close(client), 0);
 
@@ -488,13 +751,13 @@ TEST_F(HttpServerTest, CancellationPreservesClaimedInputThroughPeerRetirement) {
     auto* peer = Take(&peer_request);
     ASSERT_NE(peer, nullptr);
     EXPECT_NE(peer, connection);
-    EXPECT_TRUE(iree_string_view_equal(request->body, IREE_SV("input")));
-    loom_serve_http_connection_abort(peer);
+    EXPECT_EQ(BodyText(request), "input");
+    loom_serve_http_claim_abort(peer);
     EXPECT_EQ(Read(client), "");
     ASSERT_EQ(close(client), 0);
   }
-  EXPECT_TRUE(iree_string_view_equal(request->body, IREE_SV("input")));
-  loom_serve_http_connection_abort(connection);
+  EXPECT_EQ(BodyText(request), "input");
+  loom_serve_http_claim_abort(connection);
 }
 
 TEST_F(HttpServerTest, PeerResetReturnsOwnershipAndListenerSurvives) {
@@ -511,19 +774,19 @@ TEST_F(HttpServerTest, PeerResetReturnsOwnershipAndListenerSurvives) {
   iree_notification_await(
       notification,
       [](void* value) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(value));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(value));
       },
       connection, iree_infinite_timeout());
-  loom_serve_http_connection_abort(connection);
+  loom_serve_http_claim_abort(connection);
   client = Connect();
   ASSERT_TRUE(Write(client, "GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n"));
   connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection, IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(client), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK");
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+  EXPECT_EQ(Read(client),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\nOK");
   ASSERT_EQ(close(client), 0);
 }
 
@@ -543,7 +806,7 @@ TEST_F(HttpServerTest, PendingReceiveOutlivesListenerAndOtherPoolReuse) {
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
   EXPECT_TRUE(iree_string_view_equal(request->target, IREE_SV("/fence")));
-  loom_serve_http_connection_abort(connection);
+  loom_serve_http_claim_abort(connection);
   EXPECT_EQ(Read(fence), "");
   EXPECT_EQ(close(fence), 0);
   IREE_ASSERT_OK(loom_serve_http_listener_free(listener_));
@@ -558,10 +821,10 @@ TEST_F(HttpServerTest, PendingReceiveOutlivesListenerAndOtherPoolReuse) {
     connection = Take(&request);
     ASSERT_NE(connection, nullptr);
     EXPECT_TRUE(iree_string_view_equal(request->target, IREE_SV("/reused")));
-    IREE_ASSERT_OK(loom_serve_http_connection_send(
-        connection, IREE_SV("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")));
-    loom_serve_http_connection_finish(connection);
-    EXPECT_EQ(Read(peer), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+    EXPECT_EQ(Read(peer),
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+              "Connection: close\r\n\r\nOK");
     EXPECT_EQ(close(peer), 0);
   }
 
@@ -569,12 +832,11 @@ TEST_F(HttpServerTest, PendingReceiveOutlivesListenerAndOtherPoolReuse) {
   connection = Take(&request);
   ASSERT_NE(connection, nullptr);
   EXPECT_TRUE(iree_string_view_equal(request->target, IREE_SV("/pending")));
-  EXPECT_EQ(std::string(request->body.data, request->body.size),
-            prefix + suffix);
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection, IREE_SV("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(pending), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+  EXPECT_EQ(BodyText(request), prefix + suffix);
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+  EXPECT_EQ(Read(pending),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\nOK");
   EXPECT_EQ(close(pending), 0);
 }
 
@@ -619,13 +881,13 @@ TEST_F(HttpServerTest, StreamOutlivesListenerWhileOtherBindingsAdmit) {
   ASSERT_TRUE(
       Write(stream_client, "GET /stream HTTP/1.1\r\nHost: local\r\n\r\n"));
   const loom_serve_http_request_t* request = nullptr;
-  auto* stream = Take(&request);
-  ASSERT_NE(stream, nullptr);
+  auto* claim = Take(&request);
+  ASSERT_NE(claim, nullptr);
   const std::string prefix =
       "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
       "Connection: close\r\n\r\ndata: first\n\n";
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      stream, iree_make_cstring_view(prefix.c_str())));
+  loom_serve_http_stream_t* stream = nullptr;
+  IREE_ASSERT_OK(StartEventStream(claim, IREE_SV("data: first\n\n"), &stream));
   loom_serve_http_listener_request_stop(listener_);
   iree_notification_await(
       loom_serve_http_listener_notification(listener_),
@@ -643,18 +905,17 @@ TEST_F(HttpServerTest, StreamOutlivesListenerWhileOtherBindingsAdmit) {
     ASSERT_TRUE(Write(client, "GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n"));
     auto* connection = Take(&request);
     ASSERT_NE(connection, nullptr);
-    IREE_ASSERT_OK(loom_serve_http_connection_send(
-        connection, IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK")));
-    loom_serve_http_connection_finish(connection);
-    EXPECT_EQ(Read(client), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK");
+    IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+    EXPECT_EQ(Read(client),
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+              "Connection: close\r\n\r\nOK");
     EXPECT_EQ(close(client), 0);
   }
   // Drop the caller's pool reference too: the HTTP owner retains progress.
   iree_async_proactor_pool_release(pool_);
   pool_ = nullptr;
-  IREE_ASSERT_OK(
-      loom_serve_http_connection_send(stream, IREE_SV("data: last\n\n")));
-  loom_serve_http_connection_finish(stream);
+  IREE_ASSERT_OK(Send(stream, IREE_SV("data: last\n\n")));
+  loom_serve_http_stream_finish(stream);
   EXPECT_EQ(Read(stream_client), prefix + "data: last\n\n");
   EXPECT_EQ(close(stream_client), 0);
 }
@@ -696,10 +957,10 @@ TEST_F(HttpServerTest, OverlongUnixPathDoesNotPublishOrStopListeners) {
   const loom_serve_http_request_t* request = nullptr;
   auto* connection = Take(&request);
   ASSERT_NE(connection, nullptr);
-  IREE_ASSERT_OK(loom_serve_http_connection_send(
-      connection, IREE_SV("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK")));
-  loom_serve_http_connection_finish(connection);
-  EXPECT_EQ(Read(client), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK");
+  IREE_ASSERT_OK(Reply(connection, LOOM_SERVE_HTTP_STATUS_OK, IREE_SV("OK")));
+  EXPECT_EQ(Read(client),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\nOK");
   EXPECT_EQ(close(client), 0);
 }
 

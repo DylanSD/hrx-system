@@ -11,6 +11,7 @@ from __future__ import annotations
 from loom.dialect.scalar import conversion as scalar_conversion
 from loom.dialect.vector import defs as vector
 from loom.dsl import Op
+from loom.target.arch.amd.xdna.aie.word_casts import WordCasts, WordToFloat
 from loom.target.arch.amd.xdna.aie2p.contracts.data_path import (
     BF16_CONVERSION_ROUNDING,
 )
@@ -32,7 +33,6 @@ from loom.target.contracts import (
     Guard,
     Scalar,
     TypePattern,
-    ValueAliasRule,
     ValueRef,
     Vector,
     descriptor_by_key,
@@ -224,84 +224,6 @@ def emit_signed_integer_to_f32(
         result_name,
         "convert.signed.i32.to.f32",
         operands={"s0": input_value, "m": scale},
-    )
-
-
-def _integer_to_f32_rule(
-    source_op: Op,
-    input_type: Scalar,
-    extend_descriptor_key: str | None,
-    report_key: str,
-) -> DescriptorRule:
-    program = ScalarProgram()
-    emit_signed_integer_to_f32(
-        program,
-        ValueRef.operand("input"),
-        extend_descriptor_key,
-        None,
-    )
-    return DescriptorRule(
-        source_op=source_op,
-        descriptor=_descriptor("amd.xdna.aie2p.convert.signed.i32.to.f32"),
-        guards=(
-            Guard.value_type("input", input_type),
-            Guard.value_type("result", _F32),
-        ),
-        emit=tuple(program.emits),
-        report_key=report_key,
-    )
-
-
-def _emit_unsigned_i32_to_f32(
-    program: ScalarProgram,
-    input_value: ValueRef,
-    result_name: str | None,
-) -> ValueRef:
-    zero = program.constant("integer_zero", 0)
-    one = program.constant("integer_one", 1)
-    negative_one = program.constant("integer_negative_one", -1)
-    exponent_increment = program.constant("integer_exponent_increment", 1 << 23)
-
-    high_bit = program.binary("integer_high_bit", "cmp.slt.i32", input_value, zero)
-    half = program.binary("integer_half", "lshl.i32", input_value, negative_one)
-    sticky = program.binary("integer_sticky", "and.i32", input_value, one)
-    rounded_half = program.binary("integer_rounded_half", "or.i32", half, sticky)
-    signed_source = program.select(
-        "integer_signed_source", rounded_half, input_value, high_bit
-    )
-
-    scale = program.constant(
-        "integer_scale",
-        0,
-        descriptor_key="amd.xdna.aie2p.constant.i32.fx2flt-scale",
-    )
-    converted = program.operation(
-        "integer_converted",
-        "convert.signed.i32.to.f32",
-        operands={"s0": signed_source, "m": scale},
-    )
-    adjustment = program.select(
-        "integer_adjustment", exponent_increment, zero, high_bit
-    )
-    return program.operation(
-        result_name,
-        "add.i32",
-        operands={"s0": converted, "s1": adjustment},
-    )
-
-
-def _unsigned_i32_to_f32_rule() -> DescriptorRule:
-    program = ScalarProgram()
-    _emit_unsigned_i32_to_f32(program, ValueRef.operand("input"), None)
-    return DescriptorRule(
-        source_op=scalar_conversion.scalar_uitofp,
-        descriptor=_descriptor("amd.xdna.aie2p.convert.signed.i32.to.f32"),
-        guards=(
-            Guard.value_type("input", _I32),
-            Guard.value_type("result", _F32),
-        ),
-        emit=tuple(program.emits),
-        report_key="exact_unsigned_i32_to_binary32",
     )
 
 
@@ -1238,10 +1160,9 @@ def _integer_to_f16_rule(
 
 def _unsigned_i32_to_f16_rule() -> DescriptorRule:
     program = ScalarProgram()
-    converted = _emit_unsigned_i32_to_f32(
-        program,
-        ValueRef.operand("input"),
-        "integer_as_f32",
+    converted = program.temporary("integer_as_f32")
+    program.emits.extend(
+        _WORD_TO_FLOAT.unsigned_word(ValueRef.operand("input"), converted)
     )
     emit_f32_to_f16(program, converted, None)
     return DescriptorRule(
@@ -1414,64 +1335,38 @@ def _bf16x16_to_signed_i32x16_rule() -> DescriptorRule:
     )
 
 
-def _integer_extend_rule(
-    source_op: Op,
-    input_type: Scalar,
-    result_type: Scalar,
-    operation: str,
-) -> DescriptorRule:
-    program = ScalarProgram()
-    program.unary(None, operation, ValueRef.operand("input"))
+AIE2P_WORD_CASTS = WordCasts(
+    move=_descriptor("amd.xdna.aie2p.constant.i32.short"),
+    bit_and=_descriptor("amd.xdna.aie2p.and.i32"),
+    signed_byte=_descriptor("amd.xdna.aie2p.extend.signed.i8"),
+    signed_halfword=_descriptor("amd.xdna.aie2p.extend.signed.i16"),
+    unsigned_byte=_descriptor("amd.xdna.aie2p.extend.unsigned.i8"),
+    unsigned_halfword=_descriptor("amd.xdna.aie2p.extend.unsigned.i16"),
+)
+
+_WORD_TO_FLOAT = WordToFloat(
+    words=AIE2P_WORD_CASTS,
+    arithmetic_shift=_descriptor("amd.xdna.aie2p.ashl.i32"),
+    logical_shift=_descriptor("amd.xdna.aie2p.lshl.i32"),
+    bit_or=_descriptor("amd.xdna.aie2p.or.i32"),
+    constant_scale=_descriptor("amd.xdna.aie2p.constant.i32.fx2flt-scale"),
+    move_scale=_descriptor("amd.xdna.aie2p.move.fx2flt-scale"),
+    convert=_descriptor("amd.xdna.aie2p.convert.signed.i32.to.f32"),
+)
+
+
+def _i64_to_predicate_rule() -> DescriptorRule:
+    low = ValueRef.temporary("low_word")
     return DescriptorRule(
-        source_op=source_op,
-        descriptor=program.emits[-1].descriptor,
-        guards=(
-            Guard.value_type("input", input_type),
-            Guard.value_type("result", result_type),
-        ),
-        emit=tuple(program.emits),
-    )
-
-
-def _integer_truncate_alias_rule(
-    input_type: Scalar,
-    result_type: Scalar,
-) -> ValueAliasRule:
-    return ValueAliasRule(
         source_op=scalar_conversion.scalar_trunci,
-        source=ValueRef.operand("input"),
-        result=ValueRef.result("result"),
-        guards=(
-            Guard.value_type("input", input_type),
-            Guard.value_type("result", result_type),
-        ),
-    )
-
-
-def _integer_to_predicate_rule(input_type: Scalar) -> DescriptorRule:
-    source = ValueRef.operand("input")
-    prefix: tuple[EmitRegisterSlice, ...] = ()
-    if input_type == _I64:
-        source = ValueRef.temporary("low_word")
-        prefix = (
+        descriptor=AIE2P_WORD_CASTS.bit_and,
+        guards=(Guard.value_type("input", _I64), Guard.value_type("result", _I1)),
+        emit=(
             EmitRegisterSlice(
-                source=ValueRef.operand("input"),
-                result=source,
-                unit_count=1,
+                source=ValueRef.operand("input"), result=low, unit_count=1
             ),
-        )
-
-    program = ScalarProgram()
-    low_bit = program.constant("low_bit", 1)
-    program.binary(None, "and.i32", source, low_bit)
-    return DescriptorRule(
-        source_op=scalar_conversion.scalar_trunci,
-        descriptor=program.emits[-1].descriptor,
-        guards=(
-            Guard.value_type("input", input_type),
-            Guard.value_type("result", _I1),
+            *AIE2P_WORD_CASTS.low_bit(low),
         ),
-        emit=(*prefix, *program.emits),
     )
 
 
@@ -1581,56 +1476,8 @@ def _wide_bf16_narrow_rule() -> DescriptorRule:
 AIE2P_CONVERSION_RULES = (
     _wide_bf16_narrow_rule(),
     *AIE2P_PACKET_CONVERSION_RULES,
-    *(
-        _integer_extend_rule(source_op, input_type, result_type, operation)
-        for source_op, input_type, result_type, operation in (
-            (
-                scalar_conversion.scalar_extsi,
-                _I8,
-                _I16,
-                "extend.signed.i8",
-            ),
-            (
-                scalar_conversion.scalar_extsi,
-                _I8,
-                _I32,
-                "extend.signed.i8",
-            ),
-            (
-                scalar_conversion.scalar_extsi,
-                _I16,
-                _I32,
-                "extend.signed.i16",
-            ),
-            (
-                scalar_conversion.scalar_extui,
-                _I8,
-                _I16,
-                "extend.unsigned.i8",
-            ),
-            (
-                scalar_conversion.scalar_extui,
-                _I8,
-                _I32,
-                "extend.unsigned.i8",
-            ),
-            (
-                scalar_conversion.scalar_extui,
-                _I16,
-                _I32,
-                "extend.unsigned.i16",
-            ),
-        )
-    ),
-    *(
-        _integer_truncate_alias_rule(input_type, result_type)
-        for input_type, result_type in (
-            (_I16, _I8),
-            (_I32, _I8),
-            (_I32, _I16),
-        )
-    ),
-    *(_integer_to_predicate_rule(input_type) for input_type in (_I8, _I16, _I32, _I64)),
+    *AIE2P_WORD_CASTS.scalar_rules(),
+    _i64_to_predicate_rule(),
     *(
         _integer_to_i64_rule(
             source_op,
@@ -1668,37 +1515,7 @@ AIE2P_CONVERSION_RULES = (
         )
     ),
     *(_i64_truncate_rule(result_type) for result_type in (_I8, _I16, _I32)),
-    _integer_to_f32_rule(
-        scalar_conversion.scalar_sitofp,
-        _I8,
-        "amd.xdna.aie2p.extend.signed.i8",
-        "exact_signed_i8_to_binary32",
-    ),
-    _integer_to_f32_rule(
-        scalar_conversion.scalar_sitofp,
-        _I16,
-        "amd.xdna.aie2p.extend.signed.i16",
-        "exact_signed_i16_to_binary32",
-    ),
-    _integer_to_f32_rule(
-        scalar_conversion.scalar_sitofp,
-        _I32,
-        None,
-        "exact_signed_i32_to_binary32",
-    ),
-    _integer_to_f32_rule(
-        scalar_conversion.scalar_uitofp,
-        _I8,
-        "amd.xdna.aie2p.extend.unsigned.i8",
-        "exact_unsigned_i8_to_binary32",
-    ),
-    _integer_to_f32_rule(
-        scalar_conversion.scalar_uitofp,
-        _I16,
-        "amd.xdna.aie2p.extend.unsigned.i16",
-        "exact_unsigned_i16_to_binary32",
-    ),
-    _unsigned_i32_to_f32_rule(),
+    *_WORD_TO_FLOAT.rules(),
     _integer_to_f16_rule(
         scalar_conversion.scalar_sitofp,
         _I8,

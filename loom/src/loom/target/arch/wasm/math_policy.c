@@ -9,15 +9,18 @@
 #include <stddef.h>
 
 #define LOOM_WASM_MATH_CONSTRAINTS(_)                                        \
-  _(EXPONENTIAL_AFN, exponential_afn, "math.exponential.afn")                \
-  _(RECIPE_APPROXIMATE_EXPONENTIAL, recipe_approximate_exponential,          \
-    "math.recipe.approximate_exponential")                                   \
+  _(RECIPE_RANGE_REDUCED_EXPONENTIAL, recipe_range_reduced_exponential,      \
+    "math.recipe.range_reduced_exponential")                                 \
   _(ELEMENT_NATIVE_FLOAT, element_native_float, "math.element.native_float") \
   _(OP_NATIVE_FLOAT, op_native_float, "math.op.native_float")                \
   _(OP_SUPPORTED, op_supported, "math.op.supported")                         \
   _(RECIPE_ROUND_AWAY, recipe_round_away, "math.recipe.round_away")          \
   _(RECIPE_RSQRT_SQRT_DIV, recipe_rsqrt_sqrt_div,                            \
     "math.recipe.rsqrt_sqrt_div")                                            \
+  _(RECIPE_FOLDED_TURNS, recipe_folded_turns, "math.recipe.folded_turns")    \
+  _(RECIPE_RANGE_REDUCED_LOGARITHM, recipe_range_reduced_logarithm,          \
+    "math.recipe.range_reduced_logarithm")                                   \
+  _(RECIPE_REMAINDER_U32, recipe_remainder_u32, "math.recipe.remainder_u32") \
   _(RECIPE_WIDEN_F32_ROUND, recipe_widen_f32_round,                          \
     "math.recipe.widen_f32_round")
 
@@ -70,6 +73,7 @@ static const loom_string_ref_t
 enum loom_wasm_math_evaluation_e {
   LOOM_WASM_MATH_EVALUATION_NONE = 0,
   LOOM_WASM_MATH_EVALUATION_WIDENED_F32 = 1,
+  LOOM_WASM_MATH_EVALUATION_WIDENED_F64,
 };
 
 static const loom_target_math_evaluation_t kWasmMathEvaluations[] = {
@@ -78,19 +82,47 @@ static const loom_target_math_evaluation_t kWasmMathEvaluations[] = {
             .kind = LOOM_TARGET_MATH_EVALUATION_WIDENED,
             .accumulator_element_type = LOOM_SCALAR_TYPE_F32,
         },
+    [LOOM_WASM_MATH_EVALUATION_WIDENED_F64 - 1] =
+        {
+            .kind = LOOM_TARGET_MATH_EVALUATION_WIDENED,
+            .accumulator_element_type = LOOM_SCALAR_TYPE_F64,
+        },
 };
 
 static const loom_target_math_policy_direct_rule_t
     kWasmMathDirectRules[LOOM_TARGET_MATH_OP_COUNT] = {
-#define LOOM_WASM_MATH_EXPONENTIAL_RULE(op_)                               \
-  [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(       \
-      LOOM_WASM_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,  \
-      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN,                                  \
-      LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL,                     \
-      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
-      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE, LOOM_WASM_MATH_EVALUATION_NONE, \
-      LOOM_WASM_MATH_CONSTRAINT_RECIPE_APPROXIMATE_EXPONENTIAL,            \
-      LOOM_WASM_MATH_CONSTRAINT_EXPONENTIAL_AFN)
+        [LOOM_TARGET_MATH_OP_REMF] = LOOM_WASM_MATH_DIRECT_RULE(
+            LOOM_SCALAR_TYPE_SET_8BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F16,
+            LOOM_TARGET_MATH_RECIPE_REMAINDER_U32,
+            LOOM_WASM_MATH_EVALUATION_NONE,
+            LOOM_WASM_MATH_CONSTRAINT_RECIPE_REMAINDER_U32),
+#define LOOM_WASM_MATH_LOGARITHM_RULE(op_)                  \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_WASM_MATH_DIRECT_RULE( \
+      LOOM_WASM_NATIVE_FLOAT_TYPES,                         \
+      LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_LOGARITHM,      \
+      LOOM_WASM_MATH_EVALUATION_NONE,                       \
+      LOOM_WASM_MATH_CONSTRAINT_RECIPE_RANGE_REDUCED_LOGARITHM)
+        LOOM_WASM_MATH_LOGARITHM_RULE(LOGF),
+        LOOM_WASM_MATH_LOGARITHM_RULE(LOG2F),
+        LOOM_WASM_MATH_LOGARITHM_RULE(LOG10F),
+        LOOM_WASM_MATH_LOGARITHM_RULE(LOG1PF),
+#undef LOOM_WASM_MATH_LOGARITHM_RULE
+#define LOOM_WASM_MATH_PERIODIC_RULE(op_)                                 \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_WASM_MATH_DIRECT_RULE(               \
+      LOOM_WASM_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_RECIPE_FOLDED_TURNS, \
+      LOOM_WASM_MATH_EVALUATION_WIDENED_F64,                              \
+      LOOM_WASM_MATH_CONSTRAINT_RECIPE_FOLDED_TURNS)
+        LOOM_WASM_MATH_PERIODIC_RULE(SINTURNSF),
+        LOOM_WASM_MATH_PERIODIC_RULE(COSTURNSF),
+        LOOM_WASM_MATH_PERIODIC_RULE(SINPIF),
+        LOOM_WASM_MATH_PERIODIC_RULE(COSPIF),
+#undef LOOM_WASM_MATH_PERIODIC_RULE
+#define LOOM_WASM_MATH_EXPONENTIAL_RULE(op_)                \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_WASM_MATH_DIRECT_RULE( \
+      LOOM_WASM_NATIVE_FLOAT_TYPES,                         \
+      LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_EXPONENTIAL,    \
+      LOOM_WASM_MATH_EVALUATION_NONE,                       \
+      LOOM_WASM_MATH_CONSTRAINT_RECIPE_RANGE_REDUCED_EXPONENTIAL)
         LOOM_WASM_MATH_EXPONENTIAL_RULE(EXPF),
         LOOM_WASM_MATH_EXPONENTIAL_RULE(EXP2F),
         LOOM_WASM_MATH_EXPONENTIAL_RULE(EXPM1F),
@@ -155,7 +187,6 @@ static const loom_target_math_policy_direct_rule_t
 enum loom_wasm_math_rule_e {
   LOOM_WASM_MATH_RULE_WIDEN_F32_NARROW = 0,
   LOOM_WASM_MATH_RULE_ROUND_AWAY_NARROW,
-  LOOM_WASM_MATH_RULE_EXPONENTIAL_NARROW,
   LOOM_WASM_MATH_RULE_COUNT_,
 };
 
@@ -167,22 +198,6 @@ static const loom_target_math_policy_rule_t
                 .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
                 .decision_constraint =
                     LOOM_WASM_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
-            },
-        [LOOM_WASM_MATH_RULE_EXPONENTIAL_NARROW] =
-            {
-                .match =
-                    {
-                        .element_types = LOOM_SCALAR_TYPE_SET_FLOAT_LE16,
-                        .lane_domains = LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,
-                        .shape = LOOM_TARGET_MATH_POLICY_SHAPE_ANY,
-                        .required_fastmath_flags =
-                            LOOM_TARGET_MATH_FASTMATH_FLAG_AFN,
-                    },
-                .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
-                .decision_constraint =
-                    LOOM_WASM_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
-                .permission_constraint =
-                    LOOM_WASM_MATH_CONSTRAINT_EXPONENTIAL_AFN,
             },
         [LOOM_WASM_MATH_RULE_ROUND_AWAY_NARROW] =
             {
@@ -216,14 +231,17 @@ static const loom_target_math_policy_rule_t
 
 static const loom_target_math_policy_rule_span_t
     kWasmMathOperationSpans[LOOM_TARGET_MATH_OP_COUNT] = {
-#define LOOM_WASM_MATH_EXPONENTIAL_SPAN(op_)                         \
-  [LOOM_TARGET_MATH_OP_##op_] =                                      \
-      LOOM_WASM_MATH_SPAN(LOOM_WASM_MATH_RULE_EXPONENTIAL_NARROW, 1, \
-                          LOOM_WASM_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT)
-        LOOM_WASM_MATH_EXPONENTIAL_SPAN(EXPF),
-        LOOM_WASM_MATH_EXPONENTIAL_SPAN(EXP2F),
-        LOOM_WASM_MATH_EXPONENTIAL_SPAN(EXPM1F),
-#undef LOOM_WASM_MATH_EXPONENTIAL_SPAN
+        [LOOM_TARGET_MATH_OP_SINTURNSF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_COSTURNSF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_SINPIF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_COSPIF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_LOGF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG2F] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG10F] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG1PF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_EXPF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
+        [LOOM_TARGET_MATH_OP_EXPM1F] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
         [LOOM_TARGET_MATH_OP_ADDF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
         [LOOM_TARGET_MATH_OP_SUBF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,
         [LOOM_TARGET_MATH_OP_MULF] = LOOM_WASM_MATH_WIDEN_F32_SPAN,

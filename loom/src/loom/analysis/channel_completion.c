@@ -37,13 +37,6 @@ typedef struct loom_channel_completion_state_t {
 } loom_channel_completion_state_t;
 
 typedef struct loom_channel_completion_block_t {
-  // Retained action interval in the canonical source plan.
-  struct {
-    // First action ordinal in the block.
-    iree_host_size_t begin;
-    // Exclusive end action ordinal.
-    iree_host_size_t end;
-  } actions;
   // First incoming state; later incoming edges must agree after renaming.
   loom_channel_completion_state_t input;
   // Whether an entry-reachable edge has established this input.
@@ -279,12 +272,14 @@ static iree_status_t loom_channel_completion_analyze_payload_records(
 static bool loom_channel_completion_apply(
     const loom_channel_plan_action_t* action, uint32_t endpoint,
     const loom_channel_completion_endpoint_t* endpoints,
-    loom_channel_completion_state_t* state, uint32_t* credits,
+    loom_channel_completion_state_t* state,
+    loom_channel_completion_action_t* result,
     loom_channel_completion_t* completion) {
   const loom_op_t* op = action->op;
   if (action->kind == LOOM_CHANNEL_PLAN_ACTION_KIND_RESERVE ||
       action->kind == LOOM_CHANNEL_PLAN_ACTION_KIND_ACQUIRE) {
     for (iree_host_size_t i = 0; i < state->count; ++i) {
+      result->held_slots += state->records[i].endpoint == endpoint;
       if (state->records[i].value == LOOM_VALUE_ID_INVALID &&
           !endpoints[state->records[i].endpoint].producer) {
         loom_channel_completion_require(
@@ -328,7 +323,7 @@ static bool loom_channel_completion_apply(
          state->records[end].value == LOOM_VALUE_ID_INVALID) {
     ++end;
   }
-  *credits = (uint32_t)(end - position);
+  result->credits = (uint32_t)(end - position);
   memmove(&state->records[position], &state->records[end],
           (state->count - end) * sizeof(*state->records));
   state->count -= end - position;
@@ -411,13 +406,10 @@ iree_status_t loom_channel_completion_analyze(
       arena, graph->block_count, sizeof(*blocks), (void**)&blocks));
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       arena, graph->block_count, sizeof(*worklist), (void**)&worklist));
-  iree_host_size_t action_index = 0;
+  memset(blocks, 0, graph->block_count * sizeof(*blocks));
   for (iree_host_size_t b = 0; b < graph->block_count; ++b) {
-    blocks[b] =
-        (loom_channel_completion_block_t){.actions.begin = action_index};
-    while (action_index < plan->action_count &&
-           plan->actions[action_index].op->parent_block ==
-               graph->blocks[b].block) {
+    for (iree_host_size_t action_index = plan->block_action_starts[b];
+         action_index < plan->block_action_starts[b + 1]; ++action_index) {
       if (graph->blocks[b].reachable &&
           (plan->actions[action_index].kind ==
                LOOM_CHANNEL_PLAN_ACTION_KIND_RESERVE ||
@@ -435,9 +427,7 @@ iree_status_t loom_channel_completion_analyze(
           ++*bound;
         }
       }
-      ++action_index;
     }
-    blocks[b].actions.end = action_index;
   }
   iree_host_size_t read_position = 0, write_position = 1;
   worklist[0] = 0;
@@ -451,11 +441,11 @@ iree_status_t loom_channel_completion_analyze(
       memcpy(current_records, block->input.records,
              current.count * sizeof(*current_records));
     }
-    for (iree_host_size_t i = block->actions.begin; i < block->actions.end;
-         ++i) {
+    for (iree_host_size_t i = plan->block_action_starts[index];
+         i < plan->block_action_starts[index + 1]; ++i) {
       if (!loom_channel_completion_apply(&plan->actions[i], action_endpoints[i],
-                                         endpoints, &current,
-                                         &actions[i].credits, out_completion)) {
+                                         endpoints, &current, &actions[i],
+                                         out_completion)) {
         return iree_ok_status();
       }
     }

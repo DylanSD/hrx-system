@@ -102,8 +102,8 @@ extern const loom_aie2p_native_memory_layout_t loom_aie2p_compute_memory;
 extern const loom_aie2p_native_memory_layout_t loom_aie2p_sram_memory;
 
 typedef struct loom_aie2p_native_queue_status_t {
-  // Absolute native register address of the selected DMA channel status.
-  uint64_t address;
+  // Tile-relative byte offset of the selected DMA channel status register.
+  uint32_t offset;
   // Pending queue, running task, and stalled-task bits that must all clear.
   uint32_t pending_mask;
 } loom_aie2p_native_queue_status_t;
@@ -111,8 +111,6 @@ typedef struct loom_aie2p_native_queue_status_t {
 // Shares the complete retirement condition between configuration and resident
 // workers. Payload arrival alone does not cover trailing descriptor updates.
 loom_aie2p_native_queue_status_t loom_aie2p_native_queue_status(
-    const loom_xdna_array_family_t* family,
-    loom_xdna_tile_coordinate_t coordinate,
     const loom_aie2p_native_memory_layout_t* layout, uint16_t engine,
     loom_xdna_dma_direction_t direction);
 
@@ -150,12 +148,12 @@ bool loom_aie2p_native_encode_descriptor(
     uint32_t* words, iree_string_view_t* reason);
 
 // Coalesces an immutable external sequence where native geometry permits it;
-// otherwise retains fixed-source repetition or the short address iterator.
-// Stable-source ownership and exact consumer completion precede this query.
+// otherwise retains fixed-address repetition or the short address iterator.
+// The caller has established transport ownership and completion.
 // The address period divides record_count. Repeated periods must fit the
 // descriptor's transfer dimensions without an independent iterator cursor.
 // The caller supplies zero-initialized words and DMA-aligned record strides.
-bool loom_aie2p_native_encode_ingress(
+bool loom_aie2p_native_encode_shim_sequence(
     const loom_xdna_array_family_t* family,
     const loom_storage_geometry_t* record, const loom_xdna_dma_facts_t* dma,
     uint32_t record_bytes, uint32_t byte_stride, uint32_t record_count,

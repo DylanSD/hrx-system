@@ -116,6 +116,7 @@ nav:
       - Workflows:
           - Fetch and serve a model: serving/workflows/fetch-and-serve.md
           - Serve source-defined models: serving/workflows/serve-models.md
+          - Use Conversation: serving/workflows/use-conversation.md
           - Stream speech: serving/workflows/stream-speech.md
           - Operate a model server: serving/workflows/operate-model-server.md
           - Observe a model server: serving/workflows/observe-model-server.md
@@ -123,6 +124,7 @@ nav:
           - Develop models on a live server: serving/workflows/live-model-development.md
   - Targets:
       - Target support: targets/index.md
+      - Compiling for XDNA: targets/xdna.md
       - Resident pipelines on XDNA: targets/xdna-pipelines.md
   - Reference:
       - Reference map: reference/index.md

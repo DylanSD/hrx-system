@@ -13,34 +13,24 @@ bool loom_serve_text_adapter_http_matches(iree_string_view_t path) {
   return iree_string_view_starts_with(path, IREE_SV("/v1/adapters/"));
 }
 
-static iree_status_t loom_serve_text_adapter_http_reply(
-    loom_serve_text_telemetry_t* telemetry,
-    loom_serve_http_connection_t* connection, loom_serve_text_receipt_t receipt,
-    iree_string_view_t json, iree_allocator_t host_allocator) {
-  iree_string_builder_t response;
-  iree_string_builder_initialize(host_allocator, &response);
-  iree_status_t status = iree_string_builder_append_format(
-      &response,
-      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: "
-      "close\r\n\r\n%.*s",
-      (int)json.size, json.data);
-  if (iree_status_is_ok(status)) {
-    iree_status_t send = loom_serve_http_connection_send(
-        connection, iree_string_builder_view(&response));
-    if (iree_status_is_ok(send)) {
-      loom_serve_http_connection_finish(connection);
-    } else {
-      loom_serve_text_telemetry_diagnose(telemetry, receipt.serial, send);
-      loom_serve_http_connection_abort(connection);
-    }
-  } else {
-    loom_serve_http_connection_abort(connection);
+static void loom_serve_text_adapter_http_reply(
+    loom_serve_text_telemetry_t* telemetry, loom_serve_http_claim_t* claim,
+    loom_serve_text_receipt_t receipt, iree_string_view_t json) {
+  const loom_serve_http_response_head_t head = {
+      .status = LOOM_SERVE_HTTP_STATUS_OK,
+      .content_type = IREE_SV("application/json"),
+  };
+  const loom_serve_http_packet_t body =
+      loom_serve_http_packet_from_bytes(json);
+  bool delivered = false;
+  iree_status_t status =
+      loom_serve_http_claim_reply(claim, &head, &body, &delivered);
+  if (!iree_status_is_ok(status)) {
+    loom_serve_text_telemetry_diagnose(telemetry, receipt.serial, status);
   }
   loom_serve_text_telemetry_end(telemetry, receipt,
                                 LOOM_SERVICE_TELEMETRY_COMPLETED, 0,
                                 iree_ok_status());
-  iree_string_builder_deinitialize(&response);
-  return status;
 }
 
 static iree_status_t loom_serve_text_adapter_http_string(
@@ -105,11 +95,13 @@ static iree_status_t loom_serve_text_adapter_http_load(
   return status;
 }
 
-iree_status_t loom_serve_text_adapter_http(
-    loom_serve_text_model_t* model, loom_serve_text_telemetry_t* telemetry,
-    loom_serve_http_connection_t* connection,
-    const loom_serve_http_request_t* request, loom_serve_text_receipt_t receipt,
-    iree_allocator_t host_allocator) {
+void loom_serve_text_adapter_http(loom_serve_text_model_t* model,
+                                  loom_serve_text_telemetry_t* telemetry,
+                                  loom_serve_http_claim_t* claim,
+                                  const loom_serve_http_request_t* request,
+                                  loom_serve_text_receipt_t receipt,
+                                  iree_allocator_t host_allocator) {
+  const iree_string_view_t body = loom_serve_http_request_body_text(request);
   iree_string_view_t action = request->path;
   iree_string_view_consume_prefix(&action, IREE_SV("/v1/adapters/"));
   iree_string_builder_t json;
@@ -124,13 +116,13 @@ iree_status_t loom_serve_text_adapter_http(
         "adapter hot-swap is off: start loom-serve with LOOM_ADAPTER_SLOTS=N "
         "and a pool package (build_lora_package.py --pool N)");
   } else if (iree_string_view_equal(action, IREE_SV("load"))) {
-    status = loom_serve_text_adapter_http_load(model, request->body, &json,
+    status = loom_serve_text_adapter_http_load(model, body, &json,
                                                host_allocator);
   } else if (iree_string_view_equal(action, IREE_SV("unload"))) {
     char id_buffer[LOOM_SERVE_TEXT_ADAPTER_ID_MAX];
     iree_string_view_t id;
     status = loom_serve_text_adapter_http_string(
-        request->body, "id", id_buffer, sizeof(id_buffer), &id);
+        body, "id", id_buffer, sizeof(id_buffer), &id);
     if (iree_status_is_ok(status)) {
       status = loom_serve_text_adapter_pool_unmap(id);
     }
@@ -146,29 +138,27 @@ iree_status_t loom_serve_text_adapter_http(
                               "use POST /v1/adapters/{load,unload,list}");
   }
   if (iree_status_is_ok(status)) {
-    status = loom_serve_text_adapter_http_reply(
-        telemetry, connection, receipt, iree_string_builder_view(&json),
-        host_allocator);
+    loom_serve_text_adapter_http_reply(telemetry, claim, receipt,
+                                       iree_string_builder_view(&json));
     iree_string_builder_deinitialize(&json);
-    return status;
+    return;
   }
   iree_string_builder_deinitialize(&json);
-  int code = 500;
-  const char* reason = "Internal Server Error";
+  loom_serve_http_status_t code = LOOM_SERVE_HTTP_STATUS_INTERNAL_SERVER_ERROR;
   switch (iree_status_code(status)) {
     case IREE_STATUS_NOT_FOUND:
-      code = 404, reason = "Not Found";
+      code = LOOM_SERVE_HTTP_STATUS_NOT_FOUND;
       break;
     case IREE_STATUS_RESOURCE_EXHAUSTED:
-      code = 409, reason = "Conflict";
+      code = LOOM_SERVE_HTTP_STATUS_CONFLICT;
       break;
     case IREE_STATUS_INVALID_ARGUMENT:
     case IREE_STATUS_FAILED_PRECONDITION:
-      code = 400, reason = "Bad Request";
+      code = LOOM_SERVE_HTTP_STATUS_BAD_REQUEST;
       break;
     default:
       break;
   }
-  return loom_serve_text_http_reject(telemetry, connection, receipt, code,
-                                     reason, status, host_allocator);
+  loom_serve_text_http_reject(telemetry, claim, receipt, code, status,
+                              host_allocator);
 }

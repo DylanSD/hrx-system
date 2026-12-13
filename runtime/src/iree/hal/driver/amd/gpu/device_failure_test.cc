@@ -9,10 +9,14 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cstring>
 #include <semaphore>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "iree/async/proactor_platform.h"
+#include "iree/hal/device.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/state.h"
 #include "iree/hal/driver/amd/gpu/queue/semaphore.h"
 #include "iree/hal/utils/host_wait.h"
@@ -20,6 +24,20 @@
 #include "iree/testing/status_matchers.h"
 
 namespace {
+
+typedef struct DiagnosticDevice {
+  // Common HAL resource prefix exposing the diagnostic-only vtable.
+  iree_hal_resource_t resource;
+} DiagnosticDevice;
+
+static iree_string_view_t DiagnosticDeviceId(iree_hal_device_t* device) {
+  (void)device;
+  return IREE_SV("test-rdna");
+}
+
+static const iree_hal_device_vtable_t kDiagnosticDeviceVtable = {
+    .id = DiagnosticDeviceId,
+};
 
 // Only native queues/events are dependencies. The terminal coordinator, both
 // workers, concrete PM4 publishers/retirement, captures, and buffers are real.
@@ -33,8 +51,12 @@ class DeviceFailureTest : public ::testing::Test {
   };
 
   void SetUp() override {
+    iree_hal_resource_initialize(&kDiagnosticDeviceVtable,
+                                 &diagnostic_device_.resource);
     context_.gpu = &gpu_;
     context_.event = reinterpret_cast<amdf_gpu_event_t*>(this);
+    context_.endpoint_info.id = {{0x1234, 0x5678}};
+    std::memcpy(context_.endpoint_info.name, "Test GPU", sizeof("Test GPU"));
     context_.event_sink = {
         .fn =
             [](void* data, const iree_hal_device_event_t* event) {
@@ -45,6 +67,26 @@ class DeviceFailureTest : public ::testing::Test {
               if (payload->status_code == IREE_STATUS_DEADLINE_EXCEEDED) {
                 ++self->deadlines_;
                 self->deadline_reported_.release();
+              } else if (payload->status_code == IREE_STATUS_DATA_LOSS) {
+                ++self->execution_reports_;
+                self->execution_source_device_ = event->source.device;
+                self->execution_driver_id_.assign(event->source.driver_id.data,
+                                                  event->source.driver_id.size);
+                self->execution_device_id_.assign(event->source.device_id.data,
+                                                  event->source.device_id.size);
+                self->execution_physical_device_ordinal_ =
+                    event->source.physical_device_ordinal;
+                self->execution_queue_ordinal_ = event->source.queue_ordinal;
+                self->execution_executable_id_ = event->source.executable_id;
+                self->execution_export_ordinal_ = event->source.export_ordinal;
+                self->execution_message_.assign(payload->message.data,
+                                                payload->message.size);
+                if (event->implementation_payload.data_length) {
+                  self->execution_implementation_payload_.assign(
+                      event->implementation_payload.data,
+                      event->implementation_payload.data +
+                          event->implementation_payload.data_length);
+                }
               }
             },
         .user_data = this,
@@ -163,7 +205,9 @@ class DeviceFailureTest : public ::testing::Test {
     iree_async_proactor_release(proactor_);
   }
 
-  void Start(uint32_t timeout_ms = 30000, bool notify_failure = true) {
+  void Start(uint32_t timeout_ms = 30000, bool notify_failure = true,
+             const iree_hal_amd_gpu_execution_failure_observation_t*
+                 observation = nullptr) {
     for (uint32_t i = 0; i < queues_.size(); ++i) {
       std::array<iree_hal_buffer_ref_t, 3> refs;
       for (uint32_t j = 0; j < refs.size(); ++j) {
@@ -201,8 +245,9 @@ class DeviceFailureTest : public ::testing::Test {
                         iree_memory_order_release);
     }
     iree_hal_amd_gpu_device_failure_initialize(
-        &context_, nullptr, timeout_ms, &publication_, &completion_,
-        &membership_, nullptr, &failure_);
+        &context_, reinterpret_cast<iree_hal_device_t*>(&diagnostic_device_),
+        timeout_ms, &publication_, &completion_, &membership_, nullptr,
+        &failure_);
     IREE_ASSERT_OK(iree_hal_amd_gpu_publication_initialize(
         publication_sources_.size(), publication_sources_.data(), {},
         iree_allocator_system(), &publication_));
@@ -210,8 +255,8 @@ class DeviceFailureTest : public ::testing::Test {
         &context_, completion_sources_.size(), completion_sources_.data(), 0,
         {}, iree_allocator_system(), &completion_));
     if (notify_failure) {
-      iree_hal_amd_gpu_context_fail_execution(&context_, native_error_,
-                                              "native completion");
+      iree_hal_amd_gpu_context_fail_execution_observed(
+          &context_, native_error_, "native completion", observation);
     }
   }
 
@@ -227,6 +272,8 @@ class DeviceFailureTest : public ::testing::Test {
 
   // Native dependency tables; no hardware is used or faulted.
   amdf_gpu_api_t gpu_ = {};
+  // Minimal HAL identity used only to exercise public event attribution.
+  DiagnosticDevice diagnostic_device_ = {};
   // Borrowed native execution identity and installed production callbacks.
   iree_hal_amd_gpu_context_t context_ = {};
   // Exact cold protocol contract also used by device construction.
@@ -294,7 +341,73 @@ class DeviceFailureTest : public ::testing::Test {
   std::atomic<uint32_t> released_{0};
   // Number of deadline events, including concurrent cleanup observations.
   std::atomic<uint32_t> deadlines_{0};
+  // Number of first execution-failure reports.
+  std::atomic<uint32_t> execution_reports_{0};
+  // HAL device identity carried by the first execution-failure report.
+  iree_hal_device_t* execution_source_device_ = nullptr;
+  // Driver identity copied from the first execution-failure report.
+  std::string execution_driver_id_;
+  // Logical device identity copied from the first execution-failure report.
+  std::string execution_device_id_;
+  // Physical device ordinal carried by the first execution-failure report.
+  uint32_t execution_physical_device_ordinal_ = UINT32_MAX;
+  // Queue ordinal carried by the first execution-failure report.
+  uint32_t execution_queue_ordinal_ = 0;
+  // Executable identity carried by the first execution-failure report.
+  uint64_t execution_executable_id_ = UINT64_MAX;
+  // Export ordinal carried by the first execution-failure report.
+  uint32_t execution_export_ordinal_ = 0;
+  // Message copied from the first execution-failure report.
+  std::string execution_message_;
+  // Backend-native bytes copied from the first execution-failure report.
+  std::vector<uint8_t> execution_implementation_payload_;
 };
+
+TEST_F(DeviceFailureTest, ReportsObservingEndpointWithoutOriginGuess) {
+  Start();
+  Join();
+  EXPECT_EQ(execution_reports_.load(), 1u);
+  EXPECT_EQ(execution_source_device_,
+            reinterpret_cast<iree_hal_device_t*>(&diagnostic_device_));
+  EXPECT_EQ(execution_driver_id_, "amd");
+  EXPECT_EQ(execution_device_id_, "test-rdna");
+  EXPECT_EQ(execution_physical_device_ordinal_, 0u);
+  EXPECT_EQ(execution_queue_ordinal_, UINT32_MAX);
+  EXPECT_EQ(execution_executable_id_, 0u);
+  EXPECT_EQ(execution_export_ordinal_, UINT32_MAX);
+  EXPECT_NE(execution_message_.find("observed by native completion"),
+            std::string::npos);
+  EXPECT_NE(execution_message_.find("observing endpoint Test GPU"),
+            std::string::npos);
+  EXPECT_NE(execution_message_.find("id/00000000000012340000000000005678"),
+            std::string::npos);
+  EXPECT_NE(execution_message_.find(
+                "originating endpoint, queue, and dispatch are not identified "
+                "at this terminal boundary"),
+            std::string::npos);
+  EXPECT_TRUE(execution_implementation_payload_.empty());
+}
+
+TEST_F(DeviceFailureTest, PreservesExactTerminalObservation) {
+  const std::array<uint8_t, 4> implementation_payload = {1, 3, 5, 7};
+  const iree_hal_amd_gpu_execution_failure_observation_t observation = {
+      .queue_ordinal = 5,
+      .details =
+          IREE_SV("published work is context, not an identified reset cause"),
+      .implementation_payload = iree_make_const_byte_span(
+          implementation_payload.data(), implementation_payload.size()),
+  };
+  Start(30000, true, &observation);
+  Join();
+  EXPECT_EQ(execution_reports_.load(), 1u);
+  EXPECT_EQ(execution_queue_ordinal_, 5u);
+  EXPECT_NE(execution_message_.find(
+                "published work is context, not an identified reset cause"),
+            std::string::npos);
+  EXPECT_EQ(execution_implementation_payload_,
+            std::vector<uint8_t>(implementation_payload.begin(),
+                                 implementation_payload.end()));
+}
 
 TEST_F(DeviceFailureTest, StopsAllQueuesBeforeReleasingAnyCapture) {
   Start();

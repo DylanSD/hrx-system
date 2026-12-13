@@ -40,6 +40,8 @@ typedef enum loom_float_clamp_kind_e {
 typedef enum loom_float_turns_kind_e {
   LOOM_FLOAT_TURNS_SIN = 0,
   LOOM_FLOAT_TURNS_COS = 1,
+  LOOM_FLOAT_HALF_TURNS_SIN = 2,
+  LOOM_FLOAT_HALF_TURNS_COS = 3,
 } loom_float_turns_kind_t;
 
 typedef enum loom_float_integer_conversion_kind_e {
@@ -101,6 +103,11 @@ void loom_value_facts_eval_float_conversion(
     const loom_value_facts_t* input_facts,
     loom_value_facts_t* out_result_facts);
 
+// Upper bound on significant bits in a finite value, including the implicit
+// leading bit. An exactly representable narrower format tightens the bound.
+uint8_t loom_value_facts_float_precision(loom_scalar_type_t type,
+                                         loom_value_facts_t facts);
+
 // Extracts an exact floating-point value interpreted as |scalar_type|.
 bool loom_value_facts_as_exact_float(loom_scalar_type_t scalar_type,
                                      loom_value_facts_t facts,
@@ -113,13 +120,19 @@ bool loom_value_facts_as_exact_power_of_two_float(
     loom_scalar_type_t scalar_type, loom_value_facts_t facts,
     int32_t* out_exponent);
 
-// Extracts inclusive finite interval endpoints interpreted as |scalar_type|.
-// Returns false for class-only facts and non-finite exact values.
+// Returns inclusive bounds when every possible value is finite. Retained
+// endpoints take precedence over the finite domain of the declared type and
+// any formats known to represent the value exactly.
 bool loom_value_facts_as_float_range(loom_scalar_type_t scalar_type,
-                                     loom_value_facts_t facts, double* out_lo,
-                                     double* out_hi);
+                                     const loom_value_facts_t* facts,
+                                     double* out_lo, double* out_hi);
 
-// Returns true when a retained finite interval lies wholly within
+// Returns whether the retained classes or numerical interval establish that
+// the element is in a native logarithm's positive normal finite domain.
+bool loom_value_facts_prove_positive_normal_finite(
+    loom_scalar_type_t element_type, loom_value_facts_t facts);
+
+// Returns true when the proven finite interval lies wholly within
 // [minimum_value, maximum_value].
 bool loom_value_facts_float_range_within(loom_scalar_type_t scalar_type,
                                          loom_value_facts_t facts,
@@ -191,8 +204,9 @@ void loom_value_facts_eval_float_turns(loom_scalar_type_t scalar_type,
                                        const loom_value_facts_t* input,
                                        loom_value_facts_t* out_facts);
 
-// Applies the exact payload-preserving sign transforms. NaN results remain
-// non-materializable because the compact fact payload cannot retain their bits.
+// Transforms floating intervals and exact values by changing only their sign.
+// An unknown sign admits either result sign. The compact facts retain no NaN
+// payload identity.
 void loom_value_facts_eval_float_negate(loom_scalar_type_t scalar_type,
                                         const loom_value_facts_t* input,
                                         loom_value_facts_t* out_facts);
@@ -212,7 +226,8 @@ void loom_value_facts_eval_float_minmax(loom_scalar_type_t scalar_type,
                                         const loom_value_facts_t* rhs,
                                         loom_value_facts_t* out_facts);
 
-// Applies one of Loom's three explicit clamp compositions.
+// Applies one of Loom's three explicit clamp compositions. Finite bounds
+// bound the result whenever the selected mode excludes a NaN result.
 void loom_value_facts_eval_float_clamp(loom_scalar_type_t scalar_type,
                                        loom_float_clamp_kind_t kind,
                                        const loom_value_facts_t* value,
@@ -250,9 +265,9 @@ void loom_value_facts_eval_integer_to_float(
     const loom_value_facts_t* source_facts,
     loom_value_facts_t* out_result_facts);
 
-// Reinterprets an exact scalar fact through equal-width scalar types. Raw NaN
-// bit patterns become known-NaN facts instead of materializable constants so a
-// fold cannot erase their payload.
+// Reinterprets equal-width scalar encodings. Exact NaN bits retain their NaN
+// classification without promising a particular payload. An integer interval
+// confined to one sign and finite float encodings retains its numeric bounds.
 void loom_value_facts_eval_scalar_bitcast(
     loom_scalar_type_t source_type, loom_scalar_type_t result_type,
     const loom_value_facts_t* source_facts,

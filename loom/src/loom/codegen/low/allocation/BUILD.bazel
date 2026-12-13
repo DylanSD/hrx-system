@@ -113,6 +113,7 @@ loom_cc_library(
         "//loom/src/loom/codegen/low:storage_relation",
         "//loom/src/loom/ir",
         "//loom/src/loom/ops/low",
+        "//loom/src/loom/util:cfg_loop_nest",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal",
         "//runtime/src/iree/base/internal:arena",
@@ -788,6 +789,7 @@ loom_cc_library(
     hdrs = ["physical_domains.h"],
     deps = [
         ":live_range",
+        ":storage",
         ":target_constraints",
         ":unit_liveness",
         "//loom/src/loom/analysis:liveness",
@@ -839,7 +841,13 @@ loom_cc_test(
 
 loom_cc_library(
     name = "loop_edge_relocation",
-    srcs = ["loop_edge_relocation.c"],
+    srcs = [
+        "loop_edge_assignment.c",
+        "loop_edge_assignment.h",
+        "loop_edge_projection.c",
+        "loop_edge_projection.h",
+        "loop_edge_relocation.c",
+    ],
     hdrs = ["loop_edge_relocation.h"],
     deps = [
         ":assignment",
@@ -860,6 +868,7 @@ loom_cc_library(
         "//loom/src/loom/ops/low",
         "//loom/src/loom/util:adaptive_sort",
         "//loom/src/loom/util:cfg_graph",
+        "//loom/src/loom/util:cfg_loop_nest",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:arena",
     ],
@@ -981,7 +990,6 @@ loom_cc_library(
     deps = [
         ":assignment",
         ":assignment_map",
-        ":move",
         ":unit_liveness",
         ":write_interference_events",
         ":write_interference_flow",
@@ -1295,7 +1303,6 @@ loom_cc_library(
         ":assignment",
         ":live_range",
         ":move",
-        ":storage",
         ":unit_liveness",
         ":unit_location",
         "//loom/src/loom/codegen/low:descriptors",
@@ -1331,6 +1338,7 @@ loom_cc_library(
     deps = [
         ":move",
         ":storage",
+        ":unit_location",
         "//loom/src/loom/codegen/low:descriptors",
         "//loom/src/loom/target:registers",
         "//runtime/src/iree/base",

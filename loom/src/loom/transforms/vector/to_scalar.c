@@ -761,7 +761,7 @@ static iree_status_t loom_vector_to_scalar_try_direct_lowerer(
 
 static iree_status_t loom_vector_to_scalar_lower_descriptor_op(
     loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
-    bool capture_inputs) {
+    bool capture_inputs, uint32_t max_unrolled_lanes) {
   loom_vector_to_scalar_descriptor_t descriptor = {0};
   if (!loom_vector_to_scalar_resolve_descriptor(op->kind, &descriptor)) {
     return iree_ok_status();
@@ -776,6 +776,13 @@ static iree_status_t loom_vector_to_scalar_lower_descriptor_op(
   loom_vector_to_scalar_state_t state = {0};
   IREE_RETURN_IF_ERROR(loom_vector_to_scalar_prepare_state(
       pass, rewriter, op, &descriptor, 0, &state));
+  if (max_unrolled_lanes != UINT32_MAX) {
+    uint64_t lane_count;
+    if (loom_type_static_element_count(state.vector_type, &lane_count) &&
+        lane_count > max_unrolled_lanes) {
+      state.flags |= LOOM_VECTOR_TO_SCALAR_FLAG_LOOP_STATIC_LANES;
+    }
+  }
   state.capture_inputs =
       capture_inputs &&
       (descriptor.lane_kind == LOOM_VECTOR_TO_SCALAR_LANE_GENERIC ||
@@ -819,7 +826,7 @@ static iree_status_t loom_vector_to_scalar_lower_op_with_input_mode(
     return iree_ok_status();
   }
   return loom_vector_to_scalar_lower_descriptor_op(pass, rewriter, op,
-                                                   capture_inputs);
+                                                   capture_inputs, UINT32_MAX);
 }
 
 static iree_status_t loom_vector_to_scalar_lower_op(loom_pass_t* pass,
@@ -1001,11 +1008,18 @@ iree_status_t loom_vector_to_scalar_rewrite_op(loom_pass_t* pass,
 iree_status_t loom_vector_descriptor_to_scalar_rewrite_op(
     loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
     bool* out_rewritten) {
+  return loom_vector_descriptor_to_scalar_bounded_rewrite_op(
+      pass, rewriter, op, UINT32_MAX, out_rewritten);
+}
+
+iree_status_t loom_vector_descriptor_to_scalar_bounded_rewrite_op(
+    loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
+    uint32_t max_unrolled_lanes, bool* out_rewritten) {
   *out_rewritten = false;
   loom_builder_set_before(&rewriter->builder, op);
-  IREE_RETURN_IF_ERROR(
-      loom_vector_to_scalar_lower_descriptor_op(pass, rewriter, op,
-                                                /*capture_inputs=*/true));
+  IREE_RETURN_IF_ERROR(loom_vector_to_scalar_lower_descriptor_op(
+      pass, rewriter, op,
+      /*capture_inputs=*/true, max_unrolled_lanes));
   if (!loom_pass_has_error_diagnostics(pass) &&
       iree_any_bit_set(op->flags, LOOM_OP_FLAG_DEAD)) {
     loom_vector_to_scalar_record_rewrite(rewriter, out_rewritten);
@@ -1061,9 +1075,9 @@ iree_status_t loom_vector_decode_to_scalar_rewrite_op(loom_pass_t* pass,
     return iree_ok_status();
   }
   loom_builder_set_before(&rewriter->builder, op);
-  IREE_RETURN_IF_ERROR(
-      loom_vector_to_scalar_lower_descriptor_op(pass, rewriter, op,
-                                                /*capture_inputs=*/true));
+  IREE_RETURN_IF_ERROR(loom_vector_to_scalar_lower_descriptor_op(
+      pass, rewriter, op,
+      /*capture_inputs=*/true, UINT32_MAX));
   if (!loom_pass_has_error_diagnostics(pass) &&
       iree_any_bit_set(op->flags, LOOM_OP_FLAG_DEAD)) {
     loom_vector_to_scalar_record_rewrite(rewriter, out_rewritten);
@@ -1123,11 +1137,17 @@ iree_status_t loom_vector_mma_to_scalar_rewrite_op(
   if (!*out_rewritten || loom_pass_has_error_diagnostics(pass)) {
     return iree_ok_status();
   }
+  // Saturation expansion still contains a matrix operation. Count its
+  // scalarization only if that inner operation requires scalar lowering.
+  const bool expanded_saturation = iree_any_bit_set(
+      loom_vector_mma_flags(op), LOOM_VECTOR_MMAFLAGS_SATURATE);
   IREE_RETURN_IF_ERROR(loom_rewriter_preserve_result_names_on_new_values(
       rewriter, op, &replacement, 1, state.value_checkpoint));
   IREE_RETURN_IF_ERROR(
       loom_rewriter_replace_all_uses_and_erase(rewriter, op, &replacement, 1));
-  loom_vector_to_scalar_record_rewrite(rewriter, out_rewritten);
+  if (!expanded_saturation) {
+    loom_vector_to_scalar_record_rewrite(rewriter, out_rewritten);
+  }
   return iree_ok_status();
 }
 
@@ -1256,12 +1276,17 @@ iree_status_t loom_vector_extract_to_scalar_rewrite_op(
     return iree_ok_status();
   }
   loom_builder_set_before(&rewriter->builder, op);
+  const uint64_t scalarized_before = rewriter->scalarized_op_count;
   bool handled = false;
   IREE_RETURN_IF_ERROR(
       loom_vector_to_scalar_lower_scalar_extract(pass, rewriter, op, &handled));
   if (handled && !loom_pass_has_error_diagnostics(pass) &&
       iree_any_bit_set(op->flags, LOOM_OP_FLAG_DEAD)) {
     loom_vector_to_scalar_record_rewrite(rewriter, out_rewritten);
+  } else {
+    // Capturing an aliasing load is a completed rewrite even when its dynamic
+    // lane selection remains for the next visit. The load already counted it.
+    *out_rewritten = rewriter->scalarized_op_count != scalarized_before;
   }
   return iree_ok_status();
 }
@@ -1300,7 +1325,8 @@ static iree_status_t loom_vector_memory_to_scalar_lower_op(
     return iree_ok_status();
   }
   return loom_vector_to_scalar_lower_descriptor_op(pass, rewriter, op,
-                                                   /*capture_inputs=*/false);
+                                                   /*capture_inputs=*/false,
+                                                   UINT32_MAX);
 }
 
 typedef iree_status_t (*loom_vector_to_scalar_lower_op_fn_t)(

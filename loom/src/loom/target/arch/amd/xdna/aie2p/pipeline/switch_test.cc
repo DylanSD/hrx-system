@@ -14,12 +14,12 @@
 #include "iree/testing/status_matchers.h"
 #include "loom/analysis/pipeline/lifetimes.h"
 #include "loom/pass/types.h"
-#include "loom/target/arch/amd/xdna/aie2p/array/route.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/connectivity.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/native.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/sharing.h"
 #include "loom/target/arch/amd/xdna/array/facts.h"
 #include "loom/target/arch/amd/xdna/array/registers.h"
+#include "loom/target/arch/amd/xdna/array/route.h"
 
 namespace {
 
@@ -48,7 +48,7 @@ class Aie2pSwitchTest : public ::testing::TestWithParam<loom_xdna_tile_kind_t> {
       }
     }
     // Include all 32 packet IDs and their multicast branches.
-    IREE_ASSERT_OK(loom_aie2p_array_route_builder_initialize(
+    IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
         context_.family, 128, &arena_, &context_.routing));
   }
 
@@ -62,8 +62,8 @@ class Aie2pSwitchTest : public ::testing::TestWithParam<loom_xdna_tile_kind_t> {
                 uint8_t destination_channel, uint8_t packet,
                 bool register_command = false, size_t lifetime_head = 0) {
     const auto index = static_cast<uint32_t>(context_.routing.route_count);
-    loom_aie2p_array_route_tree_t tree = {};
-    ASSERT_TRUE(loom_aie2p_array_route_stream(
+    loom_xdna_array_route_tree_t tree = {};
+    ASSERT_TRUE(loom_xdna_array_route_stream(
         &context_.routing, index, &tree, coordinate_, source, source_channel,
         coordinate_, destination, destination_channel, packet != UINT8_MAX));
     routes_.resize(context_.routing.route_count);
@@ -274,25 +274,26 @@ class Aie2pControlSwitchTest : public Aie2pSwitchTest {
     }
   }
 
-  void AddPayloads(uint32_t count, loom_aie2p_native_delivery_t* delivery) {
+  void AddPayloads(uint32_t count, loom_aie2p_native_delivery_t* delivery,
+                   uint16_t granted_row = 3) {
     const loom_xdna_tile_coordinate_t sources[] = {
-        {0, 3}, {0, 3}, {0, 4}, {0, 5}};
+        {0, granted_row}, {0, 3}, {0, 4}, {0, 5}};
     const uint8_t engines[] = {0, 1, 0, 0};
     for (uint32_t i = 0; i < count; ++i) {
       const size_t first = context_.routing.route_count;
       const uint32_t source = next_source_++;
-      loom_aie2p_array_route_tree_t tree = {};
+      loom_xdna_array_route_tree_t tree = {};
       // The first DMA path carries packets; the others occupy the remaining
       // southbound lanes without sharing them with control traffic.
-      ASSERT_TRUE(loom_aie2p_array_route_workers(&context_.routing, source,
-                                                 &tree, sources[i], engines[i],
-                                                 {0, 1}, i, i == 0));
+      ASSERT_TRUE(loom_xdna_array_route_dma(&context_.routing, source, &tree,
+                                            sources[i], engines[i], {0, 1}, i,
+                                            i == 0));
       loom_aie2p_native_route_label(&context_, first, i == 0 ? 16 : UINT8_MAX,
                                     false, UINT32_MAX);
       if (i == 0) {
-        IREE_ASSERT_OK(loom_aie2p_array_route_sharing_initialize(
+        IREE_ASSERT_OK(loom_xdna_array_route_sharing_initialize(
             &context_.routing, first, context_.routing.route_count - first,
-            {0, 1}, LOOM_AIE2P_ARRAY_ROUTE_CARRIER_GRANTED_PAYLOAD,
+            {0, 1}, LOOM_XDNA_ARRAY_ROUTE_CARRIER_GRANTED_PAYLOAD,
             &delivery->sharing));
       }
     }
@@ -659,6 +660,33 @@ TEST_F(Aie2pControlSwitchTest, BorrowedPayloadLaneKeepsControlPacketFiltering) {
                      LOOM_XDNA_STREAM_PORT_DMA) &
                 (1u << 7),
             0u);
+}
+
+TEST_F(Aie2pControlSwitchTest, CommandsJoinAnApproachToTheGrantedPayload) {
+  loom_aie2p_native_delivery_t delivery = {};
+  ASSERT_NO_FATAL_FAILURE(AddPayloads(4, &delivery, 2));
+  // The grant starts on row 2. Three independent result streams leave one
+  // lane on row 3 for commands approaching it from above.
+  for (size_t worker : {1, 2, 3}) {
+    const size_t first = context_.routing.route_count;
+    ASSERT_NO_FATAL_FAILURE(SelectCommand(worker, 1, false));
+    EXPECT_EQ(workers_[worker].control_packets[1], 0u);
+    ASSERT_EQ(context_.routing.route_count - first, worker + 2);
+    const auto* route = context_.routing.routes + first;
+    EXPECT_EQ(route[worker - 1].coordinate.row, 3u);
+    EXPECT_EQ(route[worker - 1].destination_port, LOOM_XDNA_STREAM_PORT_SOUTH);
+    EXPECT_EQ(route[worker - 1].destination_channel, 3u);
+    EXPECT_EQ(route[worker].coordinate.row, 2u);
+    EXPECT_EQ(route[worker].source_channel, 3u);
+    EXPECT_EQ(route[worker].destination_channel, 0u);
+  }
+  // The shim register has a distinct packet even though it uses the same
+  // granted payload to reach SRAM. Check both commands against the complete
+  // programmed switch tables and the four original DMA destinations.
+  ASSERT_NO_FATAL_FAILURE(SelectCommand(0, 0, false));
+  EXPECT_NE(workers_[0].control_packets[0], workers_[1].control_packets[1]);
+  EXPECT_EQ(context_.control_connection_count, 4u);
+  ASSERT_NO_FATAL_FAILURE(Build(true, 6));
 }
 
 TEST_P(Aie2pSwitchTest, OneInputSharesAnArbiterAcrossDestinationSets) {

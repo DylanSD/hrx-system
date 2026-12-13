@@ -7,6 +7,7 @@
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/input.h"
 
 #include "loom/analysis/storage_geometry.h"
+#include "loom/target/arch/amd/xdna/aie2p/array/plan.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/distribution.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/payload.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/refill.h"
@@ -32,7 +33,7 @@ iree_status_t loom_aie2p_native_select_input(
   }
   if (plan->acquisition || !source->transport.sources_stable ||
       (!invocation->ordinal && plan->phase_count == 1 &&
-       !plan->phases[0].source_capture_count)) {
+       !plan->phases[0].capture_count)) {
     // One stable root phase retains autonomous repetition. Child inputs use
     // an existing instruction worker to start and retire their DMA queues.
     return iree_ok_status();
@@ -40,14 +41,14 @@ iree_status_t loom_aie2p_native_select_input(
   // Prefixes fit independently before the first bulk demand, even if the
   // observer reads a later phase first. The final phase may span many windows;
   // its exact arrivals drive additional address periods and final reclamation.
-  const loom_pipeline_transport_input_phase_t* tail =
+  const loom_pipeline_transport_phase_t* tail =
       &plan->phases[plan->phase_count - 1];
   const bool invocation_owned =
       plan->admissions == 1 && tail->period == tail->transfers;
   for (iree_host_size_t i = 0; i < plan->phase_count; ++i) {
-    const loom_pipeline_transport_input_phase_t* phase = &plan->phases[i];
+    const loom_pipeline_transport_phase_t* phase = &plan->phases[i];
     const loom_aie2p_native_channel_t* local = loom_aie2p_native_channel(
-        context, realization, phase->reservation->channel);
+        context, realization, phase->admission->channel);
     if (repeat &&
         (!local->repeat || local->replay.record_count ||
          repeat->maximum > context->pool_tiles[local->pool_index]
@@ -58,7 +59,7 @@ iree_status_t loom_aie2p_native_select_input(
             LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL ||
         phase->transfer->request.dest.memory_space !=
             LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP ||
-        phase->destination_byte_offset ||
+        phase->record_byte_offset ||
         phase->transfer->request.transferred_byte_count !=
             local->record_byte_length ||
         !iree_any_bit_set(phase->transfer->request.source.flags,
@@ -71,14 +72,13 @@ iree_status_t loom_aie2p_native_select_input(
          (phase->transfers > local->source->capacity ||
           phase->transfers != phase->period ||
           (!invocation_owned && phase->transfers != 1))) ||
-        (phase->source_capture_count
+        (phase->capture_count
              ? phase->transfer->request.source.begin_byte_offset.facts
                            .range_lo < 0 ||
                    phase->transfer->request.source.end_byte_offset.facts
                            .range_hi > UINT32_MAX
-             : phase->source_byte_offset < 0) ||
-        phase->source_byte_stride < 0 ||
-        phase->source_byte_stride > UINT32_MAX) {
+             : phase->base_byte_offset < 0) ||
+        phase->byte_stride < 0 || phase->byte_stride > UINT32_MAX) {
       return iree_ok_status();
     }
   }
@@ -103,9 +103,9 @@ iree_status_t loom_aie2p_native_select_input(
     input->phases[i] = (loom_aie2p_native_input_phase_t){
         .source = &plan->phases[i],
         .destination = loom_aie2p_native_channel(
-            context, realization, plan->phases[i].reservation->channel),
+            context, realization, plan->phases[i].admission->channel),
     };
-    input->address_count += plan->phases[i].source_capture_count != 0;
+    input->address_count += plan->phases[i].capture_count != 0;
   }
   context->workers[worker].input = input;
   *out_eligible = true;
@@ -224,7 +224,6 @@ static loom_aie2p_native_input_path_t* loom_aie2p_native_find_input_path(
     const loom_aie2p_native_context_t* context,
     const loom_pipeline_invocations_t* invocations,
     const loom_aie2p_native_worker_t* owner,
-    const loom_aie2p_native_tile_t* shim,
     const loom_aie2p_native_input_t* input) {
   // The list is bounded by physical shim queues, not worker occurrences.
   // Common execution admission already proved nonoverlap on this engine.
@@ -234,7 +233,8 @@ static loom_aie2p_native_input_path_t* loom_aie2p_native_find_input_path(
        path = path->next) {
     const loom_aie2p_native_input_t* first = path->first;
     const loom_aie2p_native_input_t* last = path->last;
-    if (path->shim != shim || path->input_engine != input->path->input_engine ||
+    if (path->shim != input->path->shim ||
+        path->input_engine != input->path->input_engine ||
         (first->window_capacity != 0) != (input->window_capacity != 0) ||
         first->source->phase_count != input->source->phase_count ||
         last->controller == input->controller ||
@@ -285,15 +285,12 @@ iree_status_t loom_aie2p_native_route_input(
   *out_valid = false;
   const loom_pipeline_worker_t* source = &realization->workers[input->worker];
   const loom_op_t* declaration = source->source->declaration;
-  loom_aie2p_native_tile_t* shim =
-      &context->tiles[context->workers[input->worker].tile->coordinate.column *
-                      context->family->row_count];
   loom_aie2p_native_worker_t* owner =
       &context->workers[context->execution
                             .workers[context->core_engines[input->controller]]];
   const uint32_t window = input->window_capacity;
   loom_aie2p_native_input_path_t* path = loom_aie2p_native_find_input_path(
-      context, &realization->invocations, owner, shim, input);
+      context, &realization->invocations, owner, input);
   if (path) {
     input->path = path;
     path->last = input;
@@ -303,6 +300,8 @@ iree_status_t loom_aie2p_native_route_input(
     owner->input_paths = path;
   }
   const bool shared_path = path->first != input;
+  // Queue placement may move the sender away from its worker's column.
+  loom_aie2p_native_tile_t* shim = path->shim;
   const loom_xdna_dma_facts_t* dma = &shim->facts->dma;
   const uint64_t descriptors = input->source->phase_count;
   uint16_t descriptor_base, descriptor_count;
@@ -314,16 +313,11 @@ iree_status_t loom_aie2p_native_route_input(
         context, declaration,
         IREE_SV("shim queues and immutable descriptors for phased input"));
   }
-  const uint64_t origin = (uint64_t)shim->coordinate.column
-                          << context->family->column_shift;
   if (!shared_path) {
     const uint16_t engine = path->input_engine;
-    path->input_queue =
-        (uint32_t)(loom_xdna_register_field_address(
-                       context->family,
-                       LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_MM2S_TASK_QUEUE_START_BD_ID,
-                       shim->coordinate, &engine) -
-                   origin);
+    path->input_queue = loom_xdna_register_field_offset(
+        LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_CHANNEL_MM2S_TASK_QUEUE_START_BD_ID,
+        &engine);
   }
   iree_string_view_t reason;
   bool receivers_valid = false;
@@ -334,7 +328,7 @@ iree_status_t loom_aie2p_native_route_input(
   }
   for (iree_host_size_t i = 0; i < input->source->phase_count; ++i) {
     loom_aie2p_native_input_phase_t* phase = &input->phases[i];
-    const loom_pipeline_transport_input_phase_t* plan = phase->source;
+    const loom_pipeline_transport_phase_t* plan = phase->source;
     if (loom_movement_endpoint_minimum_byte_alignment(
             &plan->transfer->request.source) < dma->address_alignment) {
       return loom_aie2p_native_reject(
@@ -347,10 +341,10 @@ iree_status_t loom_aie2p_native_route_input(
     if (!loom_storage_geometry_query(
             &source->facts.context, context->code.module,
             plan->transfer->request.source.type, &geometry) ||
-        !loom_aie2p_native_encode_ingress(
+        !loom_aie2p_native_encode_shim_sequence(
             context->family, &geometry, dma,
             (uint32_t)plan->transfer->request.transferred_byte_count,
-            (uint32_t)plan->source_byte_stride, period, period, phase->words,
+            (uint32_t)plan->byte_stride, period, period, phase->words,
             &phase->repetitions) ||
         phase->repetitions > dma->maximum_task_repeat_count) {
       return loom_aie2p_native_reject(
@@ -362,10 +356,10 @@ iree_status_t loom_aie2p_native_route_input(
     phase->descriptor = descriptor_base + *used;
     ++*used;
     const uint64_t span =
-        plan->source_capture_count
+        plan->capture_count
             ? (uint64_t)
                   plan->transfer->request.source.end_byte_offset.facts.range_hi
-            : (uint64_t)plan->source_byte_stride * (period - 1) +
+            : (uint64_t)plan->byte_stride * (period - 1) +
                   plan->transfer->request.source.static_byte_length;
     const loom_value_t* root =
         loom_module_value(context->code.module,
@@ -378,23 +372,19 @@ iree_status_t loom_aie2p_native_route_input(
           IREE_SV("a caller-buffer root for stable phased input"));
     }
     const uint32_t binding = loom_value_def_index(root);
-    const uint64_t offset =
-        plan->source_capture_count ? 0 : plan->source_byte_offset;
+    const uint64_t offset = plan->capture_count ? 0 : plan->base_byte_offset;
     context->bindings[binding].byte_length =
         iree_max(context->bindings[binding].byte_length, offset + span);
     context->bindings[binding].byte_alignment =
         iree_max(context->bindings[binding].byte_alignment,
                  plan->transfer->request.source.root_minimum_alignment);
     context->bindings[binding].access |= LOOM_AIE2P_ARRAY_BINDING_ACCESS_READ;
-    if (input->repeat || plan->source_capture_count) {
-      phase->descriptor_register =
-          (uint32_t)(loom_xdna_register_field_address(
-                         context->family,
-                         LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_BD_WORD0_BUFFER_LENGTH,
-                         shim->coordinate, &phase->descriptor) -
-                     origin);
+    if (input->repeat || plan->capture_count) {
+      phase->descriptor_register = loom_xdna_register_field_offset(
+          LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_BD_WORD0_BUFFER_LENGTH,
+          &phase->descriptor);
     }
-    if (plan->source_capture_count) {
+    if (plan->capture_count) {
       loom_aie2p_native_worker_t* owner =
           &context->workers[context->execution.workers
                                 [context->core_engines[input->controller]]];

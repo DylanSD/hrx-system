@@ -6,7 +6,6 @@
 
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/configuration_entry.h"
 
-#include "loom/codegen/low/launch_config_program.h"
 #include "loom/error/parameter.h"
 #include "loom/ir/context.h"
 #include "loom/ir/module.h"
@@ -15,7 +14,8 @@
 #include "loom/ops/low/ops.h"
 #include "loom/pass/value_facts.h"
 #include "loom/rewrite/rewriter.h"
-#include "loom/target/arch/amd/xdna/aie2p/array/abi_layout.h"
+#include "loom/target/arch/amd/xdna/array/abi_layout.h"
+#include "loom/target/arch/amd/xdna/array/invocation.h"
 #include "loom/target/arch/amd/xdna/error_catalog.h"
 #include "loom/target/function_version.h"
 
@@ -100,32 +100,20 @@ iree_status_t loom_aie2p_configuration_entry_realize(
   }
 
   const loom_symbol_ref_t symbol = loom_func_like_callee(function);
-  loom_kernel_launch_config_program_t* launch_program =
-      loom_kernel_launch_config_program_from_pass(pass);
-  if (launch_program) {
-    const loom_kernel_launch_config_t configuration = {
-        .workgroup_count = {1, 1, 1},
-        .workgroup_size = {1, 1, 1},
-        .workgroup_cluster_size = {1, 1, 1},
-        .subgroup_size = 1,
-    };
-    IREE_RETURN_IF_ERROR(loom_kernel_launch_config_program_capture_static(
-        launch_program,
-        loom_string_table_get(
-            &module->strings,
-            module->symbols.entries[symbol.symbol_id].name_id),
-        &configuration));
-  }
+  IREE_RETURN_IF_ERROR(loom_xdna_array_capture_launch(pass, module, symbol));
   loom_string_id_t contract;
   IREE_RETURN_IF_ERROR(loom_module_intern_string(
       module, IREE_SV("amd.xdna.aie2p.configuration"), &contract));
   loom_attribute_t layout;
   IREE_RETURN_IF_ERROR(
-      loom_aie2p_array_abi_layout_make_attr(module, argument_count, &layout));
+      loom_xdna_array_abi_layout_make_attr(module, argument_count, &layout));
   const bool retained = iree_any_bit_set(
       module->symbols.entries[symbol.symbol_id].flags, LOOM_SYMBOL_FLAG_RETAIN);
   const uint8_t visibility = loom_func_like_visibility(function);
   const loom_symbol_ref_t target = loom_func_like_target(function);
+  const loom_parameterized_attr_array_t requirements =
+      loom_func_like_requires(function);
+  const bool has_requirements = loom_func_like_has_requires(function);
   loom_rewriter_t rewriter;
   loom_rewriter_initialize(&rewriter, module, pass->arena);
   loom_builder_set_before(&rewriter.builder, function.op);
@@ -138,12 +126,13 @@ iree_status_t loom_aie2p_configuration_entry_realize(
           (retained ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_RETAIN : 0) |
           (loom_symbol_ref_is_valid(target)
                ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_TARGET
-               : 0),
+               : 0) |
+          (has_requirements ? LOOM_LOW_FUNC_DEF_BUILD_FLAG_HAS_REQUIRES : 0),
       visibility, retained ? LOOM_LOW_RETAIN_RETAIN : 0, 0, 0, 0, 0, 0, 0,
       contract, target, LOOM_TARGET_ABI_ARRAY_PROGRAM,
       loom_named_attr_slice_empty(), loom_attr_as_dict(layout),
       LOOM_STRING_ID_INVALID, loom_named_attr_slice_empty(), symbol, NULL, 0,
-      NULL, 0, NULL, 0, NULL, 0, function.op->location, &entry);
+      NULL, 0, NULL, 0, requirements, NULL, 0, function.op->location, &entry);
   loom_block_t* source = loom_region_entry_block(body);
   loom_op_t* terminator = source->last_op;
   if (iree_status_is_ok(status)) {

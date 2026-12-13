@@ -58,7 +58,7 @@ void loom_serve_text_complete_retention(loom_serve_text_service_t* service);
 // Joins CPU input preparation; request errors remain local to its receipt.
 iree_status_t loom_serve_text_complete_preparation(
     loom_serve_text_service_t* service, loom_runtime_service_flags_t flags,
-    iree_status_t status);
+    iree_status_t task_status, iree_status_t rejection);
 
 // Completes native state admission and transfers the request into its row.
 iree_status_t loom_serve_text_complete_reservation(
@@ -73,8 +73,8 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
 // when the service owner advances, independently of request arrival.
 void loom_serve_text_pending_push(
     loom_serve_text_service_t* service, loom_serve_text_consumer_t consumer,
-    iree_string_view_t body, iree_string_view_t name,
-    loom_serve_text_checkpoint_entry_t* checkpoint,
+    loom_serve_text_protocol_t protocol, iree_string_view_t body,
+    iree_string_view_t name, loom_serve_text_checkpoint_entry_t* checkpoint,
     const loom_serve_text_sequence_t* sequence,
     loom_serve_text_receipt_t receipt);
 

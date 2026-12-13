@@ -273,7 +273,7 @@ class NativeTextRegistryTest : public RegisteredSourceTextServiceTest {
     IREE_ASSERT_OK(loom_serve_text_stream_status(stream.get()));
     const auto* result = loom_serve_text_stream_result(stream.get());
     ASSERT_NE(result, nullptr);
-    if (result->response.flags & LOOM_SERVE_TEXT_CHAT_FLAG_STREAM) {
+    if (result->response.flags & LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM) {
       EXPECT_EQ(String(result->content), content);
       EXPECT_EQ(String(result->reasoning), reasoning);
     } else {
@@ -313,7 +313,7 @@ class NativeTextRegistryTest : public RegisteredSourceTextServiceTest {
     const auto body = CompleteRequest(request);
     const int client =
         Send(body, std::string("X-Loom-Session: ") + session + "\r\n");
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* connection = nullptr;
     ASSERT_NO_FATAL_FAILURE(Accept(client, Model()->service, &connection));
     reader_ = std::thread([this, client] {
       read_status_ = http_.Read(client, false, &response_);
@@ -561,7 +561,7 @@ TEST_F(NativeTextRegistryTest, CompleteResponseNeedsOnlyFinalDeliveryCredit) {
   IREE_ASSERT_OK(loom_serve_text_stream_status(stream.get()));
   const auto* result = loom_serve_text_stream_result(stream.get());
   ASSERT_NE(result, nullptr);
-  EXPECT_FALSE(result->response.flags & LOOM_SERVE_TEXT_CHAT_FLAG_STREAM);
+  EXPECT_FALSE(result->response.flags & LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM);
   const auto* block = loom_serve_text_stream_peek(stream.get());
   ASSERT_NE(block, nullptr);
   EXPECT_EQ(loom_serve_text_stream_block_count(block), 0u);
@@ -602,7 +602,7 @@ TEST_F(NativeTextRegistryTest, StoppingSealsReadyServiceAdmission) {
   EXPECT_EQ(stream, nullptr);
   EXPECT_EQ(service.telemetry.counters->requests, 0u);
   const int client = Send(body_);
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   ASSERT_NO_FATAL_FAILURE(Accept(client, service, &connection));
   EXPECT_EQ(Read(client).find("HTTP/1.1 503"), 0u);
   EXPECT_EQ(service.telemetry.counters->rejected, 1u);

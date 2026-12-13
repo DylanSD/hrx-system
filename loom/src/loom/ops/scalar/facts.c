@@ -445,21 +445,19 @@ static iree_status_t loom_scalar_turnsf_facts(
   return iree_ok_status();
 }
 
-iree_status_t loom_scalar_sinturnsf_facts(
-    loom_fact_context_t* context, const loom_module_t* module,
-    const loom_op_t* op, const loom_value_facts_t* operand_facts,
-    loom_value_facts_t* result_facts) {
-  return loom_scalar_turnsf_facts(module, op, operand_facts, result_facts,
-                                  LOOM_FLOAT_TURNS_SIN);
-}
-
-iree_status_t loom_scalar_costurnsf_facts(
-    loom_fact_context_t* context, const loom_module_t* module,
-    const loom_op_t* op, const loom_value_facts_t* operand_facts,
-    loom_value_facts_t* result_facts) {
-  return loom_scalar_turnsf_facts(module, op, operand_facts, result_facts,
-                                  LOOM_FLOAT_TURNS_COS);
-}
+#define LOOM_SCALAR_PHASE_FACTS(name, kind)                                  \
+  iree_status_t name(loom_fact_context_t* context,                           \
+                     const loom_module_t* module, const loom_op_t* op,       \
+                     const loom_value_facts_t* operand_facts,                \
+                     loom_value_facts_t* result_facts) {                     \
+    return loom_scalar_turnsf_facts(module, op, operand_facts, result_facts, \
+                                    kind);                                   \
+  }
+LOOM_SCALAR_PHASE_FACTS(loom_scalar_sinturnsf_facts, LOOM_FLOAT_TURNS_SIN)
+LOOM_SCALAR_PHASE_FACTS(loom_scalar_costurnsf_facts, LOOM_FLOAT_TURNS_COS)
+LOOM_SCALAR_PHASE_FACTS(loom_scalar_sinpif_facts, LOOM_FLOAT_HALF_TURNS_SIN)
+LOOM_SCALAR_PHASE_FACTS(loom_scalar_cospif_facts, LOOM_FLOAT_HALF_TURNS_COS)
+#undef LOOM_SCALAR_PHASE_FACTS
 
 FLOAT_UNARY_FACTS(loom_scalar_tanf_facts, iree_math_tan_f32, iree_math_tan_f64)
 FLOAT_UNARY_FACTS(loom_scalar_asinf_facts, iree_math_asin_f32,
@@ -927,21 +925,9 @@ iree_status_t loom_scalar_cmpf_facts(loom_fact_context_t* context,
   }
   loom_scalar_type_t scalar_type = loom_type_element_type(
       loom_module_value_type(module, loom_scalar_cmpf_lhs(op)));
-  double lhs = 0.0;
-  double rhs = 0.0;
-  const bool has_known_nan = loom_value_facts_is_nan(operand_facts[0]) ||
-                             loom_value_facts_is_nan(operand_facts[1]);
-  bool has_values = has_known_nan;
-  if (has_known_nan) {
-    lhs = NAN;
-    rhs = NAN;
-  } else {
-    has_values =
-        loom_value_facts_as_exact_float(scalar_type, operand_facts[0], &lhs) &&
-        loom_value_facts_as_exact_float(scalar_type, operand_facts[1], &rhs);
-  }
-  if (has_values && loom_scalar_cmpf_exact_result(
-                        loom_scalar_cmpf_predicate(op), lhs, rhs, &result)) {
+  if (loom_scalar_cmpf_result_from_facts(
+          scalar_type, loom_scalar_cmpf_predicate(op), &operand_facts[0],
+          &operand_facts[1], &result)) {
     result_facts[0] = loom_value_facts_exact_i64(result ? 1 : 0);
     return iree_ok_status();
   }

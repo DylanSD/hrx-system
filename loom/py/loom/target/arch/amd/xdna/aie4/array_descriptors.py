@@ -1,0 +1,159 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""Finite controller-v1 array instructions.
+
+Coordinates name logical rows. Addresses and lengths are in bytes. A binding
+index selects an invocation argument. A standalone dma.load or dma.store
+moves one record and completes before the next instruction.
+
+The optional word dimensions describe the binding side of each record. D0
+visits consecutive 32-bit words. Each additional dimension supplies a wrap
+count for its inner dimension and a step in words for its own coordinates.
+The final count follows from the record length. SRAM records are contiguous.
+
+dma.group N declares that the next N transfers are independent. They may
+share reads. A written range must be disjoint from every other access in
+the group. All members complete before the next instruction.
+
+A program.run completes on one tile. Its optional storage_bytes field reserves
+a leading byte range of tile SRAM for resident data. The core's local
+reservations must fit outside that range. program.group N declares that the next
+N runs are independent and use distinct tiles. All their programs are loaded
+before any core starts. The group joins before the next instruction.
+
+fifo.load and fifo.store extend the immediately preceding run. Each connects
+its own shim engine to a ring on the worker's tile. Both endpoints execute
+concurrently with the core. A record is length bytes. The binding address
+restarts every period records and the local address every capacity records.
+The core and DMA exchange credits on free_lock and free_lock + 1. The group
+joins all cores and both ends of every stream before reusing the placement.
+
+fifo.replay gathers one binding period into the column's memory tile before
+starting the group. via_offset names scratch bytes there, disjoint from all
+other live storage. The memory tile sends the packed period repeatedly to the
+same ring. A zero binding stride needs only one scratch record.
+
+fifo.receive branches an earlier fifo.load or fifo.replay to a different core
+in the same column. The source index counts FIFO instructions from zero in
+the enclosing program group. Each receiver supplies its own ring and locks.
+"""
+
+from pathlib import Path
+
+from loom.target.low_descriptors import (
+    AsmForm,
+    AsmImmediate,
+    Descriptor,
+    DescriptorFlag,
+    DescriptorSet,
+    Effect,
+    EffectKind,
+    Immediate,
+    ImmediateFlag,
+    ImmediateKind,
+    IssueUse,
+    LatencyKind,
+    ModelQuality,
+    Resource,
+    ResourceKind,
+    ScheduleClass,
+)
+
+_KEY = "amd.xdna.aie4.array"
+_SCHEDULE = f"{_KEY}.schedule"
+_CONTROL = f"{_KEY}.control"
+
+# Trailing pairs in canonical dictionary order. A record uses a prefix.
+_WORD_DIMENSIONS = tuple(
+    field
+    for axis in range(3)
+    for field in (f"word_d{axis}_wrap", f"word_d{axis + 1}_step")
+)
+
+
+def _operation(
+    name: str, fields: tuple[str, ...], attributes: tuple[str, ...] = ()
+) -> Descriptor:
+    return Descriptor(
+        key=f"{_KEY}.{name}",
+        mnemonic=name,
+        semantic_tag=f"array.{name}",
+        operands=(),
+        immediates=tuple(
+            Immediate(
+                field,
+                ImmediateKind.ORDINAL,
+                bit_width=32,
+                unsigned_max=2**32 - 1,
+                flags=(ImmediateFlag.SYMBOLIC,),
+            )
+            if field == "entry"
+            else Immediate(
+                field,
+                ImmediateKind.UNSIGNED,
+                bit_width=64,
+                flags=(ImmediateFlag.DEFAULT_VALUE,)
+                if field == "storage_bytes" or field in _WORD_DIMENSIONS
+                else (),
+                unsigned_max=(1 << 57) - 1 if field == "binding_offset" else 2**32 - 1,
+            )
+            for field in fields + attributes
+        ),
+        asm_forms=(
+            AsmForm(
+                mnemonic=name,
+                immediates=tuple(AsmImmediate(field) for field in fields),
+            ),
+        ),
+        effects=(Effect(EffectKind.CALL),),
+        flags=(DescriptorFlag.SIDE_EFFECTING,),
+        schedule_class=_SCHEDULE,
+    )
+
+
+_TRANSFER = ("binding", "binding_offset", "column", "row", "tile_offset", "length")
+_RECORD = ("binding", "binding_offset", "tile_offset", "length")
+_SLOTS = ("capacity", "tile_stride", "free_lock")
+_RING = ("records", "period", "binding_stride", *_SLOTS)
+
+AIE4_ARRAY_DESCRIPTOR_SET = DescriptorSet(
+    key=_KEY,
+    inline_schedule_model_key=_KEY,
+    target_key="amd.xdna.aie4",
+    feature_key=f"{_KEY}.v1",
+    c_header_path=Path("loom/src/loom/target/arch/amd/xdna/aie4/array_descriptors.h"),
+    c_source_path=Path("loom/src/loom/target/arch/amd/xdna/aie4/array_descriptors.c"),
+    header_guard="LOOM_TARGET_ARCH_AMD_XDNA_AIE4_ARRAY_DESCRIPTORS_H_",
+    public_header="loom/target/arch/amd/xdna/aie4/array_descriptors.h",
+    function_name="loom_aie4_array_descriptor_set",
+    c_table_prefix="Aie4Array",
+    c_enum_prefix="AIE4_ARRAY",
+    generator_version=1,
+    reg_classes=(),
+    resources=(Resource(_CONTROL, capacity_per_cycle=1, kind=ResourceKind.CONTROL),),
+    schedule_classes=(
+        ScheduleClass(
+            _SCHEDULE,
+            latency_kind=LatencyKind.EXACT,
+            latency_cycles=1,
+            issue_uses=(IssueUse(_CONTROL, cycles=1, units=1),),
+            model_quality=ModelQuality.EXACT,
+        ),
+    ),
+    descriptors=(
+        _operation("dma.load", _TRANSFER, _WORD_DIMENSIONS),
+        _operation("dma.store", _TRANSFER, _WORD_DIMENSIONS),
+        _operation("program.run", ("entry", "column", "row"), ("storage_bytes",)),
+        _operation("program.group", ("count",)),
+        _operation("dma.group", ("count",)),
+        _operation("fifo.load", _RECORD, _RING + _WORD_DIMENSIONS),
+        _operation("fifo.store", _RECORD, _RING + _WORD_DIMENSIONS),
+        _operation("fifo.replay", _RECORD, (*_RING, "via_offset", *_WORD_DIMENSIONS)),
+        _operation("fifo.receive", ("source", "tile_offset"), _SLOTS),
+    ),
+    requires_explicit_asm_surface=True,
+)

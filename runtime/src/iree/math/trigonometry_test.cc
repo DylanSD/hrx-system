@@ -11,6 +11,29 @@
 namespace iree::math::testing {
 namespace {
 
+// Odd subnormal payloads lose a bit if converted to whole turns first.
+// The largest consecutive integers still alternate the cosine sign.
+TEST_F(ElementaryTest, HalfTurnsPreservePhase) {
+  ExpectF32Mapping(iree_math_sinpi_f32, 1, 3);
+  ExpectF32Mapping(iree_math_sinpi_f32, 0x80000003, 0x80000009);
+  ExpectF32Mapping(iree_math_cospi_f32, 1, 0x3F800000);
+  ExpectF32Mapping(iree_math_sinpi_f32, 0xBF800000, 0x80000000);
+  ExpectF32Mapping(iree_math_cospi_f32, 0xBFC00000, 0);
+  ExpectF32Mapping(iree_math_cospi_f32, 0x4B000001, 0xBF800000);
+  ExpectF32Mapping(iree_math_cospi_f32, 0x4B800001, 0x3F800000);
+  ExpectF32Mapping(iree_math_sinpi_f32, 0xFF800000, 0x7FC00000);
+  ExpectF32Mapping(iree_math_cospi_f32, 0xFF800001, 0x7FC00000);
+  ExpectF64Mapping(iree_math_sinpi_f64, 1, 3);
+  ExpectF64Mapping(iree_math_sinpi_f64, 0x8000000000000003, 0x8000000000000009);
+  ExpectF64Mapping(iree_math_cospi_f64, 1, 0x3FF0000000000000);
+  ExpectF64Mapping(iree_math_sinpi_f64, 0xBFF0000000000000, 0x8000000000000000);
+  ExpectF64Mapping(iree_math_cospi_f64, 0xBFF8000000000000, 0);
+  ExpectF64Mapping(iree_math_cospi_f64, 0x4330000000000001, 0xBFF0000000000000);
+  ExpectF64Mapping(iree_math_cospi_f64, 0x4340000000000001, 0x3FF0000000000000);
+  ExpectF64Mapping(iree_math_sinpi_f64, 0xFFF0000000000000, 0x7FF8000000000000);
+  ExpectF64Mapping(iree_math_cospi_f64, 0xFFF0000000000001, 0x7FF8000000000000);
+}
+
 TEST_F(ElementaryTest, TurnsF32ApproxExceptionalValues) {
   for (uint32_t input_bits : {UINT32_C(0x7F800000), UINT32_C(0xFF800000),
                               UINT32_C(0x7F800001), UINT32_C(0xFFC01234)}) {
@@ -332,6 +355,13 @@ TEST_F(ElementaryTest, RadianF64Boundaries) {
        {0xBFED0D611BC945D1, 0xBFDAD48D63FC690E, 0x4001533705A0FC7F}},
       {0x7FD921FB54442D19,
        {0xBFEB67B4933D5810, 0x3FE085822CF2786B, 0xBFFA8A3F75E7465D}},
+      // With the largest sub-byte shift the residue falls just below a pole.
+      {0x416B951F1572EBA5,
+       {0xBFF0000000000000, 0xBC3F54F5227A4E84, 0x43A057584C429B3A}},
+      // A negative residue whose tail starts with 18 zero bits.
+      {0x672F22B9440D6EDB,
+       {0xBFE7620C781E4AF2, 0xBFE5D880A7ACF335, 0x3FF1203C9EC3613C}},
+      // Neighbors of the binary64 input closest to a nonzero multiple of pi/2.
       {0x7506AC5B262CA1FE,
        {0xBFE392680B64726C, 0x3FE9511A46CE5CDD, 0xBFE8BD10D78F5F84}},
       {0x7506AC5B262CA1FF,

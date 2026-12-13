@@ -1,0 +1,200 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""Conversions of integer and address payloads in XDNA scalar registers."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from loom.dialect.index import defs as index
+from loom.dialect.scalar import conversion
+from loom.dsl import Op
+from loom.target.arch.amd.xdna.aie.arithmetic import constant, register_op
+from loom.target.contracts import (
+    DescriptorRule,
+    EmitDescriptorOp,
+    Guard,
+    Scalar,
+    ValueAliasRule,
+    ValueRef,
+)
+from loom.target.low_descriptors import Descriptor
+
+_I1, _I8, _I16, _I32 = (Scalar(t) for t in ("i1", "i8", "i16", "i32"))
+_INDEX, _OFFSET = Scalar("index"), Scalar("offset")
+_INPUT, _RESULT = ValueRef.operand("input"), ValueRef.result("result")
+
+
+def _alias(op: Op, source: Scalar, target: Scalar) -> ValueAliasRule:
+    guards = (Guard.value_type("input", source), Guard.value_type("result", target))
+    if source == _INDEX and target == _OFFSET:
+        guards += (Guard.value_i64_range("input", 0, (1 << 31) - 1),)
+    return ValueAliasRule(source_op=op, source=_INPUT, result=_RESULT, guards=guards)
+
+
+def _extend(
+    op: Op, source: Scalar, target: Scalar, descriptor: Descriptor
+) -> DescriptorRule:
+    return DescriptorRule(
+        source_op=op,
+        descriptor=descriptor,
+        guards=(Guard.value_type("input", source), Guard.value_type("result", target)),
+        emit=(register_op(descriptor, _RESULT, _INPUT),),
+    )
+
+
+@dataclass(frozen=True)
+class WordCasts:
+    """Operations for interpreting the low bits of a scalar register."""
+
+    # Materializes the predicate mask.
+    move: Descriptor
+    # Extracts the low bit for branches and selects.
+    bit_and: Descriptor
+    # Sign-extends the low byte.
+    signed_byte: Descriptor
+    # Sign-extends the low halfword.
+    signed_halfword: Descriptor
+    # Zero-extends the low byte.
+    unsigned_byte: Descriptor
+    # Zero-extends the low halfword.
+    unsigned_halfword: Descriptor
+
+    def low_bit(self, source: ValueRef) -> tuple[EmitDescriptorOp, ...]:
+        mask = ValueRef.temporary("low_bit_mask")
+        return constant(self.move, mask, 1), register_op(
+            self.bit_and, _RESULT, source, mask
+        )
+
+    def _predicate(self, op: Op, source: Scalar) -> DescriptorRule:
+        return DescriptorRule(
+            source_op=op,
+            descriptor=self.bit_and,
+            guards=(Guard.value_type("input", source), Guard.value_type("result", _I1)),
+            emit=self.low_bit(_INPUT),
+        )
+
+    def scalar_rules(self) -> Iterator[DescriptorRule | ValueAliasRule]:
+        # Scalar bitcast verifies equal payload widths. Each of these types
+        # occupies the low bits of the same scalar register.
+        word = Scalar(("i8", "f8E4M3", "f8E5M2", "i16", "f16", "bf16", "i32", "f32"))
+        yield _alias(conversion.scalar_bitcast, word, word)
+        for narrow, wide, signed, unsigned in (
+            (_I8, _I16, self.signed_byte, self.unsigned_byte),
+            (_I8, _I32, self.signed_byte, self.unsigned_byte),
+            (_I16, _I32, self.signed_halfword, self.unsigned_halfword),
+        ):
+            yield _extend(conversion.scalar_extsi, narrow, wide, signed)
+            yield _extend(conversion.scalar_extui, narrow, wide, unsigned)
+            yield _alias(conversion.scalar_trunci, wide, narrow)
+        for source in (_I8, _I16, _I32):
+            yield self._predicate(conversion.scalar_trunci, source)
+
+    def address_rules(self) -> Iterator[DescriptorRule | ValueAliasRule]:
+        # Both addresses treat predicates as 0 or 1. For an integer
+        # payload, index preserves the sign and offset preserves the magnitude
+        # of its unsigned bit pattern.
+        for address, byte, halfword in (
+            (_INDEX, self.signed_byte, self.signed_halfword),
+            (_OFFSET, self.unsigned_byte, self.unsigned_halfword),
+        ):
+            for source in (_INDEX, _OFFSET, _I1, _I32):
+                yield _alias(index.index_cast, source, address)
+            yield _extend(index.index_cast, _I8, address, byte)
+            yield _extend(index.index_cast, _I16, address, halfword)
+            yield self._predicate(index.index_cast, address)
+            for target in (_I8, _I16, _I32):
+                yield _alias(index.index_cast, address, target)
+
+
+@dataclass(frozen=True)
+class WordToFloat:
+    """Converts integer words with the signed, scaled FX2FLT instruction."""
+
+    # Word extension, integer constants and bit masking.
+    words: WordCasts
+    # Selects -1 or 0 from the most significant bit.
+    arithmetic_shift: Descriptor
+    # Halves a word with the high bit set.
+    logical_shift: Descriptor
+    # Merges the low sticky bit after halving.
+    bit_or: Descriptor
+    # Writes a constant to the FX2FLT scale register.
+    constant_scale: Descriptor
+    # Copies a runtime exponent to the scale register.
+    move_scale: Descriptor
+    # Rounds a signed word times 2**(-scale) to binary32.
+    convert: Descriptor
+
+    def unsigned_word(
+        self, source: ValueRef, result: ValueRef
+    ) -> tuple[EmitDescriptorOp, ...]:
+        # When bit 31 is set, halve the word, jam the lost bit into the
+        # low end, and scale by two. The sticky bit distinguishes a
+        # midpoint from a value just above it. Otherwise both steps
+        # leave the word unchanged, including all small odd integers.
+        down, one, exponent, shifted, sticky, payload, scale = (
+            ValueRef.temporary(f"integer_{name}")
+            for name in (
+                "down",
+                "one",
+                "exponent",
+                "shifted",
+                "sticky",
+                "payload",
+                "scale",
+            )
+        )
+        return (
+            constant(self.words.move, down, -31),
+            constant(self.words.move, one, 1),
+            register_op(self.arithmetic_shift, exponent, source, down),
+            register_op(self.logical_shift, shifted, source, exponent),
+            register_op(self.words.bit_and, sticky, source, one),
+            register_op(self.bit_or, payload, shifted, sticky),
+            register_op(self.move_scale, scale, exponent),
+            register_op(self.convert, result, payload, scale),
+        )
+
+    def rules(self) -> Iterator[DescriptorRule]:
+        for op, sign, byte, half in (
+            (
+                conversion.scalar_sitofp,
+                "signed",
+                self.words.signed_byte,
+                self.words.signed_halfword,
+            ),
+            (
+                conversion.scalar_uitofp,
+                "unsigned",
+                self.words.unsigned_byte,
+                self.words.unsigned_halfword,
+            ),
+        ):
+            for bits, extend in ((8, byte), (16, half), (32, None)):
+                if bits == 32 and sign == "unsigned":
+                    emits = self.unsigned_word(_INPUT, _RESULT)
+                else:
+                    scale = ValueRef.temporary("integer_scale")
+                    word = _INPUT
+                    emits = ()
+                    if extend is not None:
+                        word = ValueRef.temporary("integer_extended")
+                        emits = (register_op(extend, word, _INPUT),)
+                    emits += (
+                        constant(self.constant_scale, scale, 0),
+                        register_op(self.convert, _RESULT, word, scale),
+                    )
+                yield DescriptorRule(
+                    source_op=op,
+                    descriptor=self.convert,
+                    guards=(
+                        Guard.value_type("input", Scalar(f"i{bits}")),
+                        Guard.value_type("result", Scalar("f32")),
+                    ),
+                    emit=emits,
+                    report_key=f"exact_{sign}_i{bits}_to_binary32",
+                )

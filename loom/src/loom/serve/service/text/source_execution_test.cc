@@ -79,6 +79,39 @@ TEST_F(RegisteredSourceTextServiceTest,
   EXPECT_EQ(Content(response), Oracle::Complete("abxa", 4));
 }
 
+TEST_F(SourceTextServiceTest, DefaultOutputFitsRemainingContext) {
+  Start();
+  const std::string first = Content(Read(
+      Send(Request(Message("user", "abxa"), 2), "X-Loom-Session: root\r\n")));
+  ASSERT_EQ(first, Oracle::Complete("abxa", 2));
+  // The rendered history occupies seven positions including its delimiter.
+  // With 95 input tokens, the 96-position model can select two more.
+  const std::string suffix(88, 'b');
+  const std::string messages = Message("user", "abxa") + "," +
+                               Message("assistant", first) + "," +
+                               Message("user", suffix);
+  const std::string body =
+      R"({"model":"fixture-text","stream":true,)"
+      R"("stream_options":{"include_usage":true},"messages":[)" +
+      messages + "]}";
+  for (const bool retained : {true, false}) {
+    const auto response =
+        Read(Send(body, retained ? "X-Loom-Session: root\r\n" : ""));
+    EXPECT_EQ(Content(response),
+              Oracle::Complete("abxa" + first + "#" + suffix, 2));
+    EXPECT_NE(response.find(R"("finish_reason":"length")"), std::string::npos);
+    EXPECT_NE(response.find(R"("prompt_tokens":95)"), std::string::npos);
+    EXPECT_NE(response.find(R"("completion_tokens":2)"), std::string::npos);
+    if (retained) {
+      EXPECT_NE(response.find(R"("cached_tokens":5)"), std::string::npos);
+    }
+  }
+  const auto rejected = Read(Send(Request(messages, 3)));
+  EXPECT_NE(rejected.find("95 input tokens and max_tokens=3 require 97"),
+            std::string::npos)
+      << rejected;
+}
+
 TEST_F(SourceTextServiceTest, PreparationActivatesWeightsWhenDemandArrives) {
   // Move arrival across owner turns, including turns after weight preparation
   // while recording or state initialization still owns the load. The final
@@ -1068,6 +1101,52 @@ TEST_F(SourceTextServiceTest, PoolByteLimitMustFitOneContext) {
   EXPECT_EQ(rejected, nullptr);
 }
 
+TEST_F(SourceTextServiceTest, PoolReservationLimitBoundsLogicalAddressability) {
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  auto options = ModelOptions();
+  options.pool_capacity = 0;
+  options.cache_limit_bytes = 65536;
+  options.cache_reservation_limit_bytes = 32768;
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &options, host_allocator_, &model_));
+  const auto usage = loom_serve_text_model_pool_usage(model_);
+  EXPECT_EQ(usage.block_size, 4u);
+  EXPECT_EQ(usage.capacity, 5632u);
+  EXPECT_EQ(usage.available, usage.capacity);
+}
+
+TEST_F(SourceTextServiceTest, PoolReservationLimitMustFitOneContext) {
+  auto options = ModelOptions();
+  options.pool_capacity = 0;
+  options.cache_limit_bytes = 65536;
+  options.cache_reservation_limit_bytes = 10751;
+  loom_serve_text_model_t* rejected = nullptr;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_RESOURCE_EXHAUSTED,
+      loom_serve_text_model_allocate(device_, storage_owner_, &options,
+                                     host_allocator_, &rejected));
+  EXPECT_EQ(rejected, nullptr);
+}
+
+TEST_F(SourceTextServiceTest,
+       PoolReservationLimitRetainsAutomaticCacheHeadroom) {
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  auto options = ModelOptions();
+  options.pool_capacity = 0;
+  options.cache_limit_bytes = 65536;
+  options.cache_reservation_limit_bytes = 32768;
+  options.cache = {
+      .target_bytes = 4096,
+      .session_capacity = LOOM_SERVE_TEXT_CACHE_AUTOMATIC,
+  };
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &options, host_allocator_, &model_));
+  EXPECT_EQ(loom_serve_text_model_pool_usage(model_).capacity, 4608u);
+  EXPECT_EQ(loom_serve_text_model_cache_selection(model_).target_bytes, 4096u);
+}
+
 TEST_F(SourceTextServiceTest, AutomaticEndpointsRequirePooledStorage) {
   auto options = ModelOptions();
   options.pool_capacity = 0;
@@ -1166,7 +1245,7 @@ TEST_F(SourceTextServiceTest, WideSourceEpochsRetainExactHttpHistory) {
 TEST_F(SourceTextServiceTest,
        SourceRejectsUnsupportedConfigurationAndUsesWeights) {
   auto options = ModelOptions();
-  options.draft_depth = 3;
+  options.draft_depth = LOOM_SERVICE_TEXT_MAX_EPOCH_OUTPUTS;
   loom_serve_text_model_t* unsupported = nullptr;
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,

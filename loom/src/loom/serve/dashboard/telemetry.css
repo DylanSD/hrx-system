@@ -1,0 +1,70 @@
+/* Copyright 2026 The IREE Authors. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
+&:root { font: 12px system-ui, sans-serif; }
+h2, h3, dd { margin: 0; }
+main { padding: 10px 12px; }
+h2, h3 { font-size: 1rem; }
+a { color: inherit; text-decoration: none; }
+button, select { font: inherit; color: var(--text); background: var(--control); border: 1px solid var(--rule); border-radius: 4px; padding: 4px 8px; }
+button, summary { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button[aria-pressed=true], :target { border-color: var(--accent); }
+#notice { padding: 8px; margin-bottom: 8px; border: 1px solid; color: var(--accent); }
+.stats, .charts, .sources, .model-grid, .pool-grid, .device-grid, .model-metrics, .mix, dl { display: grid; gap: 8px; }
+.stats { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.charts, .model-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sources { grid-template-columns: minmax(0, 3fr) minmax(240px, 1fr); align-items: start; }
+.charts, .sources, .resources, .memory-heading, .model-metrics, .pool-trend, .device-activity, details, footer { margin-top: 8px; }
+.model-grid, .pool-grid, .device-grid { grid-template-columns: repeat(auto-fit, minmax(min(280px,100%), 1fr)); }
+.stat, .panel { min-width: 0; padding: 9px 10px; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; overflow-wrap: anywhere; }
+.stat-label, .stat-value, .panel-heading, .models-heading, .resource-head, .pool-heading, .pool-total, .labels, .chart-footer, footer, .model-head, .pool-trend, .capacity-key, .device-pools, .legend { display: flex; align-items: baseline; gap: 8px; }
+.stat-label, .panel-heading, .models-heading, .resource-head, .pool-heading, .labels, .chart-footer, footer { justify-content: space-between; }
+.models-heading, .stat-label { margin-bottom: 5px; }
+.stat-value, .legend, .pool-trend, .capacity-key, footer { flex-wrap: wrap; }
+small, .muted, .stat-label, .stat-value span, .model-facts, .kind, .phase, .legend, .device-identity, .pool-heading, .peak, .average, .model-metrics label, details, dt, footer, .chart-footer { font-size: 10px; color: var(--dim); }
+small, canvas, .model-metrics label { display: block; }
+canvas { width: 100%; height: 32px; }
+.chart { height: clamp(144px, 10vw, 210px); }
+.chart-footer { margin-left: 35px; }
+.stat-value strong { font-size: 25px; font-weight: 550; }
+.stat-value strong, .peak, .average, dd { font-variant-numeric: tabular-nums; }
+.stat-value .peak, .phase { margin-left: auto; }
+.phase { border: 1px solid var(--rule); padding: 2px 5px; border-radius: 3px; }
+.phase.closed { color: var(--input); border-color: currentColor; }
+.model-metrics strong, .pool-value, dd, table, .pool-trend, .capacity-key, #clock { font-family: ui-monospace, monospace; }
+.model-metrics strong { font-size: 16px; }
+.model-metrics :is(.peak,.average), .device-link, .models-heading h2 span { margin-left: 6px; }
+.model canvas { height: 42px; }
+.model-facts, .legend, .pool-heading, .device-pools, table { margin-top: 6px; }
+.device-link { color: var(--accent); }
+.model [data-field=pending] { border-left: 2px solid var(--accent); padding-left: .5rem; color: var(--text); }
+.device-link:hover { text-decoration: underline; }
+.series-output, .mix .labels span:last-child { color: var(--output); }
+.series-input { color: var(--input); }
+.series-active { color: var(--active); }
+.series-memory, .phase, .pool-value { color: var(--memory); }
+.series-errors { color: var(--errors); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+.dot.live, .bar span { background: var(--memory); }
+.bar { display: flex; height: 5px; margin: 4px 0; background: var(--control); }
+meter { display: block; width: 100%; accent-color: var(--output); }
+.bar .reserved { background: var(--input); }
+.pool-value { font-size: 20px; }
+.pool-trend, .capacity-key { font-size: 11px; align-items: center; }
+.pool-trend canvas { width: min(24%,120px); height: 24px; }
+.capacity { display: flex; height: 14px; margin: 7px 0; position: relative; }
+.capacity::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent calc(100% - 1px), var(--panel) 0) 0 0 / 3.125% 100%; }
+.capacity i, .tiles i, .capacity-key span::before { background: var(--tile); }
+.capacity-key span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
+[data-state=held], [data-state=leased] { --tile: var(--active); }
+[data-state=reusable] { --tile: var(--memory); }
+[data-state=uncommitted] { --tile: var(--rule); }
+.tiles { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; max-width: 280px; }
+.tiles i { height: 8px; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 3px 0; border-bottom: 1px solid var(--rule); }
+td:last-child, .pool-heading > :last-child { text-align: right; color: var(--text); }
+.cache-summary, footer { border-top: 1px solid var(--rule); margin-top: 10px; padding-top: 8px; }
+dl { grid-template-columns: 1fr auto; margin-bottom: 0; }
+@media (max-width: 1200px) { .stats { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+@media (max-width: 850px) { .sources, .charts { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .stats { grid-template-columns: repeat(2,minmax(0,1fr)); } .models-heading .muted { display: none; } }

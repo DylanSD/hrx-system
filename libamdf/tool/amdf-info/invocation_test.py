@@ -143,6 +143,24 @@ class InvocationTest(unittest.TestCase):
         self.report("select", scenario="empty", expected=3)
         self.report("--activate", scenario="empty", expected=3)
 
+    def test_endpoint_without_queue_families_remains_explicit(self):
+        report, calls = self.report(
+            "--device=" + FIRST_URI,
+            "--activate",
+            scenario="no_queue_families",
+        )
+        endpoint = report["endpoints"][0]
+        self.assertEqual(endpoint["queue_families"], [])
+        self.assertEqual(endpoint["activation"]["queue_placements"], [])
+        self.assertFalse(any(call.startswith("placement_query_info") for call in calls))
+        plain = self.invoke(
+            "--device=" + FIRST_URI,
+            "--activate",
+            scenario="no_queue_families",
+        ).stdout
+        self.assertIn("Queues       none (no execution mechanism)", plain)
+        self.assertIn("Activation: OK", plain)
+
     def test_denied_optional_queries_keep_other_facts_visible(self):
         report, _ = self.report(scenario="location_denied")
         self.assertFalse(report["result"]["complete"])
@@ -289,6 +307,7 @@ class InvocationTest(unittest.TestCase):
             "enumeration_growth",
             "extension_failure",
             "queue_failure",
+            "d3dkmt_execution_failure",
         ]:
             with self.subTest(scenario=scenario):
                 report, calls = self.report(scenario=scenario, expected=1)
@@ -299,6 +318,14 @@ class InvocationTest(unittest.TestCase):
         error = endpoint["queue_families"][0]["error"]
         self.assertEqual(error["domain"], {"value": 123, "name": None})
         self.assertEqual(error["code"], 2**32 - 1)
+        report, _ = self.report(scenario="d3dkmt_execution_failure", expected=1)
+        endpoint = next(item for item in report["endpoints"] if item["id"] == FIRST_ID)
+        error = endpoint["queue_families"][0]["error"]
+        self.assertEqual(
+            error["domain"],
+            {"value": 6, "name": "d3dkmt_device_execution"},
+        )
+        self.assertEqual(error["code"], 5)
         report, _ = self.report(scenario="no_gpu_extension")
         self.assertEqual(len(report["endpoints"]), 3)
         self.assertFalse(report["library"]["extensions"]["gpu"]["available"])
@@ -329,6 +356,10 @@ class InvocationTest(unittest.TestCase):
         self.assertIn("query_extension(GPU)", failed)
         self.assertIn(
             "domain 123", self.invoke(scenario="unknown_domain", expected=1).stdout
+        )
+        self.assertIn(
+            "d3dkmt_device_execution:5",
+            self.invoke(scenario="d3dkmt_execution_failure", expected=1).stdout,
         )
 
     def test_output_failure_is_not_success(self):

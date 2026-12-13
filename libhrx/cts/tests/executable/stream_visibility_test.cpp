@@ -11,6 +11,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "hrx_test_fixture.hpp"
 #include "iree/hal/cts/util/registry.h"
@@ -49,28 +50,27 @@ class StreamVisibilityTest : public HrxTestFixture {
         iree::hal::amd::gpu::cts::SelectExecutableTarget(images, identity);
     REQUIRE(image != nullptr);
     const auto data = image->data_fn(IREE_SV("dependent_chain.bin"));
-    REQUIRE_OK(hrx().executable_load_data(device_, data.data, data.data_length,
-                                          image->family, image->target_key,
-                                          &executable_));
+    hrx_queue_t queue = FindProvisionedQueue(
+        device_, HRX_QUEUE_ROLE_DISPATCH | HRX_QUEUE_ROLE_TRANSFER);
+    hrx_executable_target_info_t target_info = {};
+    REQUIRE_OK(hrx().queue_select_executable_target(
+        queue, {.data = image->family, .size = std::strlen(image->family)},
+        HRX_EXECUTABLE_TARGET_KIND_FLAG_EXACT, &target_info));
+    const hrx_executable_load_options_t load_options = {
+        .flags = HRX_EXECUTABLE_LOAD_FLAG_ALLOW_OPTIMIZATION,
+    };
+    REQUIRE_OK(hrx().executable_load_data(
+        queue, target_info.target,
+        {.data = data.data, .data_length = data.data_length}, &load_options,
+        &executable_));
     REQUIRE_OK(hrx().executable_lookup_export_by_name(
         executable_, "dependent_chain", &ordinal_));
-    REQUIRE_OK(hrx().stream_create(
-        FindProvisionedQueue(device_,
-                             HRX_QUEUE_ROLE_DISPATCH | HRX_QUEUE_ROLE_TRANSFER),
-        0, &streams_[0]));
+    REQUIRE_OK(hrx().stream_create(queue, 0, &streams_[0]));
     for (size_t i = 0; i < buffers_.size(); ++i) {
       const bool mapped = i != 1;
-      const hrx_buffer_params_t params = {
-          .type = mapped ? HRX_MEMORY_TYPE_HOST_LOCAL |
-                               HRX_MEMORY_TYPE_HOST_COHERENT |
-                               HRX_MEMORY_TYPE_DEVICE_VISIBLE
-                         : HRX_MEMORY_TYPE_DEVICE_LOCAL,
-          .access = HRX_MEMORY_ACCESS_ALL,
-          .usage = HRX_BUFFER_USAGE_DEFAULT |
-                   (mapped ? HRX_BUFFER_USAGE_MAPPING_PERSISTENT : 0u),
-      };
-      REQUIRE_OK(hrx().allocator_allocate_buffer(
-          hrx().device_allocator(device_), params, kByteLength, &buffers_[i]));
+      REQUIRE_OK(hrx().mem_pool_allocate_buffer(
+          mapped ? host_visible_source() : execution_source(), {kByteLength, 0},
+          &buffers_[i]));
       if (mapped) {
         void* data = nullptr;
         REQUIRE_OK(hrx().buffer_map(buffers_[i], HRX_MAP_READ | HRX_MAP_WRITE,
@@ -114,7 +114,9 @@ class StreamVisibilityTest : public HrxTestFixture {
   void Dispatch(hrx_stream_t stream, size_t source, size_t target,
                 uint32_t step) {
     const hrx_dispatch_config_t config = {
-        {kElementCount / 256, 1, 1}, {256, 1, 1}, 0};
+        .workgroup_count = {kElementCount / 256, 1, 1},
+        .workgroup_size = {256, 1, 1},
+    };
     const uint32_t constants[] = {kElementCount, step};
     const hrx_buffer_ref_t bindings[] = {
         {buffers_[source], 0, kByteLength},

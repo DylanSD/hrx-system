@@ -31,6 +31,15 @@ typedef struct loom_refine_boundaries_argument_projection_t {
   loom_block_t* entry_block;
 } loom_refine_boundaries_argument_projection_t;
 
+// Only local callees of pure or read-only calls need a read-dependence proof.
+// A pending summary stays unavailable, including within recursive SCCs.
+enum loom_boundary_read_stability_e {
+  LOOM_BOUNDARY_READ_STABILITY_UNKNOWN = 0,
+  LOOM_BOUNDARY_READ_STABILITY_PENDING,
+  LOOM_BOUNDARY_READ_STABILITY_INVARIANT,
+};
+typedef uint8_t loom_boundary_read_stability_t;
+
 // One function's signature and per-round return summaries.
 typedef struct loom_refine_boundaries_function_t {
   // Function-like wrapper for the bodyful definition.
@@ -39,7 +48,7 @@ typedef struct loom_refine_boundaries_function_t {
   // Function body region.
   loom_region_t* body;
 
-  // Declared exit operation kind for direct blocks in |body|.
+  // Declared callable return terminator kind.
   loom_op_kind_t body_exit_kind;
 
   // Canonical logical argument ids from the body entry block.
@@ -70,6 +79,12 @@ typedef struct loom_refine_boundaries_function_t {
   // the current round. Recursive calls cannot consume a partial summary.
   bool has_return_facts;
 
+  // Whether the body's results depend only on SSA inputs and immutable bytes.
+  loom_boundary_read_stability_t read_stability;
+
+  // Number of read-only call sites with invariant callees in this function.
+  uint32_t invariant_read_call_count;
+
   // Joined return facts for each result slot in the current round. Extension
   // IDs are owned by the next boundary fact table for that round.
   loom_value_facts_t* return_facts;
@@ -84,6 +99,15 @@ typedef struct loom_refine_boundaries_function_t {
   // sentinel.
   int32_t* return_forward_result_indices;
 } loom_refine_boundaries_function_t;
+
+// Return summaries and signature edits cover the same set of terminators.
+static inline bool loom_refine_boundaries_is_return(
+    const loom_module_t* module,
+    const loom_refine_boundaries_function_t* function, const loom_op_t* op) {
+  return op->kind == function->body_exit_kind &&
+         loom_func_like_is_return_region(module, function->body,
+                                         op->parent_block->parent_region);
+}
 
 // Per-iteration graph and return summaries for direct-call refinement. The
 // graph borrows the module and its signature identities; signature mutations

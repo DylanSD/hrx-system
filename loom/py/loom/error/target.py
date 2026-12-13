@@ -1677,6 +1677,49 @@ ERR_TARGET_097 = ErrorDef(
     ),
 )
 
+ERR_TARGET_098 = ErrorDef(
+    domain=ErrorDomain.TARGET,
+    code=98,
+    severity=Severity.ERROR,
+    summary="Vector type does not match a bounded target rule.",
+    message=(
+        "target '{target_key}' export '{export_name}' config '{config_key}' "
+        "rejected '{op_name}' field '{field_name}' in '@{function_name}': "
+        "received {actual_type}. The candidate rule requires {expected_type} "
+        "with {extent} in [{minimum}, {maximum}]"
+    ),
+    params=(
+        *_TARGET_CONTEXT_PARAMS,
+        ErrorParam("field_name", ParamKind.STRING),
+        ErrorParam("actual_type", ParamKind.TYPE),
+        ErrorParam("expected_type", ParamKind.STRING),
+        ErrorParam("extent", ParamKind.STRING),
+        ErrorParam("minimum", ParamKind.U64),
+        ErrorParam("maximum", ParamKind.U64),
+    ),
+)
+
+# ERR_TARGET_099: Callable target requirement is unsupported.
+ERR_TARGET_099 = ErrorDef(
+    domain=ErrorDomain.TARGET,
+    code=99,
+    severity=Severity.ERROR,
+    summary="Callable target requirement is unsupported.",
+    message=(
+        "callable '@{function_name}' requires target condition "
+        "'{condition_name}', but target '{target_name}' does not satisfy it"
+    ),
+    params=(
+        ErrorParam("function_name", ParamKind.STRING),
+        ErrorParam("condition_name", ParamKind.STRING),
+        ErrorParam("target_name", ParamKind.STRING),
+    ),
+    fix_hint=(
+        "Use a requirement satisfied by the effective target or choose an "
+        "execution-root target that can select the required mode."
+    ),
+)
+
 ALL_TARGET_ERRORS = (
     ERR_TARGET_001,
     ERR_TARGET_002,
@@ -1758,4 +1801,6 @@ ALL_TARGET_ERRORS = (
     ERR_TARGET_095,
     ERR_TARGET_096,
     ERR_TARGET_097,
+    ERR_TARGET_098,
+    ERR_TARGET_099,
 )

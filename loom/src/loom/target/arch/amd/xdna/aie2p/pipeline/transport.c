@@ -6,6 +6,7 @@
 
 #include "loom/analysis/storage_geometry.h"
 #include "loom/ops/channel/ops.h"
+#include "loom/target/arch/amd/xdna/aie2p/array/plan.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/channel_state.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/connectivity.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/credits.h"
@@ -72,30 +73,6 @@ static bool loom_aie2p_native_descriptor(
       context->family, &geometry, dma, bytes, records, kind, words, reason);
 }
 
-bool loom_aie2p_native_select_ingress_descriptor(
-    const loom_aie2p_native_context_t* context,
-    const loom_pipeline_worker_t* source,
-    const loom_movement_request_t* request, uint32_t byte_stride,
-    uint32_t repetitions, uint32_t period, loom_aie2p_native_worker_t* worker) {
-  const loom_xdna_dma_facts_t* dma =
-      &context
-           ->tiles[loom_xdna_array_physical_tile_index(
-               context->family,
-               (loom_xdna_tile_coordinate_t){worker->tile->coordinate.column,
-                                             0})]
-           .facts->dma;
-  loom_storage_geometry_t record;
-  if (!loom_storage_geometry_query(&source->facts.context, context->code.module,
-                                   request->source.type, &record)) {
-    return false;
-  }
-  const uint32_t record_bytes = (uint32_t)request->transferred_byte_count;
-  return loom_aie2p_native_encode_ingress(
-      context->family, &record, dma, record_bytes, byte_stride, repetitions,
-      period, worker->repetition.shim_words,
-      &worker->repetition.shim_repetitions);
-}
-
 // Labels appended edges, including reused prefixes retained by packet routes.
 // Distinct packet classes share one physical source tree and carry their own
 // filter identity along its complete path.
@@ -145,14 +122,9 @@ bool loom_aie2p_native_packet_route(loom_aie2p_native_context_t* context,
                                     loom_xdna_tile_coordinate_t destination,
                                     loom_xdna_stream_port_t destination_port,
                                     uint8_t packet,
-                                    loom_aie2p_array_route_sharing_t* sharing) {
-  context->control_connections[context->control_connection_count++] =
-      (loom_aie2p_native_control_connection_t){
-          .source = {source, source_port, 0},
-          .destination = {destination, destination_port, 0},
-          .packet = packet};
+                                    loom_xdna_array_route_sharing_t* sharing) {
   const iree_host_size_t first = context->routing.route_count;
-  const uint32_t index = (*next_source)++;
+  const uint32_t index = *next_source;
   const iree_host_size_t tile =
       loom_xdna_array_physical_tile_index(context->family, source);
   const uint32_t source_index =
@@ -166,9 +138,27 @@ bool loom_aie2p_native_packet_route(loom_aie2p_native_context_t* context,
                     2 +
                 (destination_port == LOOM_XDNA_STREAM_PORT_TILE_CONTROL)
           : UINT32_MAX;
-  if (!control->tree.root_index) {
+  const bool routed =
+      sharing ? loom_xdna_array_route_control(
+                    &context->routing, index, &control->tree, source,
+                    source_port, 0, destination, sharing)
+              : loom_xdna_array_route_stream(
+                    &context->routing, index, &control->tree, source,
+                    source_port, 0, destination, destination_port, 0, true);
+  if (!routed) {
+    return false;
+  }
+  ++*next_source;
+  context->control_connections[context->control_connection_count++] =
+      (loom_aie2p_native_control_connection_t){
+          .source = {source, source_port, 0},
+          .destination = {destination, destination_port, 0},
+          .packet = packet};
+  if (!control->packet_mask) {
     control->destination = destination_index;
-  } else if (control->destination != destination_index) {
+  }
+  if (control->destination != destination_index || (sharing && sharing->used)) {
+    // A merged source needs packet filtering even for a single endpoint.
     control->destination = UINT32_MAX;
   }
   if (destination_index != UINT32_MAX) {
@@ -178,21 +168,6 @@ bool loom_aie2p_native_packet_route(loom_aie2p_native_context_t* context,
     } else if (*owner != source_index) {
       *owner = UINT32_MAX - 1;
     }
-  }
-  const bool routed =
-      sharing ? loom_aie2p_array_route_control(
-                    &context->routing, index, &control->tree, source,
-                    source_port, 0, destination, sharing)
-              : loom_aie2p_array_route_stream(
-                    &context->routing, index, &control->tree, source,
-                    source_port, 0, destination, destination_port, 0, true);
-  if (!routed) {
-    return false;
-  }
-  if (sharing && sharing->used) {
-    // Shared carriers merge independently addressed packets, so even a single
-    // endpoint needs filtering. Retain that exclusion for the source tree.
-    control->destination = UINT32_MAX;
   }
   loom_aie2p_native_route_label(
       context, first, packet,
@@ -221,10 +196,22 @@ bool loom_aie2p_native_packet_route(loom_aie2p_native_context_t* context,
   return true;
 }
 
+// An admitted register path and its extensions stay within one delivery's
+// packet/terminal identity. The ordinary granted payload keeps its own domain.
+typedef struct loom_aie2p_native_command_suffix_t {
+  // First edge in the longest admitted route before another core joins it.
+  iree_host_size_t first;
+  // Edge count of that complete register route, including the final port.
+  iree_host_size_t count;
+  // Command-only domain after the first join, or zero while gathering edges.
+  iree_host_size_t domain;
+} loom_aie2p_native_command_suffix_t;
+
 // Shared paths retain a terminal identity across independent core sources.
 // Control selection admits at most four terminal classes per core; complete
-// switch admission owns the physical filter and arbiter budgets.
-static bool loom_aie2p_native_select_packet_route(
+// switch admission owns the physical filter and arbiter budgets. An unavailable
+// route leaves the caller's packet slot at UINT8_MAX.
+static iree_status_t loom_aie2p_native_select_packet_route(
     loom_aie2p_native_context_t* context, iree_host_size_t worker_index,
     const loom_aie2p_native_tile_t* tile, loom_xdna_stream_port_t port,
     loom_aie2p_native_control_path_t* commands, uint32_t* next_source,
@@ -233,7 +220,7 @@ static bool loom_aie2p_native_select_packet_route(
       &context->workers[context->execution
                             .workers[context->core_engines[worker_index]]];
   if (owner->control_packet_count == 4) {
-    return false;
+    return iree_ok_status();
   }
   loom_aie2p_native_delivery_t* delivery =
       commands ? NULL
@@ -249,14 +236,41 @@ static bool loom_aie2p_native_select_packet_route(
   const uint8_t packet = loom_aie2p_native_delivery_packet(
       delivery, owner->packet_mask | packet_scope->packets, tile, port, 0,
       canonical ? *canonical : UINT8_MAX);
-  if (packet == UINT8_MAX ||
-      !loom_aie2p_native_packet_route(
-          context, next_source, context->workers[worker_index].tile->coordinate,
-          LOOM_XDNA_STREAM_PORT_CORE, tile->coordinate, port, packet,
-          commands   ? &commands->sharing
-          : delivery ? &delivery->sharing
-                     : NULL)) {
-    return false;
+  if (packet == UINT8_MAX) {
+    return iree_ok_status();
+  }
+  const loom_xdna_tile_coordinate_t source =
+      context->workers[worker_index].tile->coordinate;
+  const iree_host_size_t first = context->routing.route_count;
+  loom_aie2p_native_command_suffix_t* suffix =
+      delivery ? delivery->packets[packet].command : NULL;
+  if (!loom_aie2p_native_packet_route(context, next_source, source,
+                                      LOOM_XDNA_STREAM_PORT_CORE,
+                                      tile->coordinate, port, packet,
+                                      commands   ? &commands->sharing
+                                      : delivery ? &delivery->sharing
+                                                 : NULL)) {
+    if (!suffix) {
+      return iree_ok_status();
+    }
+    // The payload grant covers its own lanes. A command may have reached
+    // those lanes through a private approach. Only the same packet and
+    // complete terminal can follow that approach to the already framed wire.
+    loom_xdna_array_route_sharing_t repeat = {
+        .domain = suffix->domain,
+        .carrier = LOOM_XDNA_ARRAY_ROUTE_CARRIER_HARDWARE_COMMAND,
+        .destination = tile->coordinate};
+    if (!repeat.domain) {
+      IREE_RETURN_IF_ERROR(loom_xdna_array_route_sharing_initialize(
+          &context->routing, suffix->first, suffix->count, tile->coordinate,
+          LOOM_XDNA_ARRAY_ROUTE_CARRIER_HARDWARE_COMMAND, &repeat));
+      suffix->domain = repeat.domain;
+    }
+    if (!loom_aie2p_native_packet_route(
+            context, next_source, source, LOOM_XDNA_STREAM_PORT_CORE,
+            tile->coordinate, port, packet, &repeat)) {
+      return iree_ok_status();
+    }
   }
   owner->packet_mask |= UINT32_C(1) << packet;
   packet_scope->packets |= UINT32_C(1) << packet;
@@ -268,10 +282,21 @@ static bool loom_aie2p_native_select_packet_route(
   }
   if (delivery && delivery->sharing.used) {
     owner->packet_mask |= UINT32_C(1) << LOOM_AIE2P_NATIVE_DELIVERY_PACKET_ID;
+    const iree_host_size_t count = context->routing.route_count - first;
+    if (!suffix) {
+      IREE_RETURN_IF_ERROR(iree_arena_allocate(
+          context->pass->arena, sizeof(*suffix), (void**)&suffix));
+      *suffix =
+          (loom_aie2p_native_command_suffix_t){.first = first, .count = count};
+      delivery->packets[packet].command = suffix;
+    } else if (!suffix->domain && count > suffix->count) {
+      suffix->first = first;
+      suffix->count = count;
+    }
   }
   ++owner->control_packet_count;
   *out_packet = packet;
-  return true;
+  return iree_ok_status();
 }
 
 iree_status_t loom_aie2p_native_select_control_route(
@@ -306,18 +331,19 @@ iree_status_t loom_aie2p_native_select_control_route(
           &context->control_paths[source.column];
       if (path->count) {
         if (!path->sharing.domain) {
-          IREE_RETURN_IF_ERROR(loom_aie2p_array_route_sharing_initialize(
+          IREE_RETURN_IF_ERROR(loom_xdna_array_route_sharing_initialize(
               &context->routing, path->first, path->count,
               (loom_xdna_tile_coordinate_t){source.column, memory_row},
-              LOOM_AIE2P_ARRAY_ROUTE_CARRIER_HARDWARE_COMMAND, &path->sharing));
+              LOOM_XDNA_ARRAY_ROUTE_CARRIER_HARDWARE_COMMAND, &path->sharing));
         }
         path->packets |= context->control_sources[path->source].packet_mask;
         commands = path;
       }
     }
-    if (!loom_aie2p_native_select_packet_route(
-            context, worker_index, tile, LOOM_XDNA_STREAM_PORT_TILE_CONTROL,
-            commands, next_source, &owner->control_packets[index])) {
+    IREE_RETURN_IF_ERROR(loom_aie2p_native_select_packet_route(
+        context, worker_index, tile, LOOM_XDNA_STREAM_PORT_TILE_CONTROL,
+        commands, next_source, &owner->control_packets[index]));
+    if (owner->control_packets[index] == UINT8_MAX) {
       return loom_aie2p_native_reject(
           context, realization->workers[worker_index].source->declaration,
           IREE_SV("available worker control-packet routes"));
@@ -529,7 +555,7 @@ static iree_status_t loom_aie2p_native_select_transfer_path(
   loom_aie2p_native_tile_t* local_tile = path->local;
   loom_aie2p_native_tile_t* shim = path->shim;
   const bool configuration =
-      worker->execution == LOOM_AIE2P_NATIVE_EXECUTION_CONFIGURATION;
+      worker->execution != LOOM_AIE2P_NATIVE_EXECUTION_CORE;
   // A borrowed payload lane fixes SRAM passthrough to the shim. Reserve
   // that constrained control continuation before the external DMA path,
   // whose SRAM source can select any remaining southbound lane.
@@ -880,13 +906,17 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
         selected->local_words[layout->lock_word] |=
             loom_xdna_register_field_encode(
                 layout->locks.acquire_id,
-                layout->local_lock_base + local_channel->free_lock) |
+                layout->local_lock_base + (ingress
+                                               ? local_channel->free_lock
+                                               : local_channel->ready_lock)) |
             loom_xdna_register_field_encode(layout->locks.acquire_value,
                                             -credits) |
             loom_xdna_register_field_encode(layout->locks.acquire_enable, 1) |
             loom_xdna_register_field_encode(
                 layout->locks.release_id,
-                layout->local_lock_base + local_channel->ready_lock) |
+                layout->local_lock_base + (ingress
+                                               ? local_channel->ready_lock
+                                               : local_channel->free_lock)) |
             loom_xdna_register_field_encode(layout->locks.release_value,
                                             credits);
       }
@@ -1196,7 +1226,7 @@ iree_status_t loom_aie2p_native_select_transfers(
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       arena, source_count, sizeof(*context->control_connections),
       (void**)&context->control_connections));
-  IREE_RETURN_IF_ERROR(loom_aie2p_array_route_builder_initialize(
+  IREE_RETURN_IF_ERROR(loom_xdna_array_route_builder_initialize(
       context->family, route_capacity, arena, &context->routing));
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(arena, route_capacity,
                                                  sizeof(*context->routes),

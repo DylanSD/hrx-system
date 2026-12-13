@@ -9,21 +9,28 @@
 #include "loom/target/arch/amd/xdna/array_facts_tables.inl"
 
 const loom_xdna_array_family_t* loom_xdna_npu2_array_family(void) {
-  return &kLoomXdnaNpu2ArrayFamily;
+  return &loom_xdna_npu2_partitions[IREE_ARRAYSIZE(loom_xdna_npu2_partitions) -
+                                    1];
+}
+
+uint64_t loom_xdna_array_tile_address_extent(
+    const loom_xdna_array_family_t* family, uint16_t column_count,
+    uint32_t address) {
+  const uint32_t column_offset =
+      address & ((UINT32_C(1) << family->column_shift) - 1);
+  const uint32_t row = column_offset >> family->row_shift;
+  if ((address >> family->column_shift) >= column_count ||
+      row >= family->address_row_count) {
+    return 0;
+  }
+  const uint64_t end_row = family->last_address_rows[row] + 1u;
+  return (end_row << family->row_shift) - column_offset;
 }
 
 const loom_xdna_tile_facts_t* loom_xdna_array_tile_facts(
     const loom_xdna_array_family_t* family,
     loom_xdna_tile_coordinate_t coordinate) {
-  for (uint8_t i = 0; i < family->tile_count; ++i) {
-    const loom_xdna_tile_facts_t* facts = &family->tiles[i];
-    if (coordinate.row >= facts->first_row &&
-        coordinate.row < facts->first_row + facts->row_count) {
-      return facts;
-    }
-  }
-  IREE_ASSERT_UNREACHABLE("generated tile rows cover admitted coordinates");
-  return NULL;
+  return &family->tiles[family->rows[coordinate.row].tile_index];
 }
 
 const loom_xdna_tile_facts_t* loom_xdna_array_tile_kind_facts(
@@ -36,6 +43,20 @@ const loom_xdna_tile_facts_t* loom_xdna_array_tile_kind_facts(
   }
   IREE_ASSERT_UNREACHABLE("generated tile kinds cover target planning");
   return NULL;
+}
+
+loom_xdna_tile_resource_totals_t loom_xdna_array_resource_totals(
+    const loom_xdna_array_family_t* family, loom_xdna_tile_kind_t tile_kind) {
+  const loom_xdna_tile_facts_t* tile =
+      loom_xdna_array_tile_kind_facts(family, tile_kind);
+  const uint32_t count = (uint32_t)family->column_count * tile->row_count;
+  return (loom_xdna_tile_resource_totals_t){
+      .physical_tile_count = count,
+      .lock_count = count * tile->lock_count,
+      .dma_channel_counts = {count * tile->dma.channel_counts[0],
+                             count * tile->dma.channel_counts[1]},
+      .dma_buffer_descriptor_count = count * tile->dma.buffer_descriptor_count,
+  };
 }
 
 const loom_xdna_stream_port_range_t* loom_xdna_array_stream_port_range(

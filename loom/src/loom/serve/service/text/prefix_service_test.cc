@@ -129,13 +129,64 @@ TEST_F(PrefixServiceTest, SpareEndpointRetainsSharedAndLateFrontiers) {
                  long_branch, 2, 12);
 }
 
+TEST_F(PrefixServiceTest,
+       FullCacheAdvancesLateFrontierWithoutDroppingEarlierBranch) {
+  Start(4);
+  const std::string initial = "abxabbxaxabbax";
+  ExpectResponse(Read(Send(Request(Message("user", initial), 2))), initial, 2,
+                 0);
+
+  // The first request fills both records with four- and twelve-token
+  // checkpoints. A later continuation advances the twelve-token checkpoint
+  // while the four-token checkpoint remains available to an earlier fork.
+  const std::string extended = initial + "bbxabbax";
+  ExpectResponse(Read(Send(Request(Message("user", extended), 2))), extended, 2,
+                 12);
+  const std::string early_branch = "abxaxbb";
+  ExpectResponse(Read(Send(Request(Message("user", early_branch), 2))),
+                 early_branch, 2, 4);
+  const std::string retry = extended.substr(0, 20) + "bxa";
+  ExpectResponse(Read(Send(Request(Message("user", retry), 2))), retry, 2, 20);
+}
+
+TEST_F(PrefixServiceTest, FullCacheFollowsBranchFromRestoredSharedRoot) {
+  Start(4);
+  const std::string initial = "abxabbxaxabbax";
+  ExpectResponse(Read(Send(Request(Message("user", initial), 2))), initial, 2,
+                 0);
+
+  // Each sibling restores the shared four-token root. Its late frontier
+  // replaces the prior leaf, while the root remains available to the next
+  // branch. Consecutive branches diverge immediately after the root.
+  for (size_t ordinal = 0; ordinal < 12; ++ordinal) {
+    std::string sibling = "abxa";
+    sibling.push_back("xba"[ordinal % 3]);
+    size_t value = ordinal;
+    for (size_t position = 0; position < 9; ++position) {
+      sibling.push_back("abx"[value % 3]);
+      value /= 3;
+    }
+    ExpectResponse(Read(Send(Request(Message("user", sibling), 2))), sibling, 2,
+                   4);
+    ExpectResponse(Read(Send(Request(Message("user", sibling), 2))), sibling, 2,
+                   12);
+  }
+  const std::string short_branch = "abxaxbb";
+  ExpectResponse(Read(Send(Request(Message("user", short_branch), 2))),
+                 short_branch, 2, 4);
+  ExpectResponse(Read(Send(Request(Message("user", initial), 2))), initial, 2,
+                 4);
+}
+
 TEST_F(PrefixServiceTest, DescendantsDoNotEvictCoveredBranches) {
   Start(4);
+  // Each cold request advances the frontier it created without evicting the
+  // other branch's late endpoint.
   const std::pair<std::string, size_t> cases[] = {
       {"abxabbxaxabbax", 0},
       {"baxaxabbxabbax", 0},
       {"abxabbxaxabbxx", 12},
-      {"baxaxabbxabbxx", 4},
+      {"baxaxabbxabbxx", 12},
   };
   for (const auto& [prompt, cached] : cases) {
     ExpectResponse(Read(Send(Request(Message("user", prompt), 2))), prompt, 2,
@@ -143,12 +194,15 @@ TEST_F(PrefixServiceTest, DescendantsDoNotEvictCoveredBranches) {
   }
 }
 
-TEST_F(SinglePrefixServiceTest, KeepsSharedAncestorWithoutSpareCapacity) {
+TEST_F(SinglePrefixServiceTest, AdvancesUnsharedFrontierWithoutSpareCapacity) {
   Start(4);
+  // The cold request owns the only endpoint until it is reused, so its useful
+  // late frontier can replace its earlier capture. An earlier divergence no
+  // longer matches once that unshared frontier advances.
   const std::pair<std::string, size_t> cases[] = {
       {"abxabbxaxabbax", 0},
-      {"abxabbxaxabbxx", 4},
-      {"abxaxbb", 4},
+      {"abxabbxaxabbxx", 12},
+      {"abxaxbb", 0},
   };
   for (const auto& [prompt, cached] : cases) {
     ExpectResponse(Read(Send(Request(Message("user", prompt), 2))), prompt, 2,
@@ -207,7 +261,7 @@ TEST_P(PrefixCaptureRetirementTest,
   const auto interface = loom_serve_text_service_interface(service);
   Observe(interface);
   const int client = Send(Request(Message("user", "abxabbxaxa"), 12));
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   ASSERT_NO_FATAL_FAILURE(Accept(client, interface, &connection));
   const auto capture_accepted = [&] {
     return std::string(interface.snapshot(interface.runtime.self).phase) ==

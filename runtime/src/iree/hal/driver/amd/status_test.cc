@@ -61,6 +61,17 @@ TEST(AmdfStatusTest, MapsErrnoCodes) {
   EXPECT_EQ(status.code(), StatusCode::kPermissionDenied);
 }
 
+TEST(AmdfStatusTest, MapsD3dkmtExecutionFailure) {
+  Status status(iree_hal_amd_status_from_amdf_status(
+      __FILE__, __LINE__,
+      amdf_make_status(AMDF_STATUS_DOMAIN_D3DKMT_DEVICE_EXECUTION, UINT32_C(5)),
+      "kernel_queue_wait"));
+  EXPECT_EQ(status.code(), StatusCode::kDataLoss);
+  EXPECT_THAT(status.ToString(), HasSubstr("[kernel_queue_wait]"));
+  EXPECT_THAT(status.ToString(),
+              HasSubstr("D3DKMT_DEVICE_EXECUTION status 0x00000005"));
+}
+
 TEST(AmdfStatusTest, PreservesRawDomainAndCodeInDiagnostics) {
   Status status(iree_hal_amd_status_from_amdf_status(
       __FILE__, __LINE__,
@@ -69,6 +80,89 @@ TEST(AmdfStatusTest, PreservesRawDomainAndCodeInDiagnostics) {
   EXPECT_EQ(status.code(), StatusCode::kUnknown);
   EXPECT_THAT(status.ToString(), HasSubstr("[kernel_queue_submit]"));
   EXPECT_THAT(status.ToString(), HasSubstr("FIRMWARE status 0x000000A5"));
+}
+
+TEST(AmdfStatusTest, PreservesFailureEventSource) {
+  int device_identity = 0;
+  iree_hal_device_event_source_t source =
+      iree_hal_device_event_source_default();
+  source.device = reinterpret_cast<iree_hal_device_t*>(&device_identity);
+  source.device_id = IREE_SV("rdna");
+  source.driver_id = IREE_SV("amd");
+  source.physical_device_ordinal = 2;
+  source.queue_ordinal = 7;
+  source.executable_id = 0x1234;
+  source.export_ordinal = 9;
+  struct ReportCapture {
+    // Expected borrowed device identity.
+    iree_hal_device_t* device;
+    // Number of synchronously observed reports.
+    uint32_t report_count;
+  } capture = {.device = source.device};
+  const iree_hal_device_event_sink_t sink = {
+      .fn =
+          [](void* user_data, const iree_hal_device_event_t* event) {
+            auto* capture = static_cast<ReportCapture*>(user_data);
+            ++capture->report_count;
+            EXPECT_EQ(event->type, IREE_HAL_DEVICE_EVENT_TYPE_DRIVER_FAILURE);
+            EXPECT_EQ(event->source.device, capture->device);
+            EXPECT_TRUE(iree_string_view_equal(event->source.device_id,
+                                               IREE_SV("rdna")));
+            EXPECT_TRUE(iree_string_view_equal(event->source.driver_id,
+                                               IREE_SV("amd")));
+            EXPECT_EQ(event->source.physical_device_ordinal, 2u);
+            EXPECT_EQ(event->source.queue_ordinal, 7u);
+            EXPECT_EQ(event->source.executable_id, 0x1234u);
+            EXPECT_EQ(event->source.export_ordinal, 9u);
+            EXPECT_EQ(event->implementation_payload.data_length, 0u);
+            const auto* payload =
+                reinterpret_cast<const iree_hal_device_driver_failure_event_t*>(
+                    event->payload.data);
+            EXPECT_EQ(payload->status_code, IREE_STATUS_DATA_LOSS);
+            EXPECT_EQ(
+                payload->backend_result_code,
+                amdf_make_status(AMDF_STATUS_DOMAIN_D3DKMT_DEVICE_EXECUTION,
+                                 UINT32_C(5)));
+            EXPECT_TRUE(iree_string_view_equal(payload->message,
+                                               IREE_SV("gpu.event_wait")));
+          },
+      .user_data = &capture,
+  };
+  iree_hal_amd_report_failure_with_source(
+      sink, &source,
+      amdf_make_status(AMDF_STATUS_DOMAIN_D3DKMT_DEVICE_EXECUTION, UINT32_C(5)),
+      "gpu.event_wait");
+  EXPECT_EQ(capture.report_count, 1u);
+}
+
+TEST(AmdfStatusTest, PreservesFailureImplementationPayload) {
+  struct ReportCapture {
+    // Expected native diagnostic payload value.
+    uint32_t expected_value;
+    // Number of synchronously observed reports.
+    uint32_t report_count;
+  } capture = {.expected_value = 0xA5A5u};
+  const iree_hal_device_event_sink_t sink = {
+      .fn =
+          [](void* user_data, const iree_hal_device_event_t* event) {
+            auto* capture = static_cast<ReportCapture*>(user_data);
+            ++capture->report_count;
+            ASSERT_EQ(event->implementation_payload.data_length,
+                      sizeof(capture->expected_value));
+            EXPECT_EQ(*reinterpret_cast<const uint32_t*>(
+                          event->implementation_payload.data),
+                      capture->expected_value);
+          },
+      .user_data = &capture,
+  };
+  const iree_hal_device_event_source_t source =
+      iree_hal_device_event_source_default();
+  iree_hal_amd_report_failure_event(
+      sink, &source, amdf_make_api_status(AMDF_STATUS_CODE_DEVICE_LOST),
+      IREE_SV("terminal observation"),
+      iree_make_const_byte_span(&capture.expected_value,
+                                sizeof(capture.expected_value)));
+  EXPECT_EQ(capture.report_count, 1u);
 }
 
 }  // namespace

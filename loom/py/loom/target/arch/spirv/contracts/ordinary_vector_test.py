@@ -33,6 +33,7 @@ from loom.target.arch.spirv.scalar_alu import (
     FLOAT_SCALAR_ALU_TYPES,
 )
 from loom.target.contracts import (
+    DescriptorEmitForm,
     DescriptorRule,
     GuardKind,
     SourceOpProject,
@@ -41,28 +42,6 @@ from loom.target.contracts import (
     ValueAliasRule,
     ValueRef,
 )
-
-
-def test_every_owned_source_operation_has_a_closed_shape_matrix() -> None:
-    case_counts = Counter(
-        contract_case.source_op.name
-        for contract_case in SPIRV_ORDINARY_VECTOR_CONTRACT_CASES
-    )
-    assert case_counts == {
-        vector.vector_splati.name: 35,
-        vector.vector_splatf.name: 20,
-        vector.vector_bitcast.name: 140,
-        vector.vector_splat.name: 32,
-        vector.vector_from_elements.name: 31,
-        vector.vector_extract.name: 61,
-        vector.vector_insert.name: 61,
-        vector.vector_shuffle.name: 30,
-        vector.vector_concat.name: 66,
-        vector.vector_interleave.name: 20,
-        vector.vector_deinterleave.name: 20,
-        scf.scf_select.name: 40,
-    }
-    assert len(SPIRV_ORDINARY_VECTOR_CONTRACT_CASES) == 556
 
 
 def test_aliases_cover_singletons_uniform_carriers_and_identity_bit_layouts() -> None:
@@ -81,35 +60,44 @@ def test_aliases_cover_singletons_uniform_carriers_and_identity_bit_layouts() ->
     assert len(alias_cases) == 37
 
 
-def test_fp8_structural_aliases_use_singleton_byte_carriers() -> None:
-    fp8_types = {"f8E4M3", "f8E5M2"}
-    covered_operations = set()
-    for case in SPIRV_ORDINARY_VECTOR_CONTRACT_CASES:
-        patterns = tuple(
-            guard.type_pattern
-            for guard in case.guards
-            if guard.kind is GuardKind.VALUE_TYPE
-        )
-        fp8_patterns = tuple(
-            pattern for pattern in patterns if fp8_types.intersection(pattern.elements)
-        )
-        if not fp8_patterns:
-            continue
-        assert all(fp8_types.issubset(pattern.elements) for pattern in fp8_patterns)
-        assert all(pattern.lanes in (None, 1) for pattern in fp8_patterns)
-        covered_operations.add(case.source_op)
-        if isinstance(case, DescriptorRule):
-            assert case.source_op is scf.scf_select
-            assert case.descriptor.key == "spirv.op_select.i8"
-        else:
-            assert isinstance(case, ValueAliasRule)
-    assert covered_operations == {
-        vector.vector_splat,
-        vector.vector_from_elements,
-        vector.vector_extract,
-        vector.vector_insert,
-        scf.scf_select,
-    }
+def _structural_elements(component) -> tuple[str, ...]:
+    # Byte and word registers can also move logical narrow components.
+    return component.source_types + {
+        "i8": ("f8E4M3", "f8E5M2"),
+        "i32": ("i8", "i16", "f8E4M3", "f8E5M2", "f16", "bf16"),
+    }.get(component.suffix, ())
+
+
+def test_narrow_vectors_prefer_native_components_before_word_payloads() -> None:
+    for lanes in NATIVE_ORDINARY_VECTOR_LANE_COUNTS:
+        for element, carriers in (
+            ("bf16", ("bf16", "i32")),
+            ("f8E4M3", ("i8", "i32")),
+            ("f8E5M2", ("i8", "i32")),
+            ("f16", ("f16", "i32")),
+            ("i8", ("i8", "i32")),
+            ("i16", ("i16", "i32")),
+        ):
+            rules = [
+                rule
+                for rule in SPIRV_ORDINARY_VECTOR_CONTRACT_CASES
+                if rule.source_op is vector.vector_from_elements
+                and any(
+                    guard.kind is GuardKind.VALUE_TYPE
+                    and guard.field == "result"
+                    and guard.type_pattern.lanes == lanes
+                    and element in guard.type_pattern.elements
+                    for guard in rule.guards
+                )
+            ]
+            assert [r.descriptor.key for r in rules] == [
+                f"spirv.op_composite_construct.v{lanes}{carrier}"
+                for carrier in carriers
+            ]
+            for rule in rules:
+                assert bool(rule.descriptor.feature_mask_words) == any(
+                    g.kind is GuardKind.DESCRIPTOR_AVAILABLE for g in rule.guards
+                )
 
 
 def test_bit_layout_contract_covers_the_exact_generated_matrix() -> None:
@@ -319,13 +307,12 @@ def test_native_concat_rules_cover_every_component_and_binary_partition() -> Non
     )
     expected = {
         (
-            source_type,
+            _structural_elements(component_type),
             shape.left_lane_count,
             shape.right_lane_count,
             shape.result_lane_count,
         )
         for component_type in ORDINARY_VECTOR_COMPONENT_TYPES
-        for source_type in component_type.source_types
         for shape in ORDINARY_VECTOR_CONCAT_SHAPES
     }
     actual = {}
@@ -338,8 +325,8 @@ def test_native_concat_rules_cover_every_component_and_binary_partition() -> Non
         left = patterns[("inputs", 0)]
         right = patterns[("inputs", 1)]
         result = patterns[("result", 0)]
-        key = (left.element, left.lanes, right.lanes, result.lanes)
-        assert right.element == result.element == left.element
+        key = (left.elements, left.lanes, right.lanes, result.lanes)
+        assert right.elements == result.elements == left.elements
         assert key not in actual
         actual[key] = rule
         assert any(
@@ -416,10 +403,9 @@ def test_native_interleave_rules_preserve_every_component_and_lane_route() -> No
         assert patterns["odd"] == half
         assert half.elements == full.elements
         assert half.lanes * 2 == full.lanes
-        for source_type in full.elements:
-            key = (rule.source_op.name, source_type, full.lanes)
-            assert key not in actual
-            actual.add(key)
+        key = (rule.source_op.name, full.elements, full.lanes)
+        assert key not in actual
+        actual.add(key)
         assert any(
             guard.kind is GuardKind.I64_RANGE
             and guard.field == "axis"
@@ -471,10 +457,9 @@ def test_native_interleave_rules_preserve_every_component_and_lane_route() -> No
         )
 
     assert actual == {
-        (operation.name, source_type, lanes)
+        (operation.name, _structural_elements(component), lanes)
         for operation in (vector.vector_interleave, vector.vector_deinterleave)
         for component in ORDINARY_VECTOR_COMPONENT_TYPES
-        for source_type in component.source_types
         for lanes in (2, 4)
     }
 
@@ -521,7 +506,7 @@ def test_vector_scale_uses_same_type_scalar_origins_on_either_side() -> None:
             "scalar": ValueRef.uniform_element_origin_operand(broadcast),
         }
         assert emit.immediates == {
-            "allow_contraction": SourceOpProject.instance_flag("fastmath", "contract"),
+            "fastmath": SourceOpProject.instance_flags(mask=0x2E),
         }
         vector_guard = next(
             guard
@@ -541,14 +526,17 @@ def test_vector_scale_uses_same_type_scalar_origins_on_either_side() -> None:
     assert len(rules) == len(expected)
 
 
-def test_synthesized_results_preserve_exact_source_types() -> None:
+def test_synthesized_values_and_splat_constants_preserve_exact_types() -> None:
     actual_types: Counter[tuple[str, str, TypePattern]] = Counter()
     for contract_case in SPIRV_ORDINARY_VECTOR_CONTRACT_CASES:
         if not isinstance(contract_case, DescriptorRule):
             continue
         for emit in contract_case.emit:
             for descriptor_field, result in emit.results.items():
-                if result.kind != SourceValueKind.TEMPORARY:
+                if (
+                    result.kind != SourceValueKind.TEMPORARY
+                    and emit.form != DescriptorEmitForm.CONST
+                ):
                     continue
                 assert emit.result_types is not None
                 result_type = emit.result_types[descriptor_field]
@@ -574,6 +562,8 @@ def test_synthesized_results_preserve_exact_source_types() -> None:
             descriptor_keys = ("spirv.op_constant.offset64",)
         else:
             descriptor_keys = (f"spirv.op_constant.{component_type.suffix}",)
+        # Both the singleton result and the repeated wide splat use the
+        # same scalar type as the components of native vector constants.
         for descriptor_key in descriptor_keys:
             expected_types[
                 (
@@ -581,17 +571,16 @@ def test_synthesized_results_preserve_exact_source_types() -> None:
                     "dst",
                     TypePattern.scalar(component_type.source_types[0]),
                 )
-            ] += len(NATIVE_ORDINARY_VECTOR_LANE_COUNTS)
+            ] += len(NATIVE_ORDINARY_VECTOR_LANE_COUNTS) + 2
 
         concat_construct_key = f"spirv.op_composite_construct.v2{component_type.suffix}"
-        for source_type in component_type.source_types:
-            expected_types[
-                (
-                    concat_construct_key,
-                    "dst",
-                    TypePattern.vector(source_type, lanes=2),
-                )
-            ] += 4
+        expected_types[
+            (
+                concat_construct_key,
+                "dst",
+                TypePattern.vector(component_type.source_types[0], lanes=2),
+            )
+        ] += 4
 
     assert actual_types == expected_types
 
@@ -650,7 +639,7 @@ def test_shipping_float_arithmetic_covers_widths_lanes_and_capabilities() -> Non
         ]
         assert bool(availability_guards) == (pattern.element != "f32")
         assert rule.emit[0].immediates == {
-            "allow_contraction": SourceOpProject.instance_flag("fastmath", "contract"),
+            "fastmath": SourceOpProject.instance_flags(mask=0x2E),
         }
     assert len(rules) == 60
     assert actual == {
@@ -661,7 +650,7 @@ def test_shipping_float_arithmetic_covers_widths_lanes_and_capabilities() -> Non
     }
 
 
-def test_scalar_float_arithmetic_projects_contraction_control() -> None:
+def test_scalar_float_arithmetic_projects_fastmath() -> None:
     source_ops = {
         getattr(scalar_arithmetic, f"scalar_{operation.source_op_key}")
         for operation in FLOAT_BINARY_OPERATIONS
@@ -680,7 +669,7 @@ def test_scalar_float_arithmetic_projects_contraction_control() -> None:
         )
         actual.add((rule.source_op.name, pattern.element))
         assert rule.emit[0].immediates == {
-            "allow_contraction": SourceOpProject.instance_flag("fastmath", "contract"),
+            "fastmath": SourceOpProject.instance_flags(mask=0x2E),
         }
 
     assert len(rules) == 15

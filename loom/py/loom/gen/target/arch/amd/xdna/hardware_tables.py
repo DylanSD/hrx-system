@@ -25,8 +25,9 @@ from loom.target.arch.amd.xdna.array.model import (
     StreamDirection,
     StreamPort,
     TileKind,
+    dma_loopbacks,
     maximum_encoded_dma_transfer_length,
-    tile_resource_totals,
+    tile_address_rows,
     validate_array_family,
 )
 from loom.target.arch.amd.xdna.array.npu2 import (
@@ -93,7 +94,18 @@ def emit_array_facts() -> str:
     family = NPU2_ARRAY_FAMILY
     validate_array_family(family)
 
+    rows = tile_address_rows(family)
+    row_lines = []
+    sender_count = receiver_count = 0
+    for index, span in rows:
+        dma = family.tiles[index].dma
+        assert dma is not None
+        row_lines.append(f"    {{.tile_index = {index}, .first_address_row = {span.start}, .dma_channel_starts = {{{sender_count}, {receiver_count}}}}},")
+        sender_count += len(dma.memory_to_stream_channels)
+        receiver_count += len(dma.stream_to_memory_channels)
+    last_rows = [str(span.stop - 1) for _, span in rows for _ in span]
     window_lines: list[str] = []
+    channel_lines: list[str] = []
     tile_lines: list[str] = []
     for tile in family.tiles:
         window_start = len(window_lines)
@@ -112,13 +124,16 @@ def emit_array_facts() -> str:
             for window in tile.memory.load_windows
         )
         register_module_bits = " | ".join(f"LOOM_XDNA_REGISTER_MODULE_BIT({_REGISTER_MODULE_IDS[module]})" for module in tile.register_modules)
-        resource_totals = tile_resource_totals(family, tile)
         dma = tile.dma
         assert dma is not None
         maximum_encoded_transfer_length = maximum_encoded_dma_transfer_length(tile)
         dma_flags = (
             int(dma.supports_compression) | (int(dma.supports_padding) << 1) | (int(dma.supports_out_of_order) << 2) | (int(dma.supports_tokens) << 3) | (int(dma.supports_tlast_suppression) << 4)
         )
+        channel_starts = []
+        for channels, loopbacks in zip((dma.memory_to_stream_channels, dma.stream_to_memory_channels), dma_loopbacks(family, tile), strict=True):
+            channel_starts.append(f"kLoomXdnaNpu2DmaChannels + {len(channel_lines)}")
+            channel_lines.extend(f"    {{.loopbacks = UINT32_C(0x{mask:08x}), .stream_channel = {channel}}}," for channel, mask in zip(channels, loopbacks, strict=True))
         tile_lines.extend(
             [
                 "    {",
@@ -131,39 +146,32 @@ def emit_array_facts() -> str:
                 f"        .packet_arbiter_count = {tile.packet_arbiter_count},",
                 f"        .packet_master_select_count = {tile.packet_master_select_count},",
                 f"        .register_module_bits = {register_module_bits},",
-                "        .array_resources = {",
-                f"            .physical_tile_count = {resource_totals.physical_tile_count},",
-                f"            .lock_count = {resource_totals.lock_count},",
-                f"            .dma_channel_count_per_direction = {resource_totals.dma_channel_count_per_direction},",
-                f"            .dma_buffer_descriptor_count = {resource_totals.dma_buffer_descriptor_count},",
-                "        },",
                 "        .memory = {",
-                f"            .local_base = UINT32_C(0x{tile.memory.local_base:08x}),",
+                f"            .data_configuration_offset = UINT32_C(0x{tile.memory.data_configuration_offset:08x}),",
                 f"            .local_capacity = UINT32_C(0x{tile.memory.local_capacity:08x}),",
                 f"            .local_load_base = UINT32_C(0x{tile.memory.local_load_base:08x}),",
                 f"            .program_base = UINT32_C(0x{tile.memory.program_base:08x}),",
                 f"            .program_capacity = UINT32_C(0x{tile.memory.program_capacity:08x}),",
-                f"            .program_load_base = UINT32_C(0x{tile.memory.program_load_base:08x}),",
+                f"            .program_configuration_offset = UINT32_C(0x{tile.memory.program_configuration_offset:08x}),",
                 f"            .window_start = {window_start},",
                 f"            .window_count = {len(tile.memory.load_windows)},",
                 f"            .bank_count = {tile.memory.bank_count},",
+                f"            .vector_alignment = {tile.memory.vector_alignment},",
+                f"            .accumulator_alignment = {tile.memory.accumulator_alignment},",
                 "        },",
                 "        .dma = {",
                 f"            .address_maximum = UINT64_C(0x{dma.address_maximum:016x}),",
                 f"            .maximum_encoded_transfer_length = UINT32_C(0x{maximum_encoded_transfer_length:08x}),",
                 f"            .buffer_descriptor_count = {dma.buffer_descriptor_count},",
                 f"            .maximum_task_repeat_count = {dma.maximum_task_repeat_count},",
-                f"            .channel_count_per_direction = {dma.channel_count_per_direction},",
-                f"            .loopback_channel_count = {dma.loopback_channel_count},",
+                f"            .stream_port = {_STREAM_PORT_IDS[dma.stream_port]},",
+                f"            .channel_counts = {{{len(dma.memory_to_stream_channels)}, {len(dma.stream_to_memory_channels)}}},",
+                f"            .channels = {{{', '.join(channel_starts)}}},",
                 f"            .address_dimension_count = {dma.address_dimension_count},",
                 f"            .address_alignment = {dma.address_alignment},",
                 f"            .address_encoding_shift = {dma.address_encoding_shift},",
                 f"            .transfer_length_granularity = {dma.transfer_length_granularity},",
                 f"            .transfer_length_offset = {dma.transfer_length_offset},",
-                f"            .memory_to_stream_port_base = {dma.memory_to_stream_port_base},",
-                f"            .memory_to_stream_port_stride = {dma.memory_to_stream_port_stride},",
-                f"            .stream_to_memory_port_base = {dma.stream_to_memory_port_base},",
-                f"            .stream_to_memory_port_stride = {dma.stream_to_memory_port_stride},",
                 f"            .step_size_bits = {dma.step_size_bits},",
                 f"            .wrap_bits = {dma.wrap_bits},",
                 f"            .iteration_bits = {dma.iteration_bits},",
@@ -191,8 +199,20 @@ def emit_array_facts() -> str:
         )
     lines = [
         *_header(),
+        "static const loom_xdna_tile_row_t kLoomXdnaNpu2Rows[] = {",
+        *row_lines,
+        "};",
+        "",
+        "static const uint8_t kLoomXdnaNpu2LastAddressRows[] = {",
+        f"    {', '.join(last_rows)},",
+        "};",
+        "",
         "static const loom_xdna_address_window_t kLoomXdnaNpu2AddressWindows[] = {",
         *window_lines,
+        "};",
+        "",
+        "static const loom_xdna_dma_channel_t kLoomXdnaNpu2DmaChannels[] = {",
+        *channel_lines,
         "};",
         "",
         "static const loom_xdna_tile_facts_t kLoomXdnaNpu2TileFacts[] = {",
@@ -211,16 +231,21 @@ def emit_array_facts() -> str:
         *connection_lines,
         "};",
         "",
-        "static const loom_xdna_array_family_t kLoomXdnaNpu2ArrayFamily = {",
+        "const loom_xdna_array_family_t loom_xdna_npu2_partitions[] = {",
+    ]
+    partition_fields = [
         f'    .key = "{c_string_literal(family.key)}",',
         f"    .revision = {family.revision},",
         "    .architecture = LOOM_XDNA_ARCHITECTURE_AIE2P,",
-        f"    .column_count = {family.column_count},",
         f"    .row_count = {family.row_count},",
+        f"    .address_row_count = {len(last_rows)},",
+        f"    .dma_channels_per_column = {{{sender_count}, {receiver_count}}},",
         f"    .column_shift = {family.column_shift},",
         f"    .row_shift = {family.row_shift},",
         f"    .address_generation_granularity_bits = {family.address_generation_granularity_bits},",
         f"    .provenance_bits = UINT32_C(0x{int(family.provenance):08x}),",
+        "    .rows = kLoomXdnaNpu2Rows,",
+        "    .last_address_rows = kLoomXdnaNpu2LastAddressRows,",
         "    .address_windows = kLoomXdnaNpu2AddressWindows,",
         f"    .address_window_count = {len(window_lines)},",
         "    .tiles = kLoomXdnaNpu2TileFacts,",
@@ -233,9 +258,10 @@ def emit_array_facts() -> str:
         f'    .aie_rt_source_commit = "{AIE_RT_SOURCE_COMMIT}",',
         f'    .mlir_aie_source_commit = "{MLIR_AIE_SOURCE_COMMIT}",',
         f'    .register_database_version = "{REGISTER_DATABASE_VERSION}",',
-        "};",
-        "",
     ]
+    for columns in range(1, family.column_count + 1):
+        lines.extend(["  {", f"    .column_count = {columns},", *partition_fields, "  },"])
+    lines.extend(["};", ""])
     return "\n".join(lines)
 
 
@@ -362,7 +388,7 @@ def emit_device_profiles() -> str:
                 f"        .identity = UINT64_C(0x{profile.identity:016x}),",
                 f"        .firmware_abi_identity = UINT64_C(0x{firmware.identity:016x}),",
                 f"        .available_column_mask = UINT64_C(0x{profile.available_column_mask:016x}),",
-                "        .array_family_resolver = loom_xdna_npu2_array_family,",
+                f"        .array_family = &loom_xdna_npu2_partitions[{profile.array_family.column_count - 1}],",
                 f"        .revision = UINT32_C({profile.revision}),",
                 f"        .provenance_bits = UINT32_C(0x{int(profile.provenance):08x}),",
                 f"        .pci_vendor_id = UINT16_C(0x{profile.pci.vendor_id:04x}),",
@@ -400,23 +426,32 @@ def emit_aie2p_target_profiles() -> str:
         validate_device_profile(profile)
         if profile.array_family.architecture is not Architecture.AIE2P:
             continue
-        profile_lines.extend(
-            [
-                "    {",
-                "        .base = {",
-                "            .type = &loom_aie2p_target_profile_type,",
-                "            .target_bundle = &loom_aie2p_array_target_bundle,",
-                "        },",
-                "        .kind = LOOM_AIE2P_TARGET_KIND_ARRAY,",
-                f"        .device_profile = &loom_xdna_device_profiles[{index}],",
-                "    },",
-            ]
-        )
+        # Each device profile describes a contiguous array. Only the bare
+        # endpoint lets offline compilation infer the occupied columns.
+        family = profile.array_family
+        for columns in (0, *range(profile.minimum_partition_column_count, family.column_count + 1)):
+            key = f"{profile.key}:{columns}x{family.row_count}" if columns else profile.key
+            partition = f"&loom_xdna_npu2_partitions[{columns - 1}]" if columns else "NULL"
+            profile_lines.extend(
+                [
+                    "    {",
+                    "        .base = {",
+                    "            .type = &loom_aie2p_target_profile_type,",
+                    "            .target_bundle = &loom_aie2p_array_target_bundle,",
+                    "        },",
+                    "        .deployment = &(const loom_xdna_deployment_t){",
+                    f'            .key = IREE_SVL("{c_string_literal(key)}"),',
+                    f"            .device = &loom_xdna_device_profiles[{index}],",
+                    f"            .partition = {partition},",
+                    "        },",
+                    "    },",
+                ]
+            )
     if not profile_lines:
         raise ValueError("AIE2P target has no device profiles")
     lines = [
         *_header(),
-        "static const loom_aie2p_target_profile_t kLoomAie2pTargetProfiles[] = {",
+        "static const loom_xdna_target_profile_t kLoomAie2pTargetProfiles[] = {",
         *profile_lines,
         "};",
         "",

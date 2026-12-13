@@ -23,6 +23,7 @@
 #include "loom/import/cxx/source/error.h"
 #include "loom/import/cxx/source/locations.h"
 #include "loom/import/cxx/symbol/names.h"
+#include "loom/ir/context.h"
 #include "loom/ir/module.h"
 
 namespace loom::cxx_import {
@@ -40,6 +41,15 @@ const cxx::Attribute* operation_attribute(const cxx::AttributeMap* attributes) {
     }
   }
   return nullptr;
+}
+
+const loom_cxx_scalar_binding_t* find_scalar_binding(
+    const loom_context_t* context, const cxx::Attribute& attribute) {
+  loom_op_kind_t kind;
+  return loom_context_lookup_op_by_name(
+             context, view(attribute.arguments[0]->name()), &kind)
+             ? loom_cxx_scalar_binding_for_op(kind)
+             : nullptr;
 }
 
 std::span<const loom_value_id_t> flatten(
@@ -161,8 +171,7 @@ void Intrinsics::declaration(cxx::FunctionSymbol* function,
   }
   if (function->isTemplatePattern()) {
     TemplateBinding binding{selected, {}};
-    if (auto* scalar = loom_cxx_scalar_binding_find(
-            view(selected->arguments[0]->name()))) {
+    if (auto* scalar = find_scalar_binding(module_->context, *selected)) {
       binding.operation = resolve_scalar_operation(scalar, *selected, owner);
     } else if (auto arithmetic = VectorArithmeticIntrinsic::admit(
                    unit_, diagnostics_, *selected, owner)) {
@@ -311,8 +320,7 @@ Intrinsics::Binding Intrinsics::resolve(cxx::FunctionSymbol* function,
                                              function, attribute, owner)) {
     return *object;
   }
-  if (auto* scalar =
-          loom_cxx_scalar_binding_find(view(attribute.arguments[0]->name()))) {
+  if (auto* scalar = find_scalar_binding(module_->context, attribute)) {
     return resolve_scalar(resolve_scalar_operation(scalar, attribute, owner),
                           signature, owner);
   }
@@ -523,15 +531,18 @@ TemplateApplyIntrinsic::Family* Intrinsics::intern_template_family(
 
 Intrinsics::Binding* Intrinsics::bind_math(cxx::FunctionSymbol* function,
                                            cxx::AST* owner) {
-  const auto* scalar = math_binding(unit_, diagnostics_, function, owner);
-  if (!scalar) {
+  const auto* operation = math_binding(unit_, diagnostics_, function, owner);
+  if (!operation) {
     return nullptr;
   }
   const auto* signature = cxx::type_cast<cxx::FunctionType>(function->type());
   Binding binding =
-      std::string_view(scalar->name) == "scalar.frexpf"
-          ? Binding(ExponentIntrinsic::resolve(types_, signature, owner))
-          : Binding(resolve_scalar({scalar}, signature, owner));
+      operation->result_form == MathResultForm::Scalar
+          ? Binding(resolve_scalar(
+                {loom_cxx_scalar_binding_for_op(operation->scalar)}, signature,
+                owner))
+          : Binding(MathOutputIntrinsic::resolve(operation->result_form, types_,
+                                                 signature, owner));
   return &bindings_.try_emplace(function->canonical(), std::move(binding))
               .first->second;
 }
@@ -731,8 +742,9 @@ IntrinsicCallResult Intrinsics::call(const Binding& admitted,
   if (auto* conversion = std::get_if<NumericConversionIntrinsic>(binding)) {
     return {conversion->call(arguments, arena, scalars_, vectors_, owner)};
   }
-  if (auto* exponent = std::get_if<ExponentIntrinsic>(binding)) {
-    return {exponent->call(arguments, storage, owner, builder, location)};
+  if (auto* output = std::get_if<MathOutputIntrinsic>(binding)) {
+    return {
+        output->call(arguments, storage, math_flags, owner, builder, location)};
   }
   std::array<loom_value_id_t, 8> inline_values;
   std::vector<loom_value_id_t> overflow;

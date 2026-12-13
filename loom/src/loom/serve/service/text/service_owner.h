@@ -10,11 +10,13 @@
 #include "iree/base/internal/arena.h"
 #include "loom/runtime/execution/wait.h"
 #include "loom/runtime/host/readiness.h"
+#include "loom/runtime/telemetry/sample.h"
 #include "loom/serve/service/text/checkpoint_request.h"
 #include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/input_count.h"
 #include "loom/serve/service/text/pending_queue.h"
+#include "loom/serve/service/text/scheduling_quantum.h"
 #include "loom/serve/service/text/service.h"
 #include "loom/serve/service/text/service_capacity.h"
 #include "loom/service/execution_reconfiguration.h"
@@ -72,6 +74,13 @@ struct loom_serve_text_service_t {
   iree_host_size_t default_max_tokens;
   // Immutable model epoch geometry and execution choices.
   loom_serve_text_epoch_options_t scheduling;
+  // Owner-local policy and the immutable decision retained through completion.
+  struct {
+    // Deployment objective and bounded feedback state.
+    loom_serve_text_scheduling_quantum_t policy;
+    // Demand and selection for the currently submitted publication group.
+    loom_serve_text_scheduling_quantum_publication_t publication;
+  } scheduling_quantum;
   // Rotating admission priority, independent of row or request identity.
   iree_host_size_t cursor;
   // Irreversible admission seal after stop or a terminal service failure.
@@ -99,6 +108,8 @@ struct loom_serve_text_service_t {
   // preparation selects among idle rows and may overlap device epoch work on
   // active rows; the owner leaves all idle completions unchanged until release.
   loom_serve_text_cpu_work_t cpu_work;
+  // Owned request rejection published separately from terminal CPU failure.
+  iree_status_t cpu_rejection;
   // Retained cohort inputs and feedback through response CPU release.
   loom_serve_text_epoch_t epoch;
   // Independent known-input output bytes retained through response CPU release.
@@ -158,6 +169,10 @@ iree_status_t loom_serve_text_await_work(loom_serve_text_service_t* service,
 void loom_serve_text_schedule_cpu(loom_serve_text_service_t* service,
                                   loom_serve_text_cpu_work_t work,
                                   loom_runtime_cpu_work_fn_t run);
+
+// Samples published counters and retained operations on the serialized owner.
+iree_status_t loom_serve_text_sample(void* self,
+                                     loom_runtime_telemetry_sample_sink_t sink);
 
 // Publishes owner-only model/session facts to the heartbeat snapshot.
 void loom_serve_text_observe(loom_serve_text_service_t* service,

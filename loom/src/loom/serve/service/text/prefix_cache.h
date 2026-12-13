@@ -25,6 +25,8 @@ typedef struct loom_serve_text_prefix_node_t loom_serve_text_prefix_node_t;
 typedef struct loom_serve_text_prefix_entry_t {
   // Owned immutable endpoint; NULL denotes an available record.
   loom_serve_text_checkpoint_t* state;
+  // Nonzero identity of this slot's current endpoint lifetime.
+  uint64_t incarnation;
   // Owned token IDs that produced state, with no selected/unconsumed token.
   int32_t* tokens;
   // Consumed positions and number of IDs in tokens.
@@ -73,7 +75,7 @@ typedef struct loom_serve_text_prefix_cache_t {
   iree_host_size_t capacity;
   // Occupied records, including captures awaiting device readiness.
   iree_host_size_t count;
-  // Monotonic recency identity, independent of session/request identity.
+  // Last nonzero cache event identity, shared by incarnation and LRU recency.
   uint64_t serial;
   // batching/: radix tree of every admitted text prompt, one root per adapter
   // key. Branch nodes (two or more children) name shared-prefix capture
@@ -121,6 +123,28 @@ typedef struct loom_serve_text_prefix_cache_t {
   } stats;
 } loom_serve_text_prefix_cache_t;
 
+// Unowned endpoint identity retained by an active request. Cache records have
+// stable addresses, while incarnation prevents slot reuse from forming an ABA
+// match. The recency serial distinguishes an unchanged request-associated
+// frontier from one subsequently admitted by another request.
+typedef struct loom_serve_text_prefix_reference_t {
+  // Stable cache slot, or NULL when the request has no such endpoint.
+  const loom_serve_text_prefix_entry_t* entry;
+  // Slot incarnation observed when the reference was formed.
+  uint64_t incarnation;
+  // Admission/capture recency observed when the reference was formed.
+  uint64_t serial;
+} loom_serve_text_prefix_reference_t;
+
+// Prefix-cache provenance for one active request. These references own no
+// checkpoint and do not protect entries from ordinary eviction.
+typedef struct loom_serve_text_prefix_request_t {
+  // Exact endpoint restored when this request was admitted, if any.
+  loom_serve_text_prefix_reference_t restored;
+  // Most recent endpoint captured by this request, if still recognizable.
+  loom_serve_text_prefix_reference_t created;
+} loom_serve_text_prefix_request_t;
+
 // Allocates host records only. Native checkpoint capacity is reserved by the
 // model configuration. Partial initialization supports reset/deinitialize.
 iree_status_t loom_serve_text_prefix_cache_initialize(
@@ -146,24 +170,37 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
 void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
                                         loom_serve_text_prefix_entry_t* entry);
 
-// Captures a natural intermediate prefill frontier. A matching ancestor may
-// extend into an empty record once count reaches extension_start, unless that
-// ancestor already reaches it. The caller derives extension_start from the
-// prompt length and maximum scheduled prefill window. Descendants never evict
-// an entry; new branches use ordinary LRU. The whole-request media key prevents
-// a partial frontier from aliasing differently placed media. The row has
-// completed accepted work; its active completion reservation survives capture.
-// A new branch in a full table evicts its oldest unprotected entry. Capacity
-// denial is ordinary: a zero frontier means no submitted pin. Any frontier must
-// retire before lookup, eviction or further model mutation. Failure leaves
-// accepted native ownership with the outer model.
+// Captures unowned provenance after the selected entry's admission touch. The
+// fixed cache records outlive active requests; release and reuse are detected
+// by incarnation rather than prevented by a request-lifetime pin.
+void loom_serve_text_prefix_request_initialize(
+    const loom_serve_text_prefix_entry_t* restored_entry,
+    loom_serve_text_prefix_request_t* out_request);
+
+// Captures a natural intermediate prefill frontier after count reaches the
+// stable semantic capture_start. A matching ancestor may extend once count
+// reaches extension_start, unless that ancestor already reaches it. Both
+// thresholds are independent of the physical epoch that happened to retire.
+//
+// A full table may advance the exact unchanged frontier created or restored by
+// this request; a restored descendant also requires an earlier matching
+// checkpoint to remain. A sole restored root is preserved while its late
+// branch may replace the oldest unrelated endpoint. Protected, subsequently
+// shared, evicted, and reincarnated entries are never replaced based on token
+// count alone. The whole-request media key prevents a partial frontier from
+// aliasing differently placed media. The row has completed accepted work; its
+// active completion reservation survives capture. Capacity denial is ordinary:
+// a zero frontier means no submitted pin. Any frontier must retire before
+// lookup, eviction or further model mutation. Failure leaves accepted native
+// ownership with the outer model.
 // batching/: |force| captures this exact frontier (a requested shared-prefix
 // boundary) unless an entry with the same count and tokens already exists; it
 // may evict the oldest unprotected entry even when an ancestor exists.
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start,
+    iree_host_size_t capture_start, iree_host_size_t extension_start,
+    loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool force,
     bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier);
 

@@ -1979,20 +1979,6 @@ def test_subgroup_cluster_guards_share_inline_attribute_selectors() -> None:
         assert guard_payload_row(row) == []
 
 
-def test_guard_row_emits_index_list_range() -> None:
-    row = LowerGuard(
-        kind=GuardKind.INDEX_LIST_ELEMENTS_RANGE,
-        attr_index=1,
-        other_attr_index=3,
-        minimum_i64=0,
-        maximum_i64=7,
-    )
-    fields = guard_row({}, row, payload_ordinal=1)
-    assert ".selector.index_list.operand_index = 1" in fields
-    assert ".selector.index_list.attr_index = 3" in fields
-    assert guard_payload_row(row) == [".i64_range = {.minimum = INT64_C(0), .maximum = INT64_C(7)}"]
-
-
 def test_guard_row_emits_exact_operand_segment_payload() -> None:
     row = LowerGuard(
         kind=GuardKind.OPERAND_SEGMENT_EXACT_BITS,
@@ -2548,7 +2534,12 @@ def test_generate_lower_rule_set_emits_source_instance_flags_projection() -> Non
         (
             SourceOpProject.instance_flags(),
             "LOOM_LOW_LOWER_ATTR_COPY_SOURCE_OP_INSTANCE_FLAGS",
-            None,
+            255,
+        ),
+        (
+            SourceOpProject.instance_flags(mask=0x2E),
+            "LOOM_LOW_LOWER_ATTR_COPY_SOURCE_OP_INSTANCE_FLAGS",
+            46,
         ),
         (
             SourceOpProject.instance_flag("fastmath", "contract"),

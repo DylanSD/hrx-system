@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from enum import Enum, unique
 
 from loom.target.arch.spirv.features import feature_bits_value
-from loom.target.arch.spirv.scalar_alu import INTEGER_SCALAR_ALU_TYPE_PAIRS
+from loom.target.arch.spirv.scalar_alu import (
+    INTEGER_SCALAR_ALU_TYPE_PAIRS,
+    WORD_PAYLOAD_TYPES,
+)
 from loom.target.arch.spirv.scalar_constant import FLOAT_CONSTANT_TYPES
 
 
@@ -61,6 +64,15 @@ class OrdinaryVectorComponentType:
                 raise ValueError("boolean vector components are not numeric scalars")
         elif self.scalar_enum == "LOOM_SPIRV_SCALAR_TYPE_UNKNOWN":
             raise ValueError("numeric vector component requires a scalar type")
+
+    @property
+    def structural_source_types(self) -> tuple[str, ...]:
+        """Source element types whose bits this register can move or select."""
+        if self.suffix == "i32":
+            return (*self.source_types, *WORD_PAYLOAD_TYPES)
+        if self.suffix == "i8":
+            return (*self.source_types, "f8E4M3", "f8E5M2")
+        return self.source_types
 
     @property
     def feature_bits(self) -> int:
@@ -147,6 +159,13 @@ ORDINARY_VECTOR_COMPONENT_TYPES = (
         feature_atoms=("int64",),
     ),
     *_FLOAT_COMPONENTS,
+)
+
+# Native component types precede the software payload alternatives.
+STRUCTURAL_VECTOR_COMPONENT_TYPES = tuple(
+    sorted(
+        ORDINARY_VECTOR_COMPONENT_TYPES, key=lambda component: component.suffix == "i32"
+    )
 )
 
 NATIVE_ORDINARY_VECTOR_LANE_COUNTS = (2, 3, 4)

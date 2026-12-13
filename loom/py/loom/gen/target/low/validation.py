@@ -154,13 +154,13 @@ def _explicit_components_admit_placement(
     physical_register_views: Sequence[PhysicalRegisterView],
     early_clobber_results: frozenset[int],
 ) -> bool:
-    aggregate_domains: dict[tuple[str, int], set[str]] = {}
+    aggregate_domains: dict[tuple[str, int], set[tuple[str, ...]]] = {}
     for view in physical_register_views:
-        aggregate_domains.setdefault((view.reg_class, len(view.units)), set()).add(view.physical_register)
-    component_domains: list[tuple[str, ...]] = []
+        aggregate_domains.setdefault((view.reg_class, len(view.units)), set()).add(view.units)
+    component_domains: list[tuple[frozenset[int], ...]] = []
     component_phases: list[tuple[bool, bool]] = []
     for rows in component_rows:
-        domain: set[str] | None = None
+        domain: set[tuple[str, ...]] | None = None
         reads_pre = False
         writes_post = False
         for operand_index, operand, physical_classes in rows:
@@ -171,10 +171,14 @@ def _explicit_components_admit_placement(
                 raise ValueError(f"descriptor '{descriptor.key}' operand '{operand.field_name}' mixes linear and explicit physical register classes")
             if operand.address_map_kind is not OperandAddressMapKind.DIRECT:
                 raise ValueError(f"descriptor '{descriptor.key}' operand '{operand.field_name}' uses explicit physical registers with a non-direct address map")
-            operand_domain: set[str] = set()
+            operand_domain: set[tuple[str, ...]] = set()
             for register_class in explicit_classes:
+                candidates = register_class.physical_registers
                 if operand.unit_count == 1:
-                    operand_domain.update(register_class.physical_registers)
+                    operand_domain.update((name,) for name in candidates)
+                elif RegClassFlag.CONTIGUOUS_PHYSICAL_REGISTER_CANDIDATES in register_class.flags:
+                    alignment = 2 if RegClassFlag.EVEN_ALIGNED_TUPLES in register_class.flags else 1
+                    operand_domain.update(candidates[base : base + operand.unit_count] for base in range(0, len(candidates) - operand.unit_count + 1, alignment))
                 else:
                     operand_domain.update(aggregate_domains.get((register_class.name, operand.unit_count), ()))
             domain = operand_domain if domain is None else domain & operand_domain
@@ -188,7 +192,9 @@ def _explicit_components_admit_placement(
             continue
         if not domain:
             return False
-        component_domains.append(tuple(sorted(domain)))
+        # Ties require the same ordered registers. Interference only depends on
+        # their underlying atomic storage, including aliases in other classes.
+        component_domains.append(tuple(frozenset(unit for name in candidate for unit in physical_registers[name].atomic_units) for candidate in sorted(domain)))
         component_phases.append((reads_pre, writes_post))
 
     assigned_units: list[frozenset[int]] = []
@@ -198,8 +204,7 @@ def _explicit_components_admit_placement(
         if component_index == len(component_domains):
             return True
         reads_pre, writes_post = component_phases[component_index]
-        for physical_register_name in component_domains[component_index]:
-            atomic_units = frozenset(physical_registers[physical_register_name].atomic_units)
+        for atomic_units in component_domains[component_index]:
             if any(
                 atomic_units & existing_units and ((reads_pre and existing_reads_pre) or (writes_post and existing_writes_post))
                 for existing_units, (
@@ -1374,11 +1379,15 @@ def validate_immediate_flags(descriptor: Descriptor, immediate: Immediate) -> No
         ImmediateFlag.READ_ONLY_DATA,
         ImmediateFlag.DATA_SYMBOL,
     }
-    if data_flags.isdisjoint(immediate.flags):
+    if immediate.kind is not ImmediateKind.SYMBOL and data_flags.isdisjoint(immediate.flags):
         return
     description = f"descriptor '{descriptor.key}' immediate '{immediate.field_name}'"
     if data_flags.issubset(immediate.flags):
         raise ValueError(f"{description} cannot be both read-only data and a data symbol")
+    if immediate.kind is ImmediateKind.SYMBOL:
+        if ImmediateFlag.DEFAULT_VALUE in immediate.flags or ImmediateFlag.SYMBOLIC in immediate.flags:
+            raise ValueError(f"{description} requires an explicit symbol and cannot have a default or optional relocation")
+        return
     data_kind = "read-only data" if ImmediateFlag.READ_ONLY_DATA in immediate.flags else "a data symbol"
     if immediate.kind is not ImmediateKind.ORDINAL:
         raise ValueError(f"{description} marks {data_kind} on a non-ordinal")
@@ -1612,8 +1621,10 @@ def validate_descriptor_state_assignment(descriptor: Descriptor, register_classe
     if _register_class_allocatable_count(register_class) != 1:
         raise ValueError(f"{description} must name singleton architectural state")
     for operand in descriptor.operands:
-        if OperandFlag.STATE_READ in operand.flags:
-            raise ValueError(f"{description} cannot depend on architectural state")
+        # An SSA input identifies the exact source value for commoning.
+        # STATE_READ orders the transfer before the next write to its register.
+        if OperandFlag.STATE_READ in operand.flags and operand.role is not OperandRole.OPERAND:
+            raise ValueError(f"{description} cannot depend on implicit architectural state")
         if operand is not write and operand.role is not OperandRole.OPERAND:
             raise ValueError(f"{description} may only have explicit inputs and the assigned state result")
 

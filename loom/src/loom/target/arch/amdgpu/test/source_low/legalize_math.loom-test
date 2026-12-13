@@ -238,24 +238,26 @@ func.def target(@target) @scalar_softplus_exp2(%input: f32) -> (f32) {
 
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_softplus_exp2(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %26 = v_mov_b32 1065353216
-  %27 = v_mov_b32 1065353217
-  %28 = v_and_b32_lit %input, 2147483647
-  %29 = v_mul_f32_lit %28, 3216550459
-  %30 = v_exp_f32 %29
-  %31 = v_add_f32_src0_inline %30, "f32_1_0"
-  %32 = v_sub_f32 %31, %26
-  %33 = v_cmp_ge_f32 %31, %27
-  %34 = v_cndmask_b32_src0_lit %32, %33, 1065353216
-  %35 = v_rcp_f32 %34
-  %36 = v_mul_f32 %30, %35
-  %37 = v_log_f32 %31
-  %38 = v_mul_f32_lit %37, 1060205080
-  %39 = v_mul_f32 %38, %36
-  %40 = v_cndmask_b32 %30, %39, %33
-  %41 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
-  %42 = v_cndmask_b32_src0_inline %input, %41 {false_value = 0}
-  %result = v_add_f32 %42, %40
+  %32 = v_mov_b32 1065353216
+  %33 = v_mov_b32 1065353217
+  %34 = v_and_b32_lit %input, 2147483647
+  %35 = v_mul_f32_lit %34, 3216550459
+  %36 = v_exp_f32 %35
+  %37 = v_add_f32_src0_inline %36, "f32_1_0"
+  %38 = v_sub_f32 %37, %32
+  %39 = v_cmp_ge_f32 %37, %33
+  %40 = v_cndmask_b32_src0_lit %38, %39, 1065353216
+  %41 = v_rcp_f32 %40
+  %42 = v_mul_f32 %36, %41
+  %43 = v_max_i32_lit %37, 1065353216
+  %44 = v_min_i32_lit %43, 1073741824
+  %45 = v_log_f32 %44
+  %46 = v_mul_f32_lit %45, 1060205080
+  %47 = v_mul_f32 %46, %42
+  %48 = v_cndmask_b32 %36, %47, %39
+  %49 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
+  %50 = v_cndmask_b32_src0_inline %input, %49 {false_value = 0}
+  %result = v_add_f32 %50, %48
   return %result
 }
 
@@ -270,24 +272,26 @@ func.def target(@target) @scalar_softplus_exp2_fast(%input: f32) -> (f32) {
 
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_softplus_exp2_fast(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %26 = v_mov_b32 1065353216
-  %27 = v_mov_b32 1065353217
-  %28 = v_and_b32_lit %input, 2147483647
-  %29 = v_mul_f32_lit %28, 3216550459
-  %30 = v_exp_f32 %29
-  %31 = v_add_f32_src0_inline %30, "f32_1_0"
-  %32 = v_sub_f32 %31, %26
-  %33 = v_cmp_ge_f32 %31, %27
-  %34 = v_cndmask_b32_src0_lit %32, %33, 1065353216
-  %35 = v_rcp_f32 %34
-  %36 = v_mul_f32 %30, %35
-  %37 = v_log_f32 %31
-  %38 = v_mul_f32_lit %37, 1060205080
-  %39 = v_mul_f32 %38, %36
-  %40 = v_cndmask_b32 %30, %39, %33
-  %41 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
-  %42 = v_cndmask_b32_src0_inline %input, %41 {false_value = 0}
-  %result = v_add_f32 %42, %40
+  %32 = v_mov_b32 1065353216
+  %33 = v_mov_b32 1065353217
+  %34 = v_and_b32_lit %input, 2147483647
+  %35 = v_mul_f32_lit %34, 3216550459
+  %36 = v_exp_f32 %35
+  %37 = v_add_f32_src0_inline %36, "f32_1_0"
+  %38 = v_sub_f32 %37, %32
+  %39 = v_cmp_ge_f32 %37, %33
+  %40 = v_cndmask_b32_src0_lit %38, %39, 1065353216
+  %41 = v_rcp_f32 %40
+  %42 = v_mul_f32 %36, %41
+  %43 = v_max_i32_lit %37, 1065353216
+  %44 = v_min_i32_lit %43, 1073741824
+  %45 = v_log_f32 %44
+  %46 = v_mul_f32_lit %45, 1060205080
+  %47 = v_mul_f32 %46, %42
+  %48 = v_cndmask_b32 %36, %47, %39
+  %49 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
+  %50 = v_cndmask_b32_src0_inline %input, %49 {false_value = 0}
+  %result = v_add_f32 %50, %48
   return %result
 }
 
@@ -301,24 +305,27 @@ func.def target(@target) @vector_softplus_exp2(%input: vector<1xf32>) -> (vector
 }
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @vector_softplus_exp2(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %26 = v_mov_b32 1065353216
-  %27 = v_mov_b32 1065353217
-  %28 = v_and_b32_lit %input, 2147483647
-  %29 = v_mul_f32_lit %28, 3216550459
-  %30 = v_exp_f32 %29
-  %31 = v_add_f32_src0_inline %30, "f32_1_0"
-  %32 = v_sub_f32 %31, %26
-  %33 = v_cmp_ge_f32 %31, %27
-  %34 = v_cndmask_b32_src0_lit %32, %33, 1065353216
-  %35 = v_rcp_f32 %34
-  %36 = v_mul_f32 %30, %35
-  %37 = v_log_f32 %31
-  %38 = v_mul_f32_lit %37, 1060205080
-  %39 = v_mul_f32 %38, %36
-  %40 = v_cndmask_b32 %30, %39, %33
-  %41 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
-  %42 = v_cndmask_b32_src0_inline %input, %41 {false_value = 0}
-  %result = v_add_f32 %42, %40
+  %32 = v_mov_b32 1065353216
+  %33 = v_mov_b32 1065353217
+  %34 = v_and_b32_lit %input, 2147483647
+  %35 = v_mul_f32_lit %34, 3216550459
+  %36 = v_exp_f32 %35
+  %37 = v_add_f32_src0_inline %36, "f32_1_0"
+  %38 = v_sub_f32 %37, %32
+  %39 = v_cmp_ge_f32 %37, %33
+  %40 = v_cndmask_b32_src0_lit %38, %39, 1065353216
+  %41 = v_rcp_f32 %40
+  %42 = v_mul_f32 %36, %41
+  %44 = v_max_i32 %37, %32
+  %45 = v_mov_b32 1073741824
+  %46 = v_min_i32 %44, %45
+  %47 = v_log_f32 %46
+  %48 = v_mul_f32_lit %47, 1060205080
+  %49 = v_mul_f32 %48, %42
+  %50 = v_cndmask_b32 %36, %49, %39
+  %51 = v_cmp_ge_f32_src1_inline %input {rhs = "f32_0_0"}
+  %52 = v_cndmask_b32_src0_inline %input, %51 {false_value = 0}
+  %result = v_add_f32 %52, %50
   return %result
 }
 
@@ -399,9 +406,45 @@ func.def target(@target) @scalar_pow_afn(%base: f32, %exponent: f32) -> (f32) {
 }
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_pow_afn(%base: reg<amdgpu.vgpr>, %exponent: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %10 = v_log_f32 %base
-  %11 = v_mul_f32 %10, %exponent
-  %result = v_exp_f32 %11
+  %58 = s_mov_b32 2147483647
+  %59 = v_and_b32_lit %base, 2147483647
+  %60 = s_mov_b32 144
+  %61 = v_cmp_class_f32 %59, %60
+  %62 = v_mul_f32_lit %59, 1266679808
+  %63 = v_cndmask_b32 %59, %62, %61
+  %64 = v_log_f32 %63
+  %65 = v_add_f32_lit %64, 3250585600
+  %66 = v_cndmask_b32 %64, %65, %61
+  %68 = v_mul_f32 %exponent, %66
+  %69 = v_mov_b32 3271294976
+  %70 = v_cmp_lt_f32 %68, %69
+  %72 = v_cndmask_b32_src1_lit_src0_inline %70 {imm32 = 1115684864, false_value = 0}
+  %73 = v_add_f32 %68, %72
+  %74 = v_exp_f32 %73
+  %78 = v_cndmask_b32_src1_lit_src0_inline %70 {imm32 = 4294967232, false_value = 0}
+  %79 = v_ldexp_f32 %74, %78
+  %80 = v_and_b32_lit %exponent, 2147483647
+  %81 = v_min_u32_lit %80, 1266679808
+  %82 = v_cvt_i32_f32 %81
+  %83 = v_lshlrev_b32_src0_inline %82, 31
+  %84 = v_and_b32 %base, %83
+  %85 = v_or_b32 %79, %84
+  %86 = v_add_u32 %58, %base
+  %87 = s_mov_b32 2139095039
+  %88 = v_cmp_lt_u32 %86, %87
+  %90 = v_cndmask_b32_src1_lit %79, %88, 2143289344
+  %91 = v_cvt_f32_i32 %82
+  %92 = v_cmp_eq_i32 %91, %81
+  %93 = v_cndmask_b32 %90, %85, %92
+  %94 = s_mov_b32 2139095040
+  %95 = v_cmp_eq_i32 %80, %94
+  %96 = v_cndmask_b32 %base, %59, %95
+  %97 = v_cmp_eq_f32_src1_inline %96 {rhs = "f32_1_0"}
+  %98 = v_cmp_eq_f32_src1_inline %exponent {rhs = "f32_1_0"}
+  %99 = s_or_b64 %97, %98
+  %100 = v_cmp_eq_i32_src1_inline %80 {rhs = 0}
+  %101 = v_cndmask_b32_src1_lit %93, %100, 1065353216
+  %result = v_cndmask_b32 %101, %96, %99
   return %result
 }
 
@@ -449,50 +492,6 @@ low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @vector_
   %78 = v_add_f32_src0_inline %69, "f32_n1_0"
   %result = concat(%72, %74, %76, %78) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
   return %result
-}
-
-// ====
-
-amdgpu.target<gfx11-generic> @target
-
-func.def target(@target) @vector_pow_afn(%base: vector<4xf32>, %exponent: vector<4xf32>) -> (vector<4xf32>) {
-  %result = vector.powf<afn> %base, %exponent : vector<4xf32>
-  func.return %result : vector<4xf32>
-}
-// ----
-low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @vector_pow_afn(%base: reg<amdgpu.vgpr x4>, %exponent: reg<amdgpu.vgpr x4>) -> (reg<amdgpu.vgpr x4>) asm {
-  %10 = slice %base[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %11 = v_log_f32 %10
-  %12 = slice %base[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %13 = v_log_f32 %12
-  %14 = slice %base[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %15 = v_log_f32 %14
-  %16 = slice %base[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %17 = v_log_f32 %16
-  %20 = slice %exponent[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %21 = v_mul_f32 %11, %20
-  %23 = slice %exponent[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %24 = v_mul_f32 %13, %23
-  %26 = slice %exponent[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %27 = v_mul_f32 %15, %26
-  %29 = slice %exponent[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
-  %30 = v_mul_f32 %17, %29
-  %33 = v_exp_f32 %21
-  %35 = v_exp_f32 %24
-  %37 = v_exp_f32 %27
-  %39 = v_exp_f32 %30
-  %result = concat(%33, %35, %37, %39) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
-  return %result
-}
-
-// ====
-
-amdgpu.target<gfx11-generic> @target
-
-func.def target(@target) @rejects_strict_exp(%input: f32) -> (f32) {
-  // ERROR@+1: LOWERING/036 {op_name="scalar.expf", phase_name="legalize-math", policy_name="amdgpu-math", math_op="expf", lane_domain="scalar", element_type="f32", constraint_key="math.exponential.afn"}
-  %result = scalar.expf %input : f32
-  func.return %result : f32
 }
 
 // ====
@@ -944,17 +943,74 @@ low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_
 
 amdgpu.target<gfx11-generic> @target
 
-func.def target(@target) @scalar_pow_rope_source_low(%freq_base: f32, %exponent: f32) -> (f32) {
-  %theta_pow = scalar.powf<afn> %freq_base, %exponent : f32
-  func.return %theta_pow : f32
+// Numeric clamp bounds every exponent, including a NaN input. Every power
+// is normal, so the magnitude needs only log2, multiply, and exp2.
+func.def target(@target) @bounded_power(%choose_base: i1, %input: f32) -> (f32) {
+  %small = scalar.constant 256.0 : f32
+  %large = scalar.constant 10000.0 : f32
+  %base = scf.select %choose_base, %small, %large : f32
+  %low = scalar.constant -1.0 : f32
+  %high = scalar.constant 0.0 : f32
+  %exponent = scalar.clampf<number> %input, %low, %high : f32
+  %power = scalar.powf<afn> %base, %exponent : f32
+  func.return %power : f32
 }
 
 // ----
-low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_pow_rope_source_low(%freq_base: reg<amdgpu.vgpr>, %exponent: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %10 = v_log_f32 %freq_base
-  %11 = v_mul_f32 %10, %exponent
-  %theta_pow = v_exp_f32 %11
-  return %theta_pow
+low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @bounded_power(%choose_base: reg<amdgpu.sgpr x2>, %input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
+  %small = v_mov_b32 1132462080
+  %base = v_cndmask_b32_src0_lit %small, %choose_base, 1176256512
+  %52 = v_and_b32_lit %input, 3212836864
+  %53 = v_cmp_gt_f32_src1_inline %input {rhs = "f32_n1_0"}
+  %54 = v_cmp_gt_f32_src0_inline %input {lhs = "f32_n1_0"}
+  %55 = v_cndmask_b32_src1_lit %52, %54, 3212836864
+  %56 = v_cndmask_b32 %55, %input, %53
+  %57 = v_cmp_neq_f32 %input, %input
+  %58 = v_cndmask_b32_src1_lit %56, %57, 3212836864
+  %59 = v_cmp_lt_f32_src1_inline %58 {rhs = "f32_0_0"}
+  %60 = v_cmp_lt_f32_src0_inline %58 {lhs = "f32_0_0"}
+  %61 = v_cndmask_b32_src1_inline %58, %60 {true_value = 0}
+  %62 = v_cndmask_b32 %61, %58, %59
+  %63 = v_cmp_neq_f32 %58, %58
+  %exponent = v_cndmask_b32_src1_inline %62, %63 {true_value = 0}
+  %65 = v_log_f32 %base
+  %66 = v_mul_f32 %exponent, %65
+  %power = v_exp_f32 %66
+  return %power
+}
+
+// ====
+
+amdgpu.target<gfx11-generic> @target
+
+// An exponent interval containing one needs the exact base identity. The
+// two positive normal lanes still use native magnitude instructions.
+func.def target(@target) @bounded_vector_power(%choose_exponent: i1) -> (vector<2xf32>) {
+  %bases = vector.constantf [3.0, 10000.25] : vector<2xf32>
+  %low = scalar.constant -1.0 : f32
+  %high = scalar.constant 1.0 : f32
+  %choice = scf.select %choose_exponent, %low, %high : f32
+  %exponents = vector.splat %choice : vector<2xf32>
+  %power = vector.powf<afn> %bases, %exponents : vector<2xf32>
+  func.return %power : vector<2xf32>
+}
+// ----
+low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @bounded_vector_power(%choose_exponent: reg<amdgpu.sgpr x2>) -> (reg<amdgpu.vgpr x2>) asm {
+  %19 = v_mov_b32 1077936128
+  %20 = v_mov_b32 1176256768
+  %low = v_mov_b32 3212836864
+  %choice = v_cndmask_b32_src0_lit %low, %choose_exponent, 1065353216
+  %27 = v_log_f32 %19
+  %29 = v_log_f32 %20
+  %33 = v_mul_f32 %choice, %27
+  %36 = v_mul_f32 %choice, %29
+  %39 = v_exp_f32 %33
+  %41 = v_exp_f32 %36
+  %47 = v_cmp_eq_f32_src1_inline %choice {rhs = "f32_1_0"}
+  %53 = v_cndmask_b32_src1_lit %39, %47, 1077936128
+  %56 = v_cndmask_b32_src1_lit %41, %47, 1176256768
+  %power = concat(%53, %56) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>
+  return %power
 }
 
 // ====
@@ -1162,8 +1218,14 @@ func.def target(@target) @scalar_log_afn(%input: f32) -> (f32) {
 }
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_log_afn(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>) asm {
-  %8 = v_log_f32 %input
-  %result = v_mul_f32_lit %8, 1060205080
+  %8 = s_mov_b32 144
+  %9 = v_cmp_class_f32 %input, %8
+  %10 = v_mul_f32_lit %input, 1266679808
+  %11 = v_cndmask_b32 %input, %10, %9
+  %12 = v_log_f32 %11
+  %13 = v_add_f32_lit %12, 3250585600
+  %14 = v_cndmask_b32 %12, %13, %9
+  %result = v_mul_f32_lit %14, 1060205080
   return %result
 }
 
@@ -1236,8 +1298,14 @@ func.def target(@target) @scalar_box_muller_native_math(%u1: f32, %u2: f32) -> (
 }
 // ----
 low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_box_muller_native_math(%u1: reg<amdgpu.vgpr>, %u2: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %23 = v_log_f32 %u1
-  %radius_base = v_mul_f32_lit %23, 1060205080
+  %23 = s_mov_b32 144
+  %24 = v_cmp_class_f32 %u1, %23
+  %25 = v_mul_f32_lit %u1, 1266679808
+  %26 = v_cndmask_b32 %u1, %25, %24
+  %27 = v_log_f32 %26
+  %28 = v_add_f32_lit %27, 3250585600
+  %29 = v_cndmask_b32 %27, %28, %24
+  %radius_base = v_mul_f32_lit %29, 1060205080
   %radius_squared = v_mul_f32_src0_inline %radius_base, "f32_n2_0"
   %radius = v_sqrt_f32 %radius_squared
   %sine = v_sin_f32 %u2
@@ -1259,7 +1327,13 @@ func.def target(@target) @cdna3_native_turn_math(%input: f32) -> (f32, f32, f32)
 }
 // ----
 low.func.def target<amdgpu.cdna3.core>(@target) abi(hal_kernel) @cdna3_native_turn_math(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %log = v_log_f32 %input
+  %11 = s_mov_b32 144
+  %12 = v_cmp_class_f32 %input, %11
+  %13 = v_mul_f32_lit %input, 1266679808
+  %14 = v_cndmask_b32 %input, %13, %12
+  %15 = v_log_f32 %14
+  %16 = v_add_f32_lit %15, 3250585600
+  %log = v_cndmask_b32 %15, %16, %12
   %sin = v_sin_f32 %input
   %cos = v_cos_f32 %input
   return %log, %sin, %cos
@@ -1267,75 +1341,32 @@ low.func.def target<amdgpu.cdna3.core>(@target) abi(hal_kernel) @cdna3_native_tu
 
 // ====
 
+// RUN: pass legalize-math
+// Ordinary reciprocal root retains both rounding points. AFN admits a
+// native reciprocal-root estimate for the scalar and vector forms.
 amdgpu.target<gfx11-generic> @target
 
-func.def target(@target) @scalar_rsqrt_precision(%input: f32) -> (f32, f32) {
-  %exact = scalar.rsqrtf %input : f32
-  %approximate = scalar.rsqrtf<afn> %input : f32
-  func.return %exact, %approximate : f32, f32
+func.def target(@target) @reciprocal_roots(%input: f32, %lanes: vector<2xf32>) -> (f32, f32, vector<2xf32>, vector<2xf32>) {
+  %root = scalar.rsqrtf %input : f32
+  %estimate = scalar.rsqrtf<afn> %input : f32
+  %roots = vector.rsqrtf %lanes : vector<2xf32>
+  %estimates = vector.rsqrtf<afn> %lanes : vector<2xf32>
+  func.return %root, %estimate, %roots, %estimates : f32, f32, vector<2xf32>, vector<2xf32>
 }
 
 // ----
-low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @scalar_rsqrt_precision(%input: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %11 = v_mov_b32 1065353216
-  %12 = s_mov_b32 144
-  %13 = v_cmp_class_f32 %input, %12
-  %14 = v_mul_f32_lit %input, 1266679808
-  %15 = v_cndmask_b32 %input, %14, %13
-  %16 = v_sqrt_f32 %15
-  %17 = v_mul_f32_lit %16, 964689920
-  %18 = v_cndmask_b32 %16, %17, %13
-  %19, %20 = v_div_scale_f32 %18, %18, %11
-  %21 = v_rcp_f32 %19
-  %22 = v_fma_f32_neg_a_one %19, %21
-  %23 = v_fma_f32 %22, %21, %21
-  %24, %25 = v_div_scale_f32 %11, %18, %11
-  %26 = v_mul_f32 %24, %23
-  %27 = v_fma_f32_neg_a %19, %26, %24
-  %28 = v_fma_f32 %27, %23, %26
-  %29 = v_fma_f32_neg_a %19, %28, %24
-  %30 = v_div_fmas_f32 %29, %23, %28, %25
-  %exact = v_div_fixup_f32 %30, %18, %11
-  %approximate = v_rsq_f32 %input
-  return %exact, %approximate
-}
-
-// ====
-
 amdgpu.target<gfx11-generic> @target
 
-func.def target(@target) @vector_rsqrt_precision(%input: f32) -> (f32, f32) {
-  %value = vector.splat %input : vector<1xf32>
-  %exact_values = vector.rsqrtf %value : vector<1xf32>
-  %approximate_values = vector.rsqrtf<afn> %value : vector<1xf32>
-  %exact = vector.extract %exact_values[0] : vector<1xf32> -> f32
-  %approximate = vector.extract %approximate_values[0] : vector<1xf32> -> f32
-  func.return %exact, %approximate : f32, f32
-}
-
-// ----
-low.func.def target<amdgpu.gfx11.generic.core>(@target) abi(hal_kernel) @vector_rsqrt_precision(%value: reg<amdgpu.vgpr>) -> (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) asm {
-  %14 = v_mov_b32 1065353216
-  %15 = s_mov_b32 144
-  %16 = v_cmp_class_f32 %value, %15
-  %17 = v_mul_f32_lit %value, 1266679808
-  %18 = v_cndmask_b32 %value, %17, %16
-  %19 = v_sqrt_f32 %18
-  %20 = v_mul_f32_lit %19, 964689920
-  %21 = v_cndmask_b32 %19, %20, %16
-  %22, %23 = v_div_scale_f32 %21, %21, %14
-  %24 = v_rcp_f32 %22
-  %25 = v_fma_f32_neg_a_one %22, %24
-  %26 = v_fma_f32 %25, %24, %24
-  %27, %28 = v_div_scale_f32 %14, %21, %14
-  %29 = v_mul_f32 %27, %26
-  %30 = v_fma_f32_neg_a %22, %29, %27
-  %31 = v_fma_f32 %30, %26, %29
-  %32 = v_fma_f32_neg_a %22, %31, %27
-  %33 = v_div_fmas_f32 %32, %26, %31, %28
-  %exact = v_div_fixup_f32 %33, %21, %14
-  %approximate = v_rsq_f32 %value
-  return %exact, %approximate
+func.def target(@target) @reciprocal_roots(%input: f32, %lanes: vector<2xf32>) -> (f32, f32, vector<2xf32>, vector<2xf32>) {
+  %13 = scalar.constant 1.0 : f32
+  %14 = scalar.sqrtf %input : f32
+  %root = scalar.divf %13, %14 : f32
+  %estimate = scalar.rsqrtf<afn> %input : f32
+  %10 = vector.splatf 1.0 : vector<2xf32>
+  %11 = vector.sqrtf %lanes : vector<2xf32>
+  %roots = vector.divf %10, %11 : vector<2xf32>
+  %estimates = vector.rsqrtf<afn> %lanes : vector<2xf32>
+  func.return %root, %estimate, %roots, %estimates : f32, f32, vector<2xf32>, vector<2xf32>
 }
 
 // ====

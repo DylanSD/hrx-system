@@ -68,9 +68,11 @@ typedef struct loom_aie2p_native_payload_source_t {
   // Classes that cannot remain on a private upward compute-column path.
   uint8_t nonlocal_class_count;
   // Sender-owned physical prefixes, independent of destination route labels.
-  loom_aie2p_array_route_tree_t tree;
+  loom_xdna_array_route_tree_t tree;
   // Packet framing is required by any source use or receiver fan-in.
   bool framed;
+  // A shim sender reaches only individual DMA queues in its own column.
+  bool column_ingress;
 } loom_aie2p_native_payload_source_t;
 
 // Interns physical source/destination identities from formed native demand.

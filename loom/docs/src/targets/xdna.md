@@ -1,0 +1,507 @@
+# Compiling for XDNA
+
+Use `--device=xdna` to compile and run a kernel on the local NPU. The
+device selects its compiler target and opens one column by default.
+For example, save
+[matrix_panel_reuse.loom](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_panel_reuse.loom)
+and run it on AIE2P or AIE4.
+
+```sh
+loom-test matrix_panel_reuse.loom --device=xdna
+```
+
+The example computes four integer matrix products, reusing the same input
+panels with different signedness. It compares every result with scalar
+arithmetic and checks the bytes around the input and output.
+
+To give the program two columns, select a wider partition.
+
+```sh
+loom-test matrix_panel_reuse.loom --device='xdna://0?columns=2'
+```
+
+Loom compiles for the columns and physical rows granted to the context.
+It places workers and routes transfers within those bounds. An image for
+a wider context can leave tiles unused. Its partition dimensions still
+have to match the context exactly when the HAL loads it.
+
+## Choose an offline target
+
+`loom-compile` can produce an XDNA ELF without an attached device. The
+executable contains the array configuration and tile programs. Each dispatch
+can supply different buffer addresses.
+
+```sh
+loom-compile matrix_panel_reuse.loom --target=amd.xdna.aie4:1x6 --output=products.xdna
+```
+
+For AIE2P, choose the deployment profile of the device that will run
+the program.
+
+| Device | Compiler target |
+| --- | --- |
+| Strix / NPU4 | `amd.xdna.aie2p:amd.xdna.strix.17f0_10` |
+| Strix Halo / NPU5 | `amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11` |
+| Krackan / NPU6 | `amd.xdna.aie2p:amd.xdna.krackan.17f0_20` |
+
+An AIE2P endpoint alone lets the compiler infer the width from the
+workers, storage, and transfer routes used by all exports. Append
+`:<columns>x6` to compile for a specific context. These devices admit
+one through eight columns. For example, a one-tile kernel and a
+two-column pipeline can share a two-column context when both are
+compiled for `amd.xdna.aie2p:amd.xdna.strix.17f0_10:2x6`.
+
+A shim carries transfers between system memory and the array. On
+AIE2P, simultaneous transfers can need a neighboring shim even if the
+workers fit in one column. If the planner runs out of DMA queues, it
+reports the tile, direction, demand, and local capacity. A wider
+partition can provide additional shims.
+
+For AIE4, the controller target always specifies the partition size.
+
+| Partition | Compiler target | HAL device |
+| --- | --- | --- |
+| One column | `amd.xdna.aie4:1x6` | `xdna://0?columns=1` |
+| Two columns | `amd.xdna.aie4:2x6` | `xdna://0?columns=2` |
+| Three columns | `amd.xdna.aie4:3x6` | `xdna://0?columns=3` |
+
+## Integer values and addresses
+
+Both cores can interpret the same byte as a signed position or an
+unsigned displacement. For example, a byte with bits `0xff` yields
+`-1` as an `index` and `255` as an `offset`.
+
+```loom
+%byte = scalar.trunci %word : i32 to i8
+%position = index.cast %byte : i8 to index
+%displacement = index.cast %byte : i8 to offset
+```
+
+Truncation to a byte or halfword keeps the low bits in the original
+register. Signed and unsigned comparisons interpret those bits at
+the declared width. Truncation to `i1` selects bit zero. Converting
+a signed `index` to an `offset` requires proof that the index is
+nonnegative and fits in 31 bits.
+The [bounds example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/scalar_conversion.loom)
+reads two packed fields and writes signed and unsigned bounds in place.
+
+## Integer matrix kernels
+
+For a kernel with one workgroup and one work item, Loom places the worker
+and stages its buffers in tile SRAM. A write that fully covers a write-only
+buffer needs no incoming transfer. Partial writes preserve the other bytes.
+The compiler handles alignment in SRAM independently of the caller's buffer
+alignment.
+
+Both cores accept 8 × 8 byte panels as the left and right operands of
+`vector.mma`. Choose signed or unsigned interpretation independently for
+each panel. The 8 × 8 i32 accumulator can start at zero, take a previous
+product, or come from memory. Ordinary multiply-accumulate wraps at 32 bits.
+With `vector.mma<saturate>`, each output is clamped to the signed i32
+range after adding the complete dot product. Opposite-signed terms can
+cancel even at the limits. The [saturation example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_saturation.loom)
+chains four such products. On AIE4, consecutive products can reuse the
+active right-hand panel even when its signedness changes.
+
+For a compact row-major tile, use `vector.fragment.load` and
+`vector.fragment.store` with an 8 × 8 shape and the same element type in
+the view and payload. Each row must contain eight consecutive elements
+with no padding between rows. A flat `vector<64xi8>` or `vector<64xi32>`
+uses the same element order. Both forms can address aligned tiles
+throughout local SRAM. For example, loading a byte panel at offset 512
+uses an index register and keeps the same buffer and transfer size.
+
+The [in-place example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_tile_update.loom)
+swaps two byte panels, computes with their original values, and adds the
+product to a tile in the output buffer. The worker can read back the
+updated words immediately. The example uses `buffer.assume.noalias`
+because the two writable buffers occupy disjoint memory.
+
+### Reusing 64 weight columns on AIE4
+
+For a projection with many input rows, prepare the weights in panels of 64
+consecutive columns. Each column occupies 64 bytes, with reduction index
+`k` varying fastest. A worker loads one panel from SRAM and multiplies
+successive rows against it. Each row produces 64 i32 sums.
+
+| Input format | Terms per product | Byte of weight `(k, n)` in the panel |
+| --- | ---: | --- |
+| `i8`, `u8` | 64 | `64*n + k` |
+| `i4`, `u4` | 128 | `64*n + floor(k/2)` |
+
+For 4-bit inputs, even terms occupy the low nibble of each byte in both
+operands. A schema describes the logical values in the stored bytes.
+Here `%unit` and `%n` are index constants 1 and 64.
+
+```loom
+%schema = encoding.define #encoding.i8<payload_elements=4096, payload_packing=target_fragment, payload_registers=1024> : encoding<schema>
+%packed = vector.load %panel[0] : view<4096xi8> -> vector<4096xi8>
+%weights = vector.fragment<rhs> %packed shape [%n, %n] using {schema = %schema : encoding<schema>} : vector<4096xi8>
+%row = vector.fragment<lhs> %input shape [%unit, %n] : vector<64xi8>
+%next = vector.mma %row, %weights, %prior : vector<64xi8>, vector<4096xi8>, vector<64xi32>
+```
+
+Place the panel on a 128-byte SRAM boundary. Give the packed load one
+consumer, the RHS fragment, then reuse that fragment for all rows. The
+load transfers 32 parts into the weight bank and activates it once. Each
+row keeps its own accumulator. Finish using the active weights before
+replacing them for the next reduction step.
+
+Byte weights can change signedness between multiplies by applying the
+other byte schema to the active fragment. Four-bit signedness is part of
+the loaded bank state, so a change requires another load. The
+[packed column example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_columns.loom)
+carries two accumulators across three panels and checks both byte and
+nibble products against a scalar reference.
+
+### Scaling integer results
+
+On both cores, `scalar.sitofp` and `vector.sitofp` convert signed `i8`,
+`i16`, and `i32` values to F32. Use `uitofp` on the same types for
+unsigned values. Byte and halfword values are exact. Word values round
+to nearest, ties to even, including above 2²⁴. The
+[conversion example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/integer_float.loom)
+checks both interpretations around powers of two.
+
+On AIE4, a worker can scale all 64 lanes of a matrix result and store
+BF16 without writing the intermediate integers or floats to memory.
+For a single input row with scale `%row` and per-channel weights with
+scales `%channels`, compute the two products in the order the model
+requires.
+
+```loom
+%rows = vector.splat %row : vector<64xf32>
+%scales = vector.mulf<afn> %rows, %channels : vector<64xf32>
+%wide = vector.sitofp %sum : vector<64xi32> to vector<64xf32>
+%scaled = vector.mulf<afn> %wide, %scales : vector<64xf32>
+%out = vector.fptrunc %scaled : vector<64xf32> to vector<64xbf16>
+```
+
+Here `<afn>` permits the multiplies to flush subnormals. Both conversions
+still round to nearest, ties to even.
+
+## Integer worker loops
+
+Both cores keep an `i8`, `i16`, or `i32` running sum in one scalar
+register. Add, subtract, negate, multiply, and multiply-add wrap at
+the declared width. Bitwise AND, OR, and XOR use the same registers.
+For `i1`, addition and subtraction act as XOR, and multiplication
+acts as AND. Adding two true predicates produces false.
+
+```loom
+%update = scalar.addi %phase, %odd : i1
+%sum = scalar.fmai %a, %b, %state : i16
+%negative = scalar.negi %state : i16
+%next = scf.select %update, %sum, %negative : i16
+```
+
+Writing `%sum` as a multiply followed by an add also selects the
+native multiply-add when only the add uses the product and neither
+operation has a no-wrap flag. The instruction overwrites its
+accumulator. Loom preserves `%state` when another operation needs
+the old value.
+
+The [integer loop example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/hardware_loop.loom)
+saves each old state and carries the selected value to the next
+iteration. Its input and output occupy disjoint storage. Declaring
+`buffer.assume.noalias` lets Loom move the records to and from tile
+SRAM outside the loop.
+
+## Wide conversions
+
+AIE2P and AIE4 split a dense BF16 or FP16 conversion across registers
+when the input or output exceeds one register group. Write the logical
+shape in Loom. For example, a worker can expand three contiguous rows
+in place when the binding has space for the F32 result.
+
+```loom
+%src = buffer.view %storage[%origin] : buffer -> view<3x16xbf16>
+%dst = buffer.view %storage[%origin] : buffer -> view<3x16xf32>
+%rows = vector.load %src[0, 0] : view<3x16xbf16> -> vector<3x16xbf16>
+%wide = vector.extf %rows : vector<3x16xbf16> to vector<3x16xf32>
+vector.store %wide, %dst[0, 0] : vector<3x16xf32>, view<3x16xf32>
+```
+
+The load observes all 48 original lanes. The worker converts 32 lanes
+and then 16, keeping the last row safe before the first overlapping
+write. Transfer alignment comes from the placed tile address and the
+view offset. It adds no alignment requirement to the external binding.
+The [conversion example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/floating_conversion.loom)
+compares the result bit for bit with a backwards scalar loop.
+
+## Floating-point dot products
+
+Use `vector.dot2f` to accumulate adjacent pairs of BF16 or FP16
+products into F32. For example, 32 input elements update 16 independent
+running sums.
+
+```loom
+%next = vector.dot2f %x, %w, %sum : vector<32xbf16>, vector<32xbf16>, vector<16xf32>
+```
+
+Pairing follows the last dimension. Each output receives the even
+product and then the odd product. AIE4 multiplies both formats directly.
+AIE2P rounds FP16 factors to BF16 and flushes FP16 subnormals to signed
+zero. The [dot product example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/floating_dot.loom)
+keeps the sums in registers across two updates and also computes a
+zero-seeded sum of squares.
+
+A loop can carry several sums and reuse each input across rows. The
+[two-row reduction](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/floating_loop.loom)
+loads 32 BF16 inputs per iteration and updates two independent F32
+vectors. Both stay in registers until the loop exits. The same source
+runs on AIE2P and AIE4.
+
+AIE4 provides scalar and vector F32 add, subtract, multiply, and fused
+multiply-add. These instructions can flush subnormals and require
+`<afn>` on each arithmetic operation. Rounding a value to BF16 or FP16
+has its own contract.
+
+```loom
+%next = scalar.addf<afn> %sum, %part : f32
+%narrow = scalar.fptrunc %next : f32 to bf16
+%wide = scalar.extf %narrow : bf16 to f32
+```
+
+The unqualified cast rounds to nearest, ties to even. The largest F32
+subnormal rounds to the **smallest normal BF16**. Flushing the input to
+zero would lose that value even if the program allowed flushing
+subnormal results with `<ftz>`. Use `vector.fptrunc<daz>` or
+`scalar.fptrunc<daz>` if a subnormal input may be treated as zero.
+
+For vector casts to BF16, both AIE2P and AIE4 can round the F32 bit
+pattern with a single integer shift per packet when Loom can exclude
+NaNs. This preserves subnormals. When subnormal inputs can be excluded
+or flushed, both targets use the native floating conversion. AIE2P
+also restores any NaNs that this instruction would turn into infinity.
+
+On AIE4, a 16-, 32-, 64-, or 128-byte vector transfer accesses exactly
+that many bytes in tile SRAM, even when the arithmetic uses a larger
+register. The [slice example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/vector_slices.loom)
+writes slices of all four widths and preserves the gaps between them.
+
+## Register slices and joins
+
+On both cores a worker can load a vector once, reuse contiguous groups
+of lanes, and join the results in registers. For example, split an F32
+packet, compute a sum and a difference, and round them together.
+
+```loom
+%lo = vector.slice %v[0] : vector<32xf32> -> vector<16xf32>
+%hi = vector.slice %v[16] : vector<32xf32> -> vector<16xf32>
+%sum = vector.addf<nnan|afn> %lo, %hi : vector<16xf32>
+%diff = vector.subf<nnan|afn> %lo, %hi : vector<16xf32>
+%joined = vector.concat<0> %sum, %diff : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+%out = vector.fptrunc %joined : vector<32xf32> to vector<32xbf16>
+```
+
+With `vector.slice %v[%i]` the worker supplies the position in lanes.
+The whole window must fit in the source. At a constant 64-byte
+boundary Loom can select a subregister or move a whole register into
+place. Byte shifts preserve the lane bits at other cuts.
+The [lane examples](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/vector_lanes.loom)
+also rotate a 128-byte packet by five bytes and slide a 16-byte window
+across the same packet in a worker loop.
+
+## Explicit pipelines
+
+A pipeline places workers and storage and connects them with channels.
+Each program must fit in its tile's instruction memory. The
+[resident pipelines walkthrough](xdna-pipelines.md) runs the same BF16
+gate/up projection on AIE2P and AIE4 and checks its output.
+
+On AIE4, a transfer connects a contiguous slice of a FIFO slot to a
+contiguous or strided view of an invocation buffer. Both endpoints
+transfer whole, aligned 32-bit words. A core can loop, branch, and
+index slots in its own tile's SRAM. A byte matrix panel needs 64-byte
+alignment. An i32 accumulator occupies 256 contiguous bytes with
+128-byte alignment on AIE4 and 64-byte alignment on AIE2P.
+
+### Preload a worker
+
+If a worker uses each FIFO action once and all its inputs and output
+slots fit, the controller can stage the inputs, run the worker, and
+drain its outputs. The worker uses fixed addresses and needs no lock
+instructions for those slots. The
+[two-slot example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_fifo.loom)
+holds both matrix operands in one FIFO.
+
+Loom groups independent transfers in the same AIE4 controller job. For
+example, two cores can load the same input panel and store to adjacent
+slices of one output buffer. If they write to two different arguments,
+`buffer.assume.noalias` lets the compiler overlap the writes when the
+caller guarantees disjoint storage. Otherwise the writes stay ordered.
+The controller starts transfers together when channels and routes are
+available. Both ends of each transfer finish before their descriptors,
+routes, or FIFO slots are reused.
+
+The [four-worker example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/matrix_partition.loom)
+places four copies of one matrix worker across two columns. Save it and
+open a two-column context on either device.
+
+```sh
+loom-test matrix_partition.loom --device="xdna://0?columns=2"
+```
+
+### Refill slots while a worker runs
+
+The [panel reduction](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/source_owned_accumulation.loom)
+adds three panels of 16 floats per output row. The worker reserves an
+output slot, returns each input slot as soon as it has added the panel,
+and publishes the row after the third addition. Two slots in each FIFO
+take 256 bytes of SRAM. Three rows require nine reads and three writes.
+Intermediate sums stay on the tile.
+
+Save the example as `source_owned_accumulation.loom` and run it on
+either NPU. To inspect the AIE4 controller program, compile it offline.
+
+```sh
+loom-test source_owned_accumulation.loom --device=xdna
+loom-compile source_owned_accumulation.loom --root=@source_owned_accumulation \
+  --target=amd.xdna.aie4:1x6 --dump-ir-after=aie4-lower-pipeline \
+  --format=xdna --output=reduction.xdna
+```
+
+In the emitted array program, both transfers belong to the preceding
+worker. Their four operands are the binding number, byte offset in
+that binding, byte offset in tile SRAM, and number of bytes to copy.
+
+```loom
+program.run @__pipeline_worker_2, 0, 3 {storage_bytes = 256}
+fifo.load 0, 0, 0, 64 {records = 9, period = 9, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 2}
+fifo.store 1, 0, 128, 64 {records = 3, period = 3, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 0}
+```
+
+For each stream, write an independent transfer strand with one FIFO
+operation pair and one completed copy per iteration. The core and
+transfer strand must agree on the total record count. The external
+address wraps every `period` records and the local address every
+`capacity` records. The period divides the total. A run can stop
+partway around the local ring.
+
+Choose enough slots for all records the worker holds at once.
+`channel.wait` borrows the same record again. Releasing a younger
+read first leaves its slot occupied until the older read is released.
+The [paired reads example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/streamed_pairs.loom)
+does this across three rows, each with one output slot.
+
+All streams attached to one AIE4 worker run together. They need
+disjoint local storage and independent external writes, including
+across repeated records. A tile can receive two streams and send one.
+Each column can receive four from external memory and send two back.
+For example, two workers per column can each stream activations and
+weights and write a separate result. In a three-column partition all
+six workers can run together. Two independent input streams reading
+the same weights each transfer a copy to their own tile.
+Workers that need the same tile or exceed the available channels run
+in successive groups. Each group finishes its workers and all their
+transfers before the next uses those resources.
+
+### Share an input between workers
+
+Two workers computing different rows of a matrix can use the same
+weight panels. Load into one FIFO on the memory tile. In a second
+strand, acquire each panel once and forward it to both compute FIFOs.
+
+```loom
+%read, %panel = channel.acquire %weights : channel<tile<16384xi8>> -> (read<tile<16384xi8>>, view<16384xi8>)
+%a, %b = channel.fanout %read : read<tile<16384xi8>> -> (read<tile<16384xi8>>, read<tile<16384xi8>>)
+%w0, %slot0 = channel.reserve %left : channel<tile<16384xi8>> -> (write<tile<16384xi8>>, view<16384xi8>)
+%w1, %slot1 = channel.reserve %right : channel<tile<16384xi8>> -> (write<tile<16384xi8>>, view<16384xi8>)
+channel.copy %a -> %w0 : read<tile<16384xi8>>, write<tile<16384xi8>>
+channel.copy %b -> %w1 : read<tile<16384xi8>>, write<tile<16384xi8>>
+```
+
+The [two-column example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/streamed_fanout.loom)
+runs on both AIE2P and AIE4. AIE2P distributes the records through the
+memory tile. AIE4 can bypass the intermediate slots when the external
+input is stable, the memory FIFO has private storage, and every
+complete record goes to the same destinations in order.
+
+On AIE4, receivers in the same column and program group can share a
+sender. For example, in the array program below the second core
+receives the stream from FIFO 0. The ordinal counts FIFO instructions
+from the start of the group. Each core has its own slots and credits.
+
+```loom
+program.group 2
+program.run @near, 0, 2 {storage_bytes = 16384}
+fifo.load 0, 0, 0, 16384 {records = 64, period = 64, binding_stride = 16384, capacity = 1, tile_stride = 16384, free_lock = 0}
+program.run @far, 0, 5 {storage_bytes = 32768}
+fifo.receive 0, 0 {capacity = 2, tile_stride = 16384, free_lock = 0}
+```
+
+A full ring can stall every receiver of that stream. Loom couples
+each worker to at most one shared sender so that opposite input
+orders cannot create a cycle. Additional inputs and workers in
+other columns or later groups can read the stable binding
+independently. A shared sender can also replay a retained period.
+
+### Reuse an input across output panels
+
+A projection can stream the same activation records for each strip of
+output columns. Use `index.rem` to restart the input sequence and give
+the input copy the `high_temporal` cache hint.
+
+```loom
+%panel = index.rem %i, %panels_per_strip : index
+%position = index.mul %panel, %panel_bytes : index
+%offset = index.cast %position : index to offset
+%src = buffer.view %input[%offset] : buffer -> view<12288xi8>
+%get = kernel.async.copy %src to %slot {cache_scope = workgroup, cache_temporal = high_temporal, direction = global_to_workgroup} : view<12288xi8> to view<12288xi8> -> kernel.async.token
+```
+
+On AIE4, Loom can read 65 such panels once into 798,720 bytes of
+column SRAM and send the sequence to the worker 32 times. The emitted
+array instruction names the scratch offset in the memory tile.
+
+```loom
+fifo.replay 0, 0, 0, 12288 {records = 2080, period = 65, binding_stride = 12288, capacity = 2, tile_stride = 12288, free_lock = 0, via_offset = 0}
+```
+
+Loom must prove the input is stable. Use `buffer.assume.noalias` when
+the caller guarantees separate storage. Each packed period must fit
+in the column's 3 MiB memory tile alongside explicit allocations and
+other retained inputs. The preload gathers strided views without their
+padding. A fixed input address takes one record of SRAM.
+
+The controller joins the preloads before starting the workers. The core
+still acquires and releases each record through its local FIFO. Scratch
+becomes available to the next group at the join. If the sequence is
+read only once, stability is unknown, or the period does not fit, the
+worker receives the stream directly from the shim with `fifo.load`.
+
+### Write panels directly into a row-major result
+
+Suppose a worker produces 48 rows of 64 BF16 values per FIFO record.
+To place each panel in a matrix with 6,144 columns, give the destination
+view the row stride of the matrix in elements.
+
+```loom
+%dst = buffer.view %output[%offset] : buffer -> view<48x64xbf16, #encoding.layout.strided<strides=[6144, 1]>>
+%copy = kernel.async.copy %panel to %dst {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<48x64xbf16> to view<48x64xbf16, #encoding.layout.strided<strides=[6144, 1]>> -> kernel.async.token
+```
+
+Advance `%offset` by 128 bytes for the next 64 columns. The shim writes
+128 bytes every 12,288 bytes and leaves the intervening columns alone.
+The binding must reach the last byte of the last row. Workers writing
+separate bands of the same rows can run concurrently. The same view
+on the source side gathers rows into a contiguous local panel.
+
+On AIE2P and AIE4, a worker can send successive output panels through
+its FIFO without a second core to supervise the writes. Give the output
+a distinct alias scope with `buffer.assume.noalias` when the caller can
+guarantee it. Several workers can share that output if their records
+occupy disjoint bytes and no other strand observes the writes. Returning
+a FIFO slot allows the producer to reuse SRAM. Completion of the array
+program covers the final write to the external binding.
+
+On AIE4, the innermost dimension visits consecutive words. The shim
+has three further dimensions with steps of 1 to 4,194,303 words.
+Each inner dimension wraps after 1 to 4,095 positions. A FIFO period
+can extend the outermost dimension, use a spare dimension, or step
+between up to 64 record origins with the descriptor iterator.
+The [column example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/dma_columns.loom)
+gathers padded input and writes adjacent strips from two cores in one
+column. It checks the unused columns and a skipped row between pairs
+of output rows on both targets.

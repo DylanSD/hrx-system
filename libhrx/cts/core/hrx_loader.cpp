@@ -136,6 +136,8 @@ void HrxLoader::load(const std::string& path) {
   LOAD(mem_pool_retain);
   LOAD(mem_pool_release);
   LOAD(mem_pool_get_device_group);
+  LOAD(mem_pool_allocate_buffer);
+  LOAD(mem_pool_import_buffer);
   LOAD(mem_pool_trim);
   LOAD(mem_pool_query_capabilities);
   LOAD(mem_pool_query_host_access);
@@ -149,6 +151,7 @@ void HrxLoader::load(const std::string& path) {
   LOAD(memory_transition_prepare_pair);
   LOAD(memory_transition_recipe);
   LOAD(buffer_mapping_memory_barrier);
+  LOAD(external_storage_release);
   LOAD(device_group_topology_node_count);
   LOAD(device_group_query_topology_node);
   LOAD(queue_alloca);
@@ -177,6 +180,7 @@ void HrxLoader::load(const std::string& path) {
   LOAD(semaphore_query);
   LOAD(semaphore_wait);
   LOAD(semaphore_signal);
+  LOAD(slab_pool_signal_releases);
 
   LOAD(stream_create);
   LOAD(stream_retain);
@@ -204,12 +208,6 @@ void HrxLoader::load(const std::string& path) {
   LOAD(event_elapsed_time);
   LOAD(stream_wait_event);
 
-  LOAD(device_allocator);
-  LOAD(allocator_retain);
-  LOAD(allocator_release);
-  LOAD(allocator_allocate_buffer);
-  LOAD(allocator_import_buffer);
-
   LOAD(buffer_allocate);
   LOAD(buffer_retain);
   LOAD(buffer_release);
@@ -234,13 +232,14 @@ void HrxLoader::load(const std::string& path) {
   LOAD(stream_update_buffer);
   LOAD(stream_update_buffer_linear);
 
+  LOAD(queue_select_executable_target);
   LOAD(executable_load_data);
-  LOAD(executable_load_file);
   LOAD(executable_retain);
   LOAD(executable_release);
   LOAD(executable_export_count);
   LOAD(executable_export_info);
   LOAD(executable_lookup_export_by_name);
+  LOAD(executable_try_lookup_global);
 
   LOAD(queue_fill);
   LOAD(queue_fill_linear);

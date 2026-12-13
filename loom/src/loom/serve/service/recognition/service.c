@@ -13,25 +13,26 @@
 #include "loom/serve/media/audio_decoder.h"
 #include "loom/serve/media/audio_resampler.h"
 #include "loom/serve/media/audio_source.h"
-#include "loom/serve/service/endpoint.h"
-#include "loom/serve/service/recognition/transcription.h"
 #include "loom/service/kind.h"
 #include "loom/service/telemetry/record.h"
-#include "loom/util/json.h"
 
 typedef struct loom_serve_recognition_job_t {
   // Common owner retained through native stream completion.
   loom_serve_recognition_service_t* owner;
-  // Claimed HTTP connection, or NULL for a native conversation.
-  loom_serve_http_connection_t* connection;
-  // Borrowed immutable multipart views, retained by the connection claim.
-  loom_serve_transcription_t request;
+  // Owned semantic finite input, empty for a native conversation.
+  loom_serve_transcription_t transcription;
+  // Owned finite output destination, empty after discard or for native work.
+  loom_serve_transcription_consumer_t consumer;
   // Monotonic request identity and FIFO order; zero denotes a reusable slot.
   uint64_t id;
   // Owner receipt time, including host queue residence.
   iree_time_t arrival;
-  // HTTP caller handle, or a native handle borrowed through core completion.
-  // NULL before admission or after the HTTP caller has closed it.
+  // Finite-adapter work and direct request-wall observations.
+  loom_serve_transcription_statistics_t statistics;
+  // Active decoded-input pressure interval, or zero when unblocked.
+  iree_time_t input_backpressure_start;
+  // Caller handle, or a native handle borrowed through core completion. NULL
+  // before stream admission or after finite input cancellation.
   loom_serve_recognition_stream_t* stream;
   // Input state selected by the checked request's PCM declaration.
   union {
@@ -57,6 +58,9 @@ typedef struct loom_serve_recognition_job_t {
   bool decoded;
   // All decoded samples and explicit EOF have reached the typed stream.
   bool finished;
+  // True when this row owns finite transcription input instead of a native
+  // continuing-input stream.
+  bool owns_transcription;
 } loom_serve_recognition_job_t;
 
 struct loom_serve_recognition_service_t {
@@ -70,7 +74,7 @@ struct loom_serve_recognition_service_t {
   loom_serve_recognition_stream_service_t* streams;
   // Shared workers for finite decode operations.
   iree_task_executor_t* executor;
-  // Stable HTTP/native request ledger, including the bounded admission queue.
+  // Stable request ledger shared by finite and continuing-input admission.
   loom_serve_recognition_job_t* rows;
   // Number of allocated request ledger slots.
   iree_host_size_t capacity;
@@ -78,8 +82,8 @@ struct loom_serve_recognition_service_t {
   iree_host_size_t cursor;
   // No new decode or source admission is accepted after stopping.
   bool stopping;
-  // Reused owner-side response storage; transport copies before the next use.
-  iree_string_builder_t response;
+  // Reused owner-side delivery storage, borrowed only by one consumer call.
+  loom_serve_transcription_consumer_scratch_t delivery_scratch;
   // Borrowed registration-wide history, or NULL when observation is omitted.
   loom_runtime_telemetry_stream_t* telemetry;
   // Cumulative outcomes independent of bounded history retention.
@@ -138,10 +142,9 @@ static void loom_serve_recognition_request_end(
 }
 
 static loom_serve_recognition_job_t loom_serve_recognition_request_begin(
-    loom_serve_recognition_service_t* service) {
-  const loom_serve_recognition_job_t job = {.owner = service,
-                                            .id = ++service->counters.requests,
-                                            .arrival = iree_time_now()};
+    loom_serve_recognition_service_t* service, iree_time_t arrival) {
+  const loom_serve_recognition_job_t job = {
+      .owner = service, .id = ++service->counters.requests, .arrival = arrival};
   if (service->telemetry) {
     const loom_runtime_telemetry_record_t record = {
         .time_ns = job.arrival,
@@ -152,10 +155,21 @@ static loom_serve_recognition_job_t loom_serve_recognition_request_begin(
   return job;
 }
 
+static void loom_serve_transcription_end_input_backpressure(
+    loom_serve_recognition_job_t* row, iree_time_t now) {
+  if (row->input_backpressure_start) {
+    row->statistics.input_backpressure_ns +=
+        now - row->input_backpressure_start;
+    row->input_backpressure_start = 0;
+  }
+}
+
 static void loom_serve_recognition_native_end(
     void* self, loom_service_telemetry_outcome_t outcome,
+    const loom_serve_recognition_stream_statistics_t* statistics,
     const iree_status_t status) {
   loom_serve_recognition_job_t* job = self;
+  (void)statistics;
   loom_serve_recognition_request_end(job->owner, job, outcome, status);
   memset(job, 0, sizeof(*job));
 }
@@ -172,7 +186,7 @@ static iree_status_t loom_serve_recognition_try_open(
   loom_serve_recognition_job_t* available = NULL;
   for (iree_host_size_t i = 0; i < service->capacity; ++i) {
     loom_serve_recognition_job_t* job = &service->rows[i];
-    if (job->connection && !job->stream) {
+    if (job->id && !job->stream) {
       return iree_ok_status();
     }
     if (!job->id && !available) {
@@ -187,135 +201,123 @@ static iree_status_t loom_serve_recognition_try_open(
   IREE_RETURN_IF_ERROR(loom_serve_recognition_stream_service_try_open(
       service->streams, request, completion, out_stream));
   if (*out_stream) {
-    *available = loom_serve_recognition_request_begin(service);
+    *available = loom_serve_recognition_request_begin(service, iree_time_now());
     available->stream = *out_stream;
   }
   return iree_ok_status();
 }
 
-// The CPU owner has retired before this relinquishes borrowed upload bytes.
+static void loom_serve_transcription_consumer_discard(
+    loom_serve_transcription_consumer_t* consumer) {
+  if (!consumer->vtable) {
+    return;
+  }
+  consumer->vtable->discard(consumer->self);
+  *consumer = (loom_serve_transcription_consumer_t){0};
+}
+
+// The CPU owner has retired before this relinquishes owned transcription input.
 static void loom_serve_transcription_release(
     loom_serve_recognition_service_t* service,
-    loom_serve_recognition_job_t* row, bool finish,
-    loom_service_telemetry_outcome_t outcome,
+    loom_serve_recognition_job_t* row, loom_service_telemetry_outcome_t outcome,
     const iree_status_t borrowed_status) {
+  loom_serve_transcription_end_input_backpressure(row, iree_time_now());
+  loom_serve_transcription_consumer_discard(&row->consumer);
   loom_serve_recognition_request_end(service, row, outcome, borrowed_status);
   if (row->stream) {
     loom_serve_recognition_stream_close(row->stream);
   }
-  if (row->request.audio.sample_rate) {
+  if (row->transcription.audio.sample_rate) {
     loom_serve_audio_resampler_deinitialize(&row->input.pcm.resampler);
     loom_serve_audio_resampler_filter_deinitialize(&row->input.pcm.filter);
   } else {
     loom_serve_audio_decoder_free(row->input.decoder);
   }
+  loom_serve_transcription_deinitialize(&row->transcription);
   iree_allocator_free(service->host_allocator, row->samples);
-  if (finish) {
-    loom_serve_http_connection_finish(row->connection);
-  } else {
-    loom_serve_http_connection_abort(row->connection);
-  }
   memset(row, 0, sizeof(*row));
 }
 
-// Sends a complete finite response. No partial carrier message or borrowed
-// transcript survives this call, including failed/reset peers.
-static void loom_serve_transcription_send(
+static iree_status_t loom_serve_transcription_consumer_end(
     loom_serve_recognition_service_t* service,
-    loom_serve_recognition_job_t* row, loom_service_telemetry_outcome_t outcome,
+    loom_serve_transcription_consumer_t* consumer,
+    const loom_serve_recognition_document_t* document,
+    loom_service_telemetry_outcome_t outcome,
+    const loom_serve_recognition_stream_statistics_t* stream_statistics,
+    const loom_serve_transcription_statistics_t* statistics,
+    iree_time_t arrival_time, const iree_status_t borrowed_status,
+    bool* out_delivered) {
+  *out_delivered = false;
+  if (!consumer->vtable) {
+    return iree_ok_status();
+  }
+  if (!consumer->vtable->is_open(consumer->self)) {
+    loom_serve_transcription_consumer_discard(consumer);
+    return iree_ok_status();
+  }
+  iree_status_t delivery_status = consumer->vtable->end(
+      consumer->self, document, outcome, stream_statistics, statistics,
+      arrival_time, borrowed_status, &service->delivery_scratch, out_delivered);
+  *consumer = (loom_serve_transcription_consumer_t){0};
+  return delivery_status;
+}
+
+// Consumes the delivery receipt and semantic row. Delivery failures remain
+// request-local. A work-owner failure keeps its diagnostic even when delivery
+// concurrently fails or the destination has disappeared.
+static iree_status_t loom_serve_transcription_end(
+    loom_serve_recognition_service_t* service,
+    loom_serve_recognition_job_t* row,
+    const loom_serve_recognition_document_t* document,
+    loom_service_telemetry_outcome_t outcome,
     const iree_status_t borrowed_status) {
-  if (loom_serve_http_connection_failed(row->connection) ||
-      !loom_serve_http_connection_can_send(row->connection)) {
-    loom_serve_transcription_release(
-        service, row, false, LOOM_SERVICE_TELEMETRY_CANCELLED, borrowed_status);
-    return;
-  }
-  iree_status_t status = loom_serve_http_connection_send(
-      row->connection, iree_string_builder_view(&service->response));
-  if (iree_status_is_ok(status)) {
-    loom_serve_transcription_release(service, row, true, outcome,
+  loom_serve_transcription_end_input_backpressure(row, iree_time_now());
+  const loom_serve_recognition_stream_statistics_t* stream_statistics =
+      outcome == LOOM_SERVICE_TELEMETRY_COMPLETED && row->stream
+          ? loom_serve_recognition_stream_statistics(row->stream)
+          : NULL;
+  bool delivered = false;
+  iree_status_t delivery_status = loom_serve_transcription_consumer_end(
+      service, &row->consumer, document, outcome, stream_statistics,
+      &row->statistics, row->arrival, borrowed_status, &delivered);
+  loom_service_telemetry_outcome_t terminal_outcome = outcome;
+  const bool work_failed = outcome == LOOM_SERVICE_TELEMETRY_FAILED &&
+                           !iree_status_is_ok(borrowed_status);
+  const bool delivery_failed = !iree_status_is_ok(delivery_status);
+  if (work_failed) {
+    loom_serve_transcription_release(service, row, terminal_outcome,
                                      borrowed_status);
+  } else if (delivery_failed) {
+    loom_serve_transcription_release(
+        service, row, LOOM_SERVICE_TELEMETRY_FAILED, delivery_status);
   } else {
-    loom_serve_transcription_release(service, row, false,
-                                     LOOM_SERVICE_TELEMETRY_FAILED, status);
-    iree_status_free(status);
+    terminal_outcome = delivered ? outcome : LOOM_SERVICE_TELEMETRY_CANCELLED;
+    loom_serve_transcription_release(service, row, terminal_outcome,
+                                     borrowed_status);
   }
-}
-
-static iree_status_t loom_serve_transcription_reject(
-    loom_serve_recognition_service_t* service,
-    loom_serve_recognition_job_t* row, const char* code,
-    const iree_status_t borrowed_status, iree_string_view_t message) {
-  iree_string_builder_reset(&service->response);
-  iree_status_t status = iree_string_builder_append_format(
-      &service->response,
-      "HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: "
-      "close\r\n\r\n"
-      "{\"error\":{\"type\":\"transcription_request_error\",\"message\":",
-      code);
-  if (iree_status_is_ok(status)) {
-    loom_output_stream_t output;
-    loom_output_stream_for_builder(&service->response, &output);
-    status = loom_json_write_escaped_string(&output, message);
-  }
-  if (iree_status_is_ok(status)) {
-    status = iree_string_builder_append_cstring(&service->response, "}}");
-  }
-  if (iree_status_is_ok(status)) {
-    loom_serve_transcription_send(service, row, LOOM_SERVICE_TELEMETRY_REJECTED,
-                                  borrowed_status);
-  } else {
-    loom_serve_transcription_release(service, row, false,
-                                     LOOM_SERVICE_TELEMETRY_FAILED, status);
-  }
-  return status;
-}
-
-static iree_status_t loom_serve_transcription_fail(
-    loom_serve_recognition_service_t* service,
-    loom_serve_recognition_job_t* row, const iree_status_t borrowed_status) {
-  iree_string_view_t message = iree_status_message(borrowed_status);
-  if (!message.size) {
-    message = iree_make_cstring_view(
-        iree_status_code_string(iree_status_code(borrowed_status)));
-  }
-  const char* code = "500 Internal Server Error";
-  switch (iree_status_code(borrowed_status)) {
-    case IREE_STATUS_INVALID_ARGUMENT:
-    case IREE_STATUS_OUT_OF_RANGE:
-    case IREE_STATUS_UNIMPLEMENTED:
-      code = "400 Bad Request";
-      break;
-    case IREE_STATUS_RESOURCE_EXHAUSTED:
-    case IREE_STATUS_UNAVAILABLE:
-      code = "503 Service Unavailable";
-      break;
-    default:
-      break;
-  }
-  return loom_serve_transcription_reject(service, row, code, borrowed_status,
-                                         message);
+  return delivery_status;
 }
 
 static iree_status_t loom_serve_transcription_read_pcm(
     loom_serve_recognition_service_t* service,
     loom_serve_recognition_job_t* row) {
   const loom_serve_recognition_format_t format = service->generator.format;
-  if (row->request.audio.sample_rate == format.sample_rate) {
+  if (row->transcription.audio.sample_rate == format.sample_rate) {
     const uint64_t remaining =
-        row->request.audio.frame_count - row->input.pcm.offset;
+        row->transcription.audio.frame_count - row->input.pcm.offset;
     row->frame_count = iree_min(service->options.decode_frames, remaining);
-    IREE_RETURN_IF_ERROR(
-        loom_serve_audio_source_read(&row->request.audio, row->input.pcm.offset,
-                                     row->frame_count, row->samples));
+    IREE_RETURN_IF_ERROR(loom_serve_audio_source_read(
+        &row->transcription.audio, row->input.pcm.offset, row->frame_count,
+        row->samples));
     row->input.pcm.offset += row->frame_count;
-    row->decoded = row->input.pcm.offset == row->request.audio.frame_count;
+    row->decoded =
+        row->input.pcm.offset == row->transcription.audio.frame_count;
     return iree_ok_status();
   }
   loom_serve_audio_resampler_t* resampler = &row->input.pcm.resampler;
   if (!resampler->samples) {
     IREE_RETURN_IF_ERROR(loom_serve_audio_resampler_filter_initialize(
-        row->request.audio.sample_rate, format.sample_rate,
+        row->transcription.audio.sample_rate, format.sample_rate,
         service->options.conversion_limit, service->host_allocator,
         &row->input.pcm.filter));
     IREE_RETURN_IF_ERROR(loom_serve_audio_resampler_initialize(
@@ -339,17 +341,17 @@ static iree_status_t loom_serve_transcription_read_pcm(
     iree_host_size_t capacity = 0;
     float* input = loom_serve_audio_resampler_reserve(resampler, &capacity);
     const uint64_t remaining =
-        row->request.audio.frame_count - row->input.pcm.offset;
+        row->transcription.audio.frame_count - row->input.pcm.offset;
     const iree_host_size_t count =
         iree_min(remaining,
                  iree_min(capacity, service->options.decode_frames - received));
-    status = loom_serve_audio_source_read(&row->request.audio,
+    status = loom_serve_audio_source_read(&row->transcription.audio,
                                           row->input.pcm.offset, count, input);
     if (iree_status_is_ok(status)) {
       loom_serve_audio_resampler_commit(resampler, count);
       row->input.pcm.offset += count;
       received += count;
-      if (row->input.pcm.offset == row->request.audio.frame_count) {
+      if (row->input.pcm.offset == row->transcription.audio.frame_count) {
         loom_serve_audio_resampler_finish(resampler);
       }
     }
@@ -362,28 +364,35 @@ static iree_status_t loom_serve_transcription_cpu_run(
     iree_task_process_drain_result_t* result) {
   loom_serve_recognition_service_t* service = process->user_data;
   loom_serve_recognition_job_t* row = service->cpu.row;
+  const iree_time_t start = iree_time_now();
   result->completed = true;
   result->did_work = true;
-  if (row->request.audio.sample_rate) {
-    IREE_RETURN_IF_ERROR(loom_serve_transcription_read_pcm(service, row));
+  iree_status_t status = iree_ok_status();
+  if (row->transcription.audio.sample_rate) {
+    status = loom_serve_transcription_read_pcm(service, row);
   } else {
     if (!row->input.decoder) {
-      IREE_RETURN_IF_ERROR(loom_serve_audio_decoder_allocate(
-          row->request.audio.data, service->generator.format.sample_rate,
+      status = loom_serve_audio_decoder_allocate(
+          row->transcription.audio.data, service->generator.format.sample_rate,
           service->generator.format.channels, service->host_allocator,
-          &row->input.decoder));
+          &row->input.decoder);
     }
-    IREE_RETURN_IF_ERROR(loom_serve_audio_decoder_read(
-        row->input.decoder, service->options.decode_frames, row->samples,
-        &row->frame_count, &row->decoded));
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_audio_decoder_read(
+          row->input.decoder, service->options.decode_frames, row->samples,
+          &row->frame_count, &row->decoded);
+    }
   }
   // Decoded native F32 representation becomes the source ABI's F32LE at
   // this producer boundary. Little-endian targets eliminate these stores.
-  for (iree_host_size_t i = 0;
-       i < row->frame_count * service->generator.format.channels; ++i) {
-    iree_unaligned_store_le_f32(row->samples + i, row->samples[i]);
+  if (iree_status_is_ok(status)) {
+    for (iree_host_size_t i = 0;
+         i < row->frame_count * service->generator.format.channels; ++i) {
+      iree_unaligned_store_le_f32(row->samples + i, row->samples[i]);
+    }
   }
-  return iree_ok_status();
+  row->statistics.decode_ns += iree_time_now() - start;
+  return status;
 }
 
 static void loom_serve_transcription_cpu_complete(iree_task_process_t* process,
@@ -407,7 +416,8 @@ static void loom_serve_transcription_decode(
   for (iree_host_size_t i = 0; i < service->capacity; ++i) {
     const iree_host_size_t index = (service->cursor + i) % service->capacity;
     loom_serve_recognition_job_t* row = &service->rows[index];
-    if (!row->connection || !row->stream || row->decoded || row->frame_count ||
+    if (!row->id || !row->owns_transcription || !row->stream || row->decoded ||
+        row->frame_count ||
         loom_serve_recognition_stream_is_complete(row->stream)) {
       continue;
     }
@@ -424,57 +434,66 @@ static void loom_serve_transcription_decode(
   }
 }
 
-static iree_status_t loom_serve_transcription_accept(
-    void* self, loom_serve_http_connection_t* connection,
-    const loom_serve_http_request_t* request,
-    loom_runtime_service_flags_t flags) {
-  loom_serve_recognition_service_t* service = self;
-  loom_serve_recognition_job_t pending =
-      loom_serve_recognition_request_begin(service);
-  pending.connection = connection;
-  if (service->stopping || (flags & LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
-    return loom_serve_transcription_reject(
-        service, &pending, "503 Service Unavailable", iree_ok_status(),
-        IREE_SV("transcription is stopping"));
+loom_serve_transcription_options_t
+loom_serve_recognition_service_transcription_options(
+    const loom_serve_recognition_service_t* service) {
+  return (loom_serve_transcription_options_t){
+      .model = service->options.name,
+      .format = service->generator.format,
+      .host_allocator = service->host_allocator};
+}
+
+iree_status_t loom_serve_recognition_service_try_accept_transcription(
+    loom_serve_recognition_service_t* service,
+    loom_serve_transcription_t* transcription, iree_time_t arrival_time,
+    loom_serve_transcription_consumer_t* consumer, bool* out_accepted) {
+  *out_accepted = false;
+  if (service->stopping) {
+    return iree_make_status(IREE_STATUS_UNAVAILABLE,
+                            "transcription is stopping");
   }
-  if (!iree_string_view_equal(request->method, IREE_SV("POST")) ||
-      !iree_string_view_equal(request->path,
-                              IREE_SV("/v1/audio/transcriptions"))) {
-    return loom_serve_transcription_reject(
-        service, &pending, "404 Not Found", iree_ok_status(),
-        IREE_SV("unknown transcription endpoint"));
-  }
-  if (!request->multipart) {
-    return loom_serve_transcription_reject(
-        service, &pending, "415 Unsupported Media Type", iree_ok_status(),
-        IREE_SV("use multipart/form-data"));
-  }
-  iree_status_t status = loom_serve_transcription_parse(
-      loom_serve_http_multipart_parts(request->multipart),
-      service->options.name, service->generator.format, &pending.request);
-  if (iree_status_is_ok(status) &&
-      pending.request.normalized_frame_count > service->generator.frame_limit) {
-    status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                              "PCM upload exceeds the model input frame limit");
-  }
-  if (!iree_status_is_ok(status)) {
-    iree_status_t response =
-        loom_serve_transcription_fail(service, &pending, status);
-    iree_status_free(status);
-    return response;
+  if (transcription->normalized_frame_count > service->generator.frame_limit) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "PCM upload exceeds the model input frame limit");
   }
   for (iree_host_size_t i = 0; i < service->capacity; ++i) {
     if (!service->rows[i].id) {
-      service->rows[i] = pending;
+      service->rows[i] =
+          loom_serve_recognition_request_begin(service, arrival_time);
+      service->rows[i].statistics.uploaded_bytes =
+          transcription->audio_storage.data_length;
+      service->rows[i].transcription = *transcription;
+      service->rows[i].consumer = *consumer;
+      service->rows[i].owns_transcription = true;
+      *transcription = (loom_serve_transcription_t){0};
+      *consumer = (loom_serve_transcription_consumer_t){0};
+      *out_accepted = true;
       return iree_ok_status();
     }
   }
-  return loom_serve_transcription_reject(
-      service, &pending, "503 Service Unavailable", iree_ok_status(),
-      IREE_SV("transcription admission queue is full"));
+  return iree_ok_status();
 }
 
-static iree_status_t loom_serve_transcription_deliver(
+void loom_serve_recognition_service_decline_transcription(
+    loom_serve_recognition_service_t* service, iree_time_t arrival_time,
+    loom_serve_transcription_consumer_t* consumer,
+    const iree_status_t request_status) {
+  loom_serve_recognition_job_t row =
+      loom_serve_recognition_request_begin(service, arrival_time);
+  bool delivered = false;
+  iree_status_t delivery_status = loom_serve_transcription_consumer_end(
+      service, consumer, NULL, LOOM_SERVICE_TELEMETRY_REJECTED, NULL, NULL,
+      arrival_time, request_status, &delivered);
+  const loom_service_telemetry_outcome_t outcome =
+      !iree_status_is_ok(delivery_status) ? LOOM_SERVICE_TELEMETRY_FAILED
+      : delivered                         ? LOOM_SERVICE_TELEMETRY_REJECTED
+                                          : LOOM_SERVICE_TELEMETRY_CANCELLED;
+  loom_serve_recognition_request_end(
+      service, &row, outcome,
+      !iree_status_is_ok(delivery_status) ? delivery_status : request_status);
+  iree_status_free(delivery_status);
+}
+static void loom_serve_transcription_deliver(
     loom_serve_recognition_service_t* service,
     loom_serve_recognition_job_t* row) {
   // Typed sources may terminate an input session themselves. A finite upload
@@ -483,30 +502,16 @@ static iree_status_t loom_serve_transcription_deliver(
     iree_status_t status = iree_make_status(
         IREE_STATUS_FAILED_PRECONDITION,
         "recognition completed before the uploaded audio reached end-of-input");
-    iree_status_t response =
-        loom_serve_transcription_fail(service, row, status);
+    iree_status_t delivery_status = loom_serve_transcription_end(
+        service, row, NULL, LOOM_SERVICE_TELEMETRY_FAILED, status);
+    iree_status_free(delivery_status);
     iree_status_free(status);
-    return response;
+    return;
   }
-  iree_string_builder_reset(&service->response);
-  iree_status_t status = iree_string_builder_append_format(
-      &service->response,
-      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n\r\n",
-      row->request.text_response ? "text/plain; charset=utf-8"
-                                 : "application/json");
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_transcription_format(
-        loom_serve_recognition_stream_document(row->stream),
-        row->request.text_response, &service->response);
-  }
-  if (iree_status_is_ok(status)) {
-    loom_serve_transcription_send(
-        service, row, LOOM_SERVICE_TELEMETRY_COMPLETED, iree_ok_status());
-  } else {
-    loom_serve_transcription_release(service, row, false,
-                                     LOOM_SERVICE_TELEMETRY_FAILED, status);
-  }
-  return status;
+  iree_status_t delivery_status = loom_serve_transcription_end(
+      service, row, loom_serve_recognition_stream_document(row->stream),
+      LOOM_SERVICE_TELEMETRY_COMPLETED, iree_ok_status());
+  iree_status_free(delivery_status);
 }
 
 static iree_status_t loom_serve_recognition_advance(
@@ -529,33 +534,45 @@ static iree_status_t loom_serve_recognition_advance(
     service->cpu.row = NULL;
     *out_progress = true;
     if (!iree_status_is_ok(cpu_status)) {
-      if (service->stopping ||
-          loom_serve_http_connection_failed(row->connection)) {
-        loom_serve_transcription_release(
-            service, row, false, LOOM_SERVICE_TELEMETRY_CANCELLED, cpu_status);
-      } else {
-        status = loom_serve_transcription_fail(service, row, cpu_status);
-      }
+      iree_status_t delivery_status = loom_serve_transcription_end(
+          service, row, NULL, LOOM_SERVICE_TELEMETRY_FAILED, cpu_status);
+      iree_status_free(delivery_status);
       iree_status_free(cpu_status);
     }
   }
-  for (iree_host_size_t i = 0;
-       i < service->capacity && iree_status_is_ok(status); ++i) {
+  for (iree_host_size_t i = 0; i < service->capacity; ++i) {
     loom_serve_recognition_job_t* row = &service->rows[i];
-    if (!row->connection) {
+    if (!row->id || !row->owns_transcription) {
       continue;
     }
-    if (service->stopping ||
-        loom_serve_http_connection_failed(row->connection)) {
+    if (row != service->cpu.row && row->stream) {
+      // A source failure owns the terminal diagnostic even when the peer has
+      // concurrently disappeared or shutdown has begun.
+      iree_status_t stream_status =
+          loom_serve_recognition_stream_status(row->stream);
+      if (!iree_status_is_ok(stream_status)) {
+        iree_status_t delivery_status = loom_serve_transcription_end(
+            service, row, NULL, LOOM_SERVICE_TELEMETRY_FAILED, stream_status);
+        iree_status_free(delivery_status);
+        iree_status_free(stream_status);
+        *out_progress = true;
+        continue;
+      }
+      iree_status_free(stream_status);
+    }
+    const bool consumer_open =
+        row->consumer.vtable &&
+        row->consumer.vtable->is_open(row->consumer.self);
+    if (service->stopping || !consumer_open) {
+      loom_serve_transcription_consumer_discard(&row->consumer);
       if (row->stream) {
         loom_serve_recognition_stream_close(row->stream);
         row->stream = NULL;
         *out_progress = true;
       }
       if (row != service->cpu.row) {
-        loom_serve_transcription_release(service, row, false,
-                                         LOOM_SERVICE_TELEMETRY_CANCELLED,
-                                         iree_ok_status());
+        loom_serve_transcription_release(
+            service, row, LOOM_SERVICE_TELEMETRY_CANCELLED, iree_ok_status());
         *out_progress = true;
       }
       continue;
@@ -563,22 +580,12 @@ static iree_status_t loom_serve_recognition_advance(
     if (!row->stream || row == service->cpu.row) {
       continue;
     }
-    // A source failure stops input before asynchronous release completes.
-    // Preserve that result instead of replacing it with a late-write error.
-    iree_status_t stream_status =
-        loom_serve_recognition_stream_status(row->stream);
-    if (!iree_status_is_ok(stream_status)) {
-      status = loom_serve_transcription_fail(service, row, stream_status);
-      iree_status_free(stream_status);
-      *out_progress = true;
-      continue;
-    }
     if (loom_serve_recognition_stream_peek(row->stream)) {
       loom_serve_recognition_stream_consume(row->stream);
       *out_progress = true;
     }
     if (loom_serve_recognition_stream_is_complete(row->stream)) {
-      status = loom_serve_transcription_deliver(service, row);
+      loom_serve_transcription_deliver(service, row);
       *out_progress = true;
       continue;
     }
@@ -592,13 +599,21 @@ static iree_status_t loom_serve_recognition_advance(
               row->frame_count * channels * sizeof(float)),
           &accepted);
       if (!iree_status_is_ok(input_status)) {
-        status = loom_serve_transcription_fail(service, row, input_status);
+        iree_status_t delivery_status = loom_serve_transcription_end(
+            service, row, NULL, LOOM_SERVICE_TELEMETRY_FAILED, input_status);
+        iree_status_free(delivery_status);
         iree_status_free(input_status);
         *out_progress = true;
         continue;
       }
       row->frame_count -= accepted;
       row->frame_offset = row->frame_count ? row->frame_offset + accepted : 0;
+      const iree_time_t now = iree_time_now();
+      if (row->frame_count && !row->input_backpressure_start) {
+        row->input_backpressure_start = now;
+      } else if (!row->frame_count) {
+        loom_serve_transcription_end_input_backpressure(row, now);
+      }
       *out_progress |= accepted != 0;
     }
     if (row->decoded && !row->frame_count && !row->finished) {
@@ -609,12 +624,12 @@ static iree_status_t loom_serve_recognition_advance(
   }
   // FIFO host admission is independent of resident numerical batch order.
   bool admission_full = service->stopping;
-  while (!admission_full && iree_status_is_ok(status)) {
+  while (!admission_full) {
     loom_serve_recognition_job_t* queued = NULL;
     for (iree_host_size_t i = 0; i < service->capacity; ++i) {
       loom_serve_recognition_job_t* row = &service->rows[i];
-      if (row->connection && !row->stream && row != service->cpu.row &&
-          (!queued || row->id < queued->id)) {
+      if (row->id && row->owns_transcription && !row->stream &&
+          row != service->cpu.row && (!queued || row->id < queued->id)) {
         queued = row;
       }
     }
@@ -622,16 +637,21 @@ static iree_status_t loom_serve_recognition_advance(
       break;
     }
     iree_status_t admission = loom_serve_recognition_stream_service_try_open(
-        service->streams, &queued->request.request,
+        service->streams, &queued->transcription.request,
         (loom_serve_recognition_completion_t){0}, &queued->stream);
     if (iree_status_is_ok(admission) && queued->stream) {
+      queued->statistics.request_queue_ns =
+          loom_serve_recognition_stream_acceptance_time(queued->stream) -
+          queued->arrival;
       admission = iree_allocator_malloc_array(
           service->host_allocator,
           service->options.decode_frames * service->generator.format.channels,
           sizeof(float), (void**)&queued->samples);
     }
     if (!iree_status_is_ok(admission)) {
-      status = loom_serve_transcription_fail(service, queued, admission);
+      iree_status_t delivery_status = loom_serve_transcription_end(
+          service, queued, NULL, LOOM_SERVICE_TELEMETRY_FAILED, admission);
+      iree_status_free(delivery_status);
       iree_status_free(admission);
       *out_progress = true;
     } else {
@@ -728,13 +748,9 @@ loom_serve_service_t loom_serve_recognition_service_interface(
   return (loom_serve_service_t){
       .name = service->options.name,
       .runtime = {.self = service, .vtable = &vtable},
-      .accept = service->options.kind == LOOM_SERVICE_KIND_RECOGNITION
-                    ? loom_serve_transcription_accept
-                    : NULL,
       .try_open_recognition = loom_serve_recognition_try_open,
       .tokenizer = service->generator.tokenizer,
       .kind = service->options.kind,
-      .endpoint = loom_serve_service_endpoint(service->options.kind),
       .capabilities = {.input_modalities = {IREE_ARRAYSIZE(input), input},
                        .output_modalities =
                            outputs[service->generator.outputs]},
@@ -754,7 +770,9 @@ void loom_serve_recognition_service_free(
   for (iree_host_size_t i = 0; service->rows && i < service->capacity; ++i) {
     IREE_ASSERT(!service->rows[i].id);
   }
-  iree_string_builder_deinitialize(&service->response);
+  iree_string_builder_deinitialize(&service->delivery_scratch.response);
+  iree_string_builder_deinitialize(&service->delivery_scratch.metadata);
+  iree_string_builder_deinitialize(&service->delivery_scratch.body);
   iree_status_free(service->events.status);
   iree_slim_mutex_deinitialize(&service->events.mutex);
   iree_allocator_free(service->host_allocator, service->rows);
@@ -808,7 +826,12 @@ iree_status_t loom_serve_recognition_service_allocate(
   service->telemetry = telemetry;
   service->capacity = generator.request_capacity + options->pending_capacity;
   iree_slim_mutex_initialize(&service->events.mutex);
-  iree_string_builder_initialize(host_allocator, &service->response);
+  iree_string_builder_initialize(host_allocator,
+                                 &service->delivery_scratch.body);
+  iree_string_builder_initialize(host_allocator,
+                                 &service->delivery_scratch.metadata);
+  iree_string_builder_initialize(host_allocator,
+                                 &service->delivery_scratch.response);
   const loom_serve_recognition_stream_service_options_t recognition_options = {
       .name = options->name,
       .request_limit = options->request_limit,

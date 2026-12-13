@@ -6,6 +6,7 @@
 
 #include "common/init.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -143,12 +144,22 @@ static iree_status_t iree_hal_streaming_query_device_info(
 
   device->max_threads_per_block = iree_hal_streaming_u32_or_default(
       launch ? launch->maximum_workgroup_invocations : 0, 1024);
+  // HIP reports grid limits as signed integers and retains a 16-bit Y/Z
+  // compatibility contract. The same cache controls launch admission, so
+  // preserve smaller device limits while keeping reporting and validation in
+  // agreement.
+  static const uint32_t hip_max_grid_dim[3] = {
+      INT32_MAX,
+      UINT16_MAX,
+      UINT16_MAX,
+  };
   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(device->max_block_dim); ++i) {
     device->max_block_dim[i] = iree_hal_streaming_u32_or_default(
         launch ? launch->maximum_workgroup_size[i] : 0, i == 2 ? 64 : 1024);
-    device->max_grid_dim[i] = iree_hal_streaming_u32_or_default(
-        launch ? launch->maximum_workgroup_count[i] : 0,
-        i == 0 ? 2147483647u : 65535u);
+    const uint32_t device_max_grid_dim = iree_hal_streaming_u32_or_default(
+        launch ? launch->maximum_workgroup_count[i] : 0, hip_max_grid_dim[i]);
+    device->max_grid_dim[i] =
+        iree_min(device_max_grid_dim, hip_max_grid_dim[i]);
   }
 
   device->warp_size = iree_hal_streaming_u32_or_default(
@@ -294,6 +305,8 @@ static iree_status_t iree_hal_streaming_initialize_device(
   out_device->default_mem_pool = NULL;
   out_device->current_mem_pool = NULL;
 
+  iree_slim_mutex_initialize(&out_device->virtual_memory_source_mutex);
+
   iree_slim_mutex_initialize(&out_device->graph_memory_mutex);
   out_device->graph_memory_used_current = 0;
   out_device->graph_memory_used_high = 0;
@@ -354,6 +367,12 @@ static void iree_hal_streaming_deinitialize_device(
 
   iree_hal_streaming_graph_memory_deinitialize(device);
   iree_slim_mutex_deinitialize(&device->graph_memory_mutex);
+
+  for (size_t i = 0; i < IREE_HAL_STREAMING_VIRTUAL_MEMORY_SOURCE_COUNT; ++i) {
+    hrx_mem_pool_release(device->virtual_memory_sources[i]);
+    device->virtual_memory_sources[i] = NULL;
+  }
+  iree_slim_mutex_deinitialize(&device->virtual_memory_source_mutex);
 
   // Deinitialize primary context mutex.
   iree_slim_mutex_deinitialize(&device->primary_context_mutex);
@@ -746,7 +765,9 @@ void iree_hal_streaming_cleanup_global(void) {
   iree_hal_streaming_context_cleanup_thread(
       iree_hal_streaming_tls_get(device_registry->context_key));
 
-  // Detach registry ownership; caller-owned context references remain live.
+  // Detach the context list after the frontend has released every non-registry
+  // reference. Dropping these final list references below tears down all
+  // contexts before their device entries and HRX group.
   iree_slim_mutex_lock(&device_registry->context_list.mutex);
   iree_hal_streaming_context_t* context_head =
       device_registry->context_list.head;

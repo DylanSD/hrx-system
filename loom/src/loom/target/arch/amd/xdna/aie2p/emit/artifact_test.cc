@@ -11,16 +11,12 @@
 #include <string>
 #include <vector>
 
-#include "iree/hal/driver/amd/xdna/image/aie2p/npu2.h"
 #include "iree/hal/driver/amd/xdna/image/image.h"
+#include "iree/hal/driver/amd/xdna/image/target.h"
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
-#include "loom/codegen/low/text_asm.h"
-#include "loom/format/text/parser.h"
-#include "loom/ir/context.h"
-#include "loom/ops/op_registry.h"
-#include "loom/target/arch/amd/xdna/aie2p/descriptors/low_registry.h"
 #include "loom/target/arch/amd/xdna/aie2p/provider.h"
+#include "loom/target/arch/amd/xdna/array/artifact_test_base.h"
 #include "loom/target/arch/amd/xdna/error_catalog.h"
 #include "loom/testing/diagnostic_matchers.h"
 #include "loom/testing/module_ptr.h"
@@ -73,7 +69,7 @@ low.func.def target<amd.xdna.aie2p.core>(@core_target) abi(object_function) @con
 )";
 
 constexpr char kSharedResidentSource[] = R"(
-aie2p.target<array> @array_target {device_profile = "amd.xdna.strix_halo.17f0_11"}
+aie2p.target<array> @array_target {device_profile = "amd.xdna.strix_halo.17f0_11:2x6"}
 aie2p.target<core> @core_target {device_profile = "amd.xdna.strix_halo.17f0_11"}
 
 low.func.def retain target<amd.xdna.aie2p.array>(@array_target) abi(array_program) abi_layout({binding_count = 4}) @shared_resident() asm {
@@ -118,6 +114,7 @@ low.func.def target<amd.xdna.aie2p.core>(@core_target) abi(object_function) @for
 
 constexpr char kSharedConfigurationWorkerSource[] = R"(
 aie2p.target<configuration> @configuration_target {device_profile = "amd.xdna.strix_halo.17f0_11"}
+aie2p.target<configuration> @partition_target {device_profile = "amd.xdna.strix_halo.17f0_11:2x6"}
 aie2p.target<core> @core_target {device_profile = "amd.xdna.strix_halo.17f0_11"}
 
 low.func.def public retain target<amd.xdna.aie2p.configuration>(@configuration_target) abi(array_program) @first() asm {
@@ -126,7 +123,7 @@ low.func.def public retain target<amd.xdna.aie2p.configuration>(@configuration_t
   return
 }
 
-low.func.def public retain target<amd.xdna.aie2p.configuration>(@configuration_target) abi(array_program) @second() asm {
+low.func.def public retain target<amd.xdna.aie2p.configuration>(@partition_target) abi(array_program) @second() asm {
   %columns = constant 1 : reg<aie2p.config.scalar : i64>
   entry %columns, @initialize, @invoke
   return
@@ -254,88 +251,19 @@ low.func.def target<amd.xdna.aie2p.core>(@core_target) abi(object_function) @con
 }
 )";
 
-iree_status_t InitializeXdnaContext(loom_context_t* context) {
-  loom_context_initialize(iree_allocator_system(), context);
-  iree_status_t status = loom_op_registry_register_all_dialects(context);
-  if (iree_status_is_ok(status)) {
-    status = loom_aie2p_target_provider.register_context(context);
-  }
-  if (iree_status_is_ok(status)) {
-    status = loom_context_finalize(context);
-  }
-  if (!iree_status_is_ok(status)) {
-    loom_context_deinitialize(context);
-  }
-  return status;
-}
-
-class XdnaArtifactTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    iree_arena_block_pool_initialize(4096, iree_allocator_system(),
-                                     &module_block_pool_);
-    iree_arena_block_pool_initialize(4096, iree_allocator_system(),
-                                     &scratch_block_pool_);
-    iree_arena_initialize(&scratch_block_pool_, &scratch_arena_);
-    IREE_ASSERT_OK(InitializeXdnaContext(&context_));
-    loom_aie2p_low_descriptor_registry_initialize(&low_registry_);
-  }
-
-  void TearDown() override {
-    iree_hal_amd_xdna_image_free(image_);
-    loom_target_emit_artifact_release(&artifact_);
-    iree_byte_sequence_release(contents_);
-    loom_target_compile_report_deinitialize(&compile_report_);
-    loom_context_deinitialize(&context_);
-    iree_arena_deinitialize(&scratch_arena_);
-    iree_arena_block_pool_deinitialize(&scratch_block_pool_);
-    iree_arena_block_pool_deinitialize(&module_block_pool_);
-  }
-
-  iree_status_t ParseModule(iree_string_view_t source, ModulePtr* out_module) {
-    loom_text_parse_options_t options = {
-        .diagnostic_sink = {},
-        .max_errors = 20,
-    };
-    loom_low_descriptor_text_asm_environment_initialize(
-        &low_registry_.registry, &options.low_asm_environment);
-    loom_module_t* module = nullptr;
-    IREE_RETURN_IF_ERROR(
-        loom_text_parse(source, IREE_SV("xdna_artifact_test.loom"), &context_,
-                        &module_block_pool_, &options, &module));
-    *out_module = ModulePtr(module);
-    return iree_ok_status();
-  }
-
-  iree_arena_block_pool_t module_block_pool_;
-  iree_arena_block_pool_t scratch_block_pool_;
-  iree_arena_allocator_t scratch_arena_;
-  loom_context_t context_ = {};
-  loom_target_low_descriptor_registry_t low_registry_ = {};
-  loom_target_compile_report_t compile_report_ = {};
-  loom_target_emit_artifact_t artifact_ = {};
-  iree_byte_sequence_t* contents_ = nullptr;
-  iree_hal_amd_xdna_image_t* image_ = nullptr;
-};
+using XdnaArtifactTest =
+    ::loom::testing::XdnaArtifactTestBase<&loom_aie2p_target_provider,
+                                          &loom_aie2p_artifact_backend>;
 
 TEST_F(XdnaArtifactTest, EmitsPrivateRetainedControlFreeResidentProduct) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kResidentNeighborSource), &module));
 
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = &compile_report_,
-      .diagnostic_emitter = {},
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), {}, &compile_report_,
+                         iree_allocator_system(), &emitted));
   ASSERT_TRUE(emitted);
-  ASSERT_NE(contents_, nullptr);
+  ASSERT_NE(artifact_.contents, nullptr);
   EXPECT_EQ(compile_report_.artifact_kind,
             LOOM_TARGET_COMPILE_ARTIFACT_KIND_HAL_EXECUTABLE);
   EXPECT_TRUE(iree_string_view_equal(compile_report_.target_family_name,
@@ -343,13 +271,12 @@ TEST_F(XdnaArtifactTest, EmitsPrivateRetainedControlFreeResidentProduct) {
   EXPECT_TRUE(iree_string_view_equal(compile_report_.target_key,
                                      IREE_SV("amd.xdna.strix_halo.17f0_11")));
 
-  iree_hal_amd_xdna_aie2p_target_t image_target;
-  IREE_ASSERT_OK(iree_hal_amd_xdna_aie2p_npu2_target_initialize(
-      IREE_SV("amd.xdna.strix_halo.17f0_11"), 1, &image_target));
+  const auto image_target = iree_hal_amd_xdna_image_target_aie2p(
+      IREE_SV("amd.xdna.strix_halo.17f0_11"), 1);
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
-      contents_, &image_target, iree_allocator_system(), &image_));
-  iree_byte_sequence_release(contents_);
-  contents_ = nullptr;
+      artifact_.contents, &image_target, iree_allocator_system(), &image_));
+  iree_byte_sequence_release(artifact_.contents);
+  artifact_.contents = nullptr;
 
   uint32_t entry_ordinal = UINT32_MAX;
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_find_entry(
@@ -376,36 +303,26 @@ TEST_F(XdnaArtifactTest, CompilesSharedResidentProgramOnceForMultipleTiles) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kSharedResidentSource), &module));
 
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = &compile_report_,
-      .diagnostic_emitter = {},
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), {}, &compile_report_,
+                         iree_allocator_system(), &emitted));
   ASSERT_TRUE(emitted);
-  ASSERT_NE(contents_, nullptr);
+  ASSERT_NE(artifact_.contents, nullptr);
   EXPECT_EQ(compile_report_.entry_rows.count, 1u);
   std::vector<uint8_t> artifact_storage(
-      (iree_host_size_t)iree_byte_sequence_length(contents_));
+      (iree_host_size_t)iree_byte_sequence_length(artifact_.contents));
   IREE_ASSERT_OK(iree_byte_sequence_read(
-      contents_, 0,
+      artifact_.contents, 0,
       iree_make_byte_span(artifact_storage.data(), artifact_storage.size())));
   const iree_const_byte_span_t artifact_bytes = iree_make_const_byte_span(
       artifact_storage.data(), artifact_storage.size());
   EXPECT_TRUE(ContainsCString(artifact_bytes, "shared_resident$worker$0"));
   EXPECT_TRUE(ContainsCString(artifact_bytes, "shared_resident$worker$1"));
 
-  iree_hal_amd_xdna_aie2p_target_t image_target;
-  IREE_ASSERT_OK(iree_hal_amd_xdna_aie2p_npu2_target_initialize(
-      IREE_SV("amd.xdna.strix_halo.17f0_11"), 1, &image_target));
+  const auto image_target = iree_hal_amd_xdna_image_target_aie2p(
+      IREE_SV("amd.xdna.strix_halo.17f0_11"), 2);
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
-      contents_, &image_target, iree_allocator_system(), &image_));
+      artifact_.contents, &image_target, iree_allocator_system(), &image_));
   uint32_t entry_ordinal = UINT32_MAX;
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_find_entry(
       image_, IREE_SV("shared_resident"), &entry_ordinal));
@@ -416,20 +333,11 @@ TEST_F(XdnaArtifactTest, CompilesSharedConfigurationWorkerOnce) {
   IREE_ASSERT_OK(
       ParseModule(IREE_SV(kSharedConfigurationWorkerSource), &module));
 
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = &compile_report_,
-      .diagnostic_emitter = {},
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), {}, &compile_report_,
+                         iree_allocator_system(), &emitted));
   ASSERT_TRUE(emitted);
-  ASSERT_NE(contents_, nullptr);
+  ASSERT_NE(artifact_.contents, nullptr);
   EXPECT_EQ(compile_report_.entry_rows.count, 1u);
   EXPECT_EQ(compile_report_.pipeline_plans.count, 2u);
   iree_host_size_t plan_count = 0;
@@ -445,16 +353,53 @@ TEST_F(XdnaArtifactTest, CompilesSharedConfigurationWorkerOnce) {
   }
   EXPECT_EQ(plan_count, 2u);
 
-  iree_hal_amd_xdna_aie2p_target_t image_target;
-  IREE_ASSERT_OK(iree_hal_amd_xdna_aie2p_npu2_target_initialize(
-      IREE_SV("amd.xdna.strix_halo.17f0_11"), 1, &image_target));
+  const auto image_target = iree_hal_amd_xdna_image_target_aie2p(
+      IREE_SV("amd.xdna.strix_halo.17f0_11"), 2);
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
-      contents_, &image_target, iree_allocator_system(), &image_));
+      artifact_.contents, &image_target, iree_allocator_system(), &image_));
   uint32_t entry_ordinal = UINT32_MAX;
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_find_entry(image_, IREE_SV("first"),
                                                     &entry_ordinal));
   IREE_ASSERT_OK(iree_hal_amd_xdna_image_find_entry(image_, IREE_SV("second"),
                                                     &entry_ordinal));
+}
+
+TEST_F(XdnaArtifactTest, ChecksBothPartitionAndAuthoredEntryBounds) {
+  struct Case {
+    // Complete array source with an exact two-column target.
+    const char* source;
+    // Constant selecting either a physical column or the extent of an entry.
+    const char* operand;
+    // Invalid replacement for the single digit following the operand.
+    char value;
+    // Which placement constraint was violated.
+    const loom_error_def_t* error;
+  };
+  const Case cases[] = {
+      {kSharedResidentSource, "%column = constant.u32 ", '2',
+       LOOM_ERR_XDNA_013},
+      {kSharedConfigurationWorkerSource, "%columns = constant ", '3',
+       LOOM_ERR_XDNA_041},
+      {kSharedConfigurationWorkerSource, "%column = constant ", '1',
+       LOOM_ERR_XDNA_046},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.operand);
+    std::string source = test_case.source;
+    const size_t position = source.find(test_case.operand);
+    ASSERT_NE(position, std::string::npos);
+    source[position + std::strlen(test_case.operand)] = test_case.value;
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_null(), &emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_FALSE(capture.emissions.empty());
+    EXPECT_EQ(capture.emissions[0].error, test_case.error);
+  }
 }
 
 TEST_F(XdnaArtifactTest, RejectsHelperOwnedStorageAndImportsBeforeEmission) {
@@ -483,16 +428,9 @@ TEST_F(XdnaArtifactTest, RejectsHelperOwnedStorageAndImportsBeforeEmission) {
     IREE_ASSERT_OK(
         ParseModule(iree_make_cstring_view(source.c_str()), &module));
     DiagnosticEmissionCapture capture;
-    const loom_aie2p_xdna_artifact_request_t request = {
-        .module = module.get(),
-        .low_descriptor_registry = &low_registry_.registry,
-        .diagnostic_emitter = capture.emitter(),
-        .scratch_arena = &scratch_arena_,
-        .allocator = iree_allocator_null(),
-    };
     bool emitted = false;
-    IREE_ASSERT_OK(
-        loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_null(), &emitted));
     EXPECT_FALSE(emitted);
     ASSERT_FALSE(capture.emissions.empty());
     EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_065);
@@ -510,16 +448,9 @@ TEST_F(XdnaArtifactTest, DiagnosesUnrepresentableStackFrameBeforeEncoding) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .low_descriptor_registry = &low_registry_.registry,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                         iree_allocator_system(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_FALSE(capture.emissions.empty());
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_064);
@@ -529,18 +460,9 @@ TEST_F(XdnaArtifactTest, RejectsNonArtifactEntryRootWithDiagnostic) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kCoreRootSource), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = nullptr,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_null(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                         iree_allocator_null(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_EQ(capture.emissions.size(), 1u);
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_053);
@@ -553,18 +475,9 @@ TEST_F(XdnaArtifactTest, RejectsGenericProfileWithDiagnostic) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kGenericProfileSource), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = nullptr,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_null(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                         iree_allocator_null(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_EQ(capture.emissions.size(), 1u);
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_054);
@@ -576,18 +489,9 @@ TEST_F(XdnaArtifactTest, RejectsMixedProfilesWithDiagnostic) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kMixedProfileSource), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = nullptr,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_null(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                         iree_allocator_null(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_EQ(capture.emissions.size(), 1u);
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_055);
@@ -602,18 +506,9 @@ TEST_F(XdnaArtifactTest, RejectsEmptyArrayWithDiagnostic) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kEmptyArraySource), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = nullptr,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_null(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                         iree_allocator_null(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_EQ(capture.emissions.size(), 1u);
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_018);
@@ -627,18 +522,9 @@ TEST_F(XdnaArtifactTest, RejectsAggregateBindingCountBeforeResidentCompile) {
   IREE_ASSERT_OK(
       ParseModule(IREE_SV(kAggregateBindingOverflowSource), &module));
   DiagnosticEmissionCapture capture;
-  const loom_aie2p_xdna_artifact_request_t request = {
-      .module = module.get(),
-      .function_versions = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .compile_report = &compile_report_,
-      .diagnostic_emitter = capture.emitter(),
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
-  IREE_ASSERT_OK(
-      loom_aie2p_xdna_compile_artifact(&request, &emitted, &contents_));
+  IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), &compile_report_,
+                         iree_allocator_system(), &emitted));
   EXPECT_FALSE(emitted);
   ASSERT_EQ(capture.emissions.size(), 1u);
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_056);
@@ -655,24 +541,9 @@ TEST_F(XdnaArtifactTest, RetainsArrayTargetBundleForHalExecution) {
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(IREE_SV(kResidentNeighborSource), &module));
 
-  const loom_target_emit_request_t request = {
-      .target_environment = nullptr,
-      .low_descriptor_registry = &low_registry_.registry,
-      .module = module.get(),
-      .function_versions = nullptr,
-      .option_chain = nullptr,
-      .identifier = IREE_SV("module.xdna"),
-      .artifact_manifest = {},
-      .flags = LOOM_TARGET_EMIT_REQUEST_FLAG_RETAIN_TARGET_BUNDLE,
-      .compile_report = nullptr,
-      .diagnostic_emitter = {},
-      .max_errors = 0,
-      .scratch_arena = &scratch_arena_,
-      .allocator = iree_allocator_system(),
-  };
   bool emitted = false;
   IREE_ASSERT_OK(
-      loom_aie2p_xdna_artifact_emitter.emit(&request, &emitted, &artifact_));
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
   ASSERT_TRUE(emitted);
   ASSERT_NE(artifact_.target_bundle, nullptr);
   ASSERT_NE(artifact_.target_bundle->export_plan, nullptr);

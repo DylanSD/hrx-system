@@ -138,9 +138,12 @@ void loom_serve_text_telemetry_request_end(
                                   value.counters.input_tokens,
                                   telemetry->failure);
   } else {
-    loom_serve_text_telemetry_end_diagnostic(telemetry, receipt, outcome,
-                                             value.counters.input_tokens,
-                                             &session->request.diagnostic);
+    const loom_service_telemetry_diagnostic_t* diagnostic =
+        session->request.publication.diagnostic.code
+            ? &session->request.publication.diagnostic
+            : &session->request.diagnostic;
+    loom_serve_text_telemetry_end_diagnostic(
+        telemetry, receipt, outcome, value.counters.input_tokens, diagnostic);
   }
 }
 
@@ -165,8 +168,10 @@ void loom_serve_text_telemetry_epoch(
     loom_serve_text_heartbeat_t* heartbeat,
     loom_service_text_schedule_mode_t schedule_mode,
     loom_service_text_packing_mode_t packing_mode,
+    iree_duration_t scheduling_quantum_target,
+    const loom_serve_text_scheduling_quantum_publication_t* publication,
     const loom_serve_text_epoch_t* cohort,
-    loom_serve_text_session_t* const* sessions) {
+    loom_serve_text_session_t* const* sessions, iree_time_t completed) {
   const iree_host_size_t count = cohort->count;
   const loom_serve_text_span_t* spans = cohort->spans;
   const loom_serve_text_result_t* results = cohort->results;
@@ -184,7 +189,6 @@ void loom_serve_text_telemetry_epoch(
   bool proposal_counts_known = true;
   uint64_t scheduled_tokens = cohort->continuation_token_count;
   loom_service_text_statistics_t* state = &heartbeat->snapshot;
-  const iree_time_t completed = iree_time_now();
   for (iree_host_size_t i = 0; i < count; ++i) {
     loom_serve_text_session_t* session = sessions[spans[i].row_index];
     const bool prefill = cohort->prefill[i];
@@ -198,8 +202,28 @@ void loom_serve_text_telemetry_epoch(
     verification_count += results[i].verification_count;
     proposal_counts_known &= results[i].proposal_count != UINT32_MAX;
     proposed_tokens += results[i].proposal_count;
-    accepted_drafts += results[i].consumed_count - results[i].known_count -
-                       results[i].verification_count;
+    const iree_host_size_t accepted = results[i].consumed_count -
+                                      results[i].known_count -
+                                      results[i].verification_count;
+    accepted_drafts += accepted;
+    session->request.completed.processed_input_tokens +=
+        prefill ? results[i].known_count : 0;
+    if (results[i].output_count) {
+      if (!session->request.completed.first_output_time) {
+        session->request.completed.first_output_time = completed;
+      } else if (completed != session->request.completed.first_output_time) {
+        session->request.completed.timed_output_tokens +=
+            results[i].output_count;
+      }
+      session->request.completed.last_output_time = completed;
+    }
+    if (results[i].proposal_count == UINT32_MAX) {
+      session->request.completed.draft_counts_unknown = true;
+    } else {
+      session->request.completed.proposed_draft_tokens +=
+          results[i].proposal_count;
+    }
+    session->request.completed.accepted_draft_tokens += accepted;
     session->request.counters.input_tokens += results[i].consumed_count;
     session->request.counters.output_tokens += results[i].output_count;
     ++session->request.counters.batches;
@@ -254,6 +278,10 @@ void loom_serve_text_telemetry_epoch(
       .spans = count,
       .schedule_mode = schedule_mode,
       .packing_mode = packing_mode,
+      .scheduling_quantum_state = publication->selection.state,
+      .scheduling_quantum_contended = publication->demand.contended,
+      .minimum_scheduled_tokens =
+          (uint32_t)publication->demand.minimum_token_count,
       .scheduled_tokens = scheduled_tokens,
       .prefill_tokens = prefill_count,
       .decode_tokens = decode_count,
@@ -264,7 +292,9 @@ void loom_serve_text_telemetry_epoch(
       .continued_prefill_tokens = continued_prefill_count,
       .verifications = verification_count,
       .accepted_draft_inputs = accepted_drafts,
-      .proposed_tokens = proposed_tokens};
+      .proposed_tokens = proposed_tokens,
+      .selected_token_limit = (uint32_t)publication->selection.token_limit,
+      .scheduling_quantum_target_ns = (uint64_t)scheduling_quantum_target};
   loom_service_text_record(telemetry->stream, &LOOM_SERVICE_TEXT_EPOCH, 0,
                            &value, sizeof(value));
 }

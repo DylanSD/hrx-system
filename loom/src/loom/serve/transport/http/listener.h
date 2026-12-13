@@ -19,28 +19,31 @@ extern "C" {
 // Owns accept/cancellation storage, never the accepted HTTP connections. At
 // shared capacity it retains one unadmitted carrier and waits asynchronously;
 // further peers stay in the configured kernel backlog.
-// Registered receive pools grow to peak overlap and recycle after carrier
-// retirement. Acquired slots retain their cache independently of this listener.
+// Accepted stream carriers receive directly into request-parser-owned storage.
 typedef struct loom_serve_http_listener_t loom_serve_http_listener_t;
 
 typedef struct loom_serve_http_listener_options_t {
   // Numeric IPv4 host:port, [IPv6]:port, or unix:path; borrowed during create.
   iree_string_view_t address;
+  // API operations and dashboard pages granted to connections on this binding.
+  loom_serve_http_access_t access;
   // Dense entry in the server's shared proactor pool, not a private I/O thread.
   iree_host_size_t proactor_index;
   // Kernel listen backlog, independent of the shared HTTP connection budget.
   int backlog;
-  // Bytes in each exclusive receive buffer, reused after connection retirement.
-  iree_host_size_t receive_buffer_size;
-  // Receive buffers per connection; power of two for provided-buffer backends.
-  iree_host_size_t receive_buffer_count;
   // Per-connection bounded send admission and generated-prefix storage.
   iree_net_stream_carrier_options_t send;
 } loom_serve_http_listener_options_t;
 
-// Loopback port 8080, backlog 64, four 16 KiB receive buffers and eight sends.
+// Loopback port 8080, backlog 64, and eight admitted sends per connection.
 loom_serve_http_listener_options_t loom_serve_http_listener_options_default(
     void);
+
+// Sets the address and access from [grant[+grant...]@]address. A bare address
+// uses the trusted default. Page grants include their corresponding API grant.
+// Returned address storage borrows the argument through listener creation.
+iree_status_t loom_serve_http_listener_parse_binding(
+    iree_string_view_t binding, loom_serve_http_listener_options_t* options);
 
 // Binds and begins accepting on shared I/O infrastructure. The server outlives
 // this listener. Multiple listeners may target the same server. Bind failure

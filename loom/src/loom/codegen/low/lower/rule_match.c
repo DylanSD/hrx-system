@@ -26,9 +26,11 @@
 #include "loom/ops/encoding/storage.h"
 #include "loom/ops/index/ops.h"
 #include "loom/ops/op_defs.h"
+#include "loom/ops/vector/fragment.h"
 #include "loom/ops/vector/ops.h"
 #include "loom/ops/vector/storage.h"
 #include "loom/target/registers.h"
+#include "loom/util/fact_extensions.h"
 
 static const loom_low_lower_rule_span_t* loom_low_lower_rule_set_find_span(
     const loom_low_lower_rule_set_t* rule_set, loom_op_kind_t source_op_kind) {
@@ -764,15 +766,14 @@ static bool loom_low_lower_rule_value_storage_schema(
     loom_value_fact_storage_schema_t* out_storage_schema) {
   const loom_value_id_t value_id = loom_low_lower_rule_source_value(
       match_context->module, rule_set, source_op, value_ref_index);
-  if (match_context->fact_table != NULL) {
-    loom_value_fact_encoding_summary_t summary = {0};
-    if (loom_value_facts_query_encoding_summary(
-            &match_context->fact_table->context,
-            loom_value_fact_table_lookup(match_context->fact_table, value_id),
-            &summary)) {
-      *out_storage_schema = summary.storage_schema;
-      return true;
-    }
+  // Fragment facts describe the encoded payload even when the vector's
+  // element type only describes the physical bytes.
+  if (match_context->fact_table &&
+      loom_vector_facts_query_payload_storage_schema(
+          &match_context->fact_table->context,
+          loom_value_fact_table_lookup(match_context->fact_table, value_id),
+          out_storage_schema)) {
+    return true;
   }
   const loom_type_t type =
       loom_low_lower_rule_match_value_type(match_context, value_id);
@@ -1076,34 +1077,6 @@ static iree_status_t loom_low_lower_rule_guard_matches(
       }
       return iree_ok_status();
     }
-    case LOOM_LOW_LOWER_GUARD_INDEX_LIST_ELEMENTS_RANGE: {
-      const loom_value_slice_t indices = loom_op_operand_field_span(
-          loom_op_vtable(match_context->module, source_op), source_op,
-          guard->selector.index_list.operand_index);
-      const loom_attribute_t static_indices =
-          loom_op_const_attrs(source_op)[guard->selector.index_list.attr_index];
-      const loom_low_lower_guard_payload_t* payload =
-          loom_low_lower_rule_set_guard_payload(rule_set, guard);
-      uint16_t dynamic_index = 0;
-      for (uint16_t i = 0; i < static_indices.count; ++i) {
-        const int64_t coordinate = static_indices.i64_array[i];
-        if (coordinate == INT64_MIN) {
-          loom_value_facts_t facts = loom_value_facts_unknown();
-          if (!loom_low_lower_rule_integer_element_range_facts(
-                  match_context->module, match_context->fact_table,
-                  indices.values[dynamic_index++], &facts) ||
-              facts.range_lo < payload->i64_range.minimum ||
-              facts.range_hi > payload->i64_range.maximum) {
-            return iree_ok_status();
-          }
-        } else if (coordinate < payload->i64_range.minimum ||
-                   coordinate > payload->i64_range.maximum) {
-          return iree_ok_status();
-        }
-      }
-      *out_matches = true;
-      return iree_ok_status();
-    }
     case LOOM_LOW_LOWER_GUARD_DESCRIPTOR_AVAILABLE:
       return loom_low_lower_rule_descriptor_available(
           match_context, rule_set, guard->selector.descriptor.descriptor_ref,
@@ -1351,6 +1324,18 @@ static iree_status_t loom_low_lower_rule_guard_matches(
           payload->i64_range.maximum);
       return iree_ok_status();
     }
+    case LOOM_LOW_LOWER_GUARD_VALUE_POSITIVE_NORMAL_FINITE: {
+      const loom_value_id_t value = loom_low_lower_rule_source_value(
+          match_context->module, rule_set, source_op,
+          guard->selector.value.value_ref_index);
+      *out_matches =
+          match_context->fact_table &&
+          loom_value_facts_all_positive_normal_finite(
+              &match_context->fact_table->context,
+              loom_low_lower_rule_match_value_type(match_context, value),
+              loom_value_fact_table_lookup(match_context->fact_table, value));
+      return iree_ok_status();
+    }
     case LOOM_LOW_LOWER_GUARD_VALUE_NOT_NAN: {
       const loom_value_id_t value_id = loom_low_lower_rule_source_value(
           match_context->module, rule_set, source_op,
@@ -1361,9 +1346,10 @@ static iree_status_t loom_low_lower_rule_guard_matches(
       return iree_ok_status();
     }
     case LOOM_LOW_LOWER_GUARD_VALUE_NOT_SUBNORMAL_OR_INSTANCE_FLAGS_HAS_ALL: {
-      if (iree_all_bits_set(
-              source_op->instance_flags,
-              loom_low_lower_rule_set_guard_payload(rule_set, guard)->u64)) {
+      const uint64_t permission =
+          loom_low_lower_rule_set_guard_payload(rule_set, guard)->u64;
+      if (permission &&
+          iree_all_bits_set(source_op->instance_flags, permission)) {
         *out_matches = true;
         return iree_ok_status();
       }

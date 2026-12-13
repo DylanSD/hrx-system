@@ -67,7 +67,8 @@ class ChannelCompletionTest : public ::testing::Test {
         loom_named_attr_slice_empty(), {0, symbol}, arguments,
         IREE_ARRAYSIZE(arguments),
         /*signature_flags=*/iree_const_byte_span_empty(), nullptr, 0, nullptr,
-        0, nullptr, 0, LOOM_LOCATION_UNKNOWN, &function_));
+        0, loom_parameterized_attr_array_empty(), nullptr, 0,
+        LOOM_LOCATION_UNKNOWN, &function_));
     region_ = loom_func_def_body(function_);
     loom_builder_enter_region(&builder_, function_, region_);
     const auto* argument_ids = loom_region_entry_block(region_)->arg_ids;
@@ -234,6 +235,7 @@ class ChannelCompletionTest : public ::testing::Test {
       EXPECT_EQ(completion_.actions[index].credits, action.credits);
       EXPECT_EQ(completion_.actions[index].maximum_admissions,
                 action.maximum_admissions);
+      EXPECT_EQ(completion_.actions[index].held_slots, action.held_slots);
       ++index;
     }
   }
@@ -368,7 +370,7 @@ TEST_F(ChannelCompletionTest, AmbiguousJoinInvalidatesForwardedPayload) {
   Release(first_read);
   Release(second_read);
   Return();
-  ExpectActions({{0, 2}, {0, 2}, {1, 2}, {1, 2}});
+  ExpectActions({{0, 2}, {0, 2, 1}, {1, 2}, {1, 2}});
   ExpectPayloadRecord(first_payload, first_read, 2);
   ExpectPayloadRecord(second_payload, second_read, 2);
   ExpectNoPayloadRecord(selected_payload);
@@ -479,7 +481,7 @@ TEST_F(ChannelCompletionTest, DeferredPrefixPreservesTotalAdmissions) {
   Publish(later);
   Publish(earlier);
   Return();
-  ExpectActions({{0, 2}, {0, 2}, {0, 2}, {2, 2}});
+  ExpectActions({{0, 2}, {0, 2, 1}, {0, 2}, {2, 2}});
 }
 
 TEST_F(ChannelCompletionTest, LaterReadCannotReturnTheEarlierRecordsCredit) {
@@ -488,7 +490,17 @@ TEST_F(ChannelCompletionTest, LaterReadCannotReturnTheEarlierRecordsCredit) {
   Release(later);
   Release(earlier);
   Return();
-  ExpectActions({{0, 2}, {0, 2}, {0, 2}, {2, 2}});
+  ExpectActions({{0, 2}, {0, 2, 1}, {0, 2}, {2, 2}});
+}
+
+TEST_F(ChannelCompletionTest, DeferredPublicationsStillOccupySlots) {
+  const auto earlier = Reserve(first_);
+  Publish(Reserve(first_));
+  const auto later = Reserve(first_);
+  Publish(earlier);
+  Publish(later);
+  Return();
+  ExpectActions({{0, 3}, {0, 3, 1}, {0, 3}, {0, 3, 2}, {2, 3}, {1, 3}});
 }
 
 TEST_F(ChannelCompletionTest, BranchesCompleteTheirOwnPublicationPrefixes) {
@@ -513,7 +525,7 @@ TEST_F(ChannelCompletionTest, BranchesCompleteTheirOwnPublicationPrefixes) {
   // With no execution-count proof, the admission bound sums all four static
   // sites. Credit deltas still follow each branch's own publication order.
   ExpectActions(
-      {{0, 4}, {0, 4}, {1, 4}, {1, 4}, {0, 4}, {0, 4}, {0, 4}, {2, 4}});
+      {{0, 4}, {0, 4, 1}, {1, 4}, {1, 4}, {0, 4}, {0, 4, 1}, {0, 4}, {2, 4}});
 }
 
 }  // namespace

@@ -28,6 +28,8 @@
 extern "C" {
 #endif
 
+typedef struct loom_target_math_source_function_t
+    loom_target_math_source_function_t;
 typedef struct loom_target_math_policy_t loom_target_math_policy_t;
 typedef struct loom_target_math_policy_registry_t
     loom_target_math_policy_registry_t;
@@ -79,10 +81,12 @@ typedef enum loom_target_math_op_e {
   LOOM_TARGET_MATH_OP_TANF = 42,
   LOOM_TARGET_MATH_OP_ERFCF = 43,
   LOOM_TARGET_MATH_OP_REMF = 44,
+  LOOM_TARGET_MATH_OP_SINPIF = 45,
+  LOOM_TARGET_MATH_OP_COSPIF = 46,
 } loom_target_math_op_t;
 
 // Number of operation ordinals available to operation-indexed policy tables.
-#define LOOM_TARGET_MATH_OP_COUNT ((int)LOOM_TARGET_MATH_OP_REMF + 1)
+#define LOOM_TARGET_MATH_OP_COUNT ((int)LOOM_TARGET_MATH_OP_COSPIF + 1)
 
 typedef enum loom_target_math_lane_domain_e {
   LOOM_TARGET_MATH_LANE_DOMAIN_UNKNOWN = 0,
@@ -174,16 +178,30 @@ enum loom_target_math_recipe_e {
   LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_TWO = 23,
   LOOM_TARGET_MATH_RECIPE_TRIGONOMETRIC_F32 = 24,
   LOOM_TARGET_MATH_RECIPE_PRESERVE_TRIGONOMETRIC_ZEROS = 25,
-  LOOM_TARGET_MATH_RECIPE_APPROXIMATE_LOGARITHM = 26,
-  LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL = 27,
+  LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_LOGARITHM = 26,
+  LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_EXPONENTIAL = 27,
+  LOOM_TARGET_MATH_RECIPE_FOLDED_TURNS = 28,
+  // Evaluate FP8 division with a guarded intermediate rounding precision.
+  LOOM_TARGET_MATH_RECIPE_FP8_QUOTIENT_F32 = 29,
+  // Use only finite nonzero F32 operands and reconstruct FP8 special results.
+  LOOM_TARGET_MATH_RECIPE_FP8_FINITE_ARITHMETIC = 30,
+  // Reduce FP8 or binary16 magnitudes using 32-bit unsigned remainders.
+  LOOM_TARGET_MATH_RECIPE_REMAINDER_U32 = 31,
+  LOOM_TARGET_MATH_RECIPE_REDUCED_RADIANS = 32,
+  // Reduce exact counts of binary16 minimum subnormals in one 64-bit word.
+  LOOM_TARGET_MATH_RECIPE_REMAINDER_U64 = 33,
+  // Rescale native binary32 exp2 when its output would be subnormal.
+  LOOM_TARGET_MATH_RECIPE_GRADUAL_EXP2_F32 = 34,
+  // Evaluate a small dyadic power whose exponent was proved constant.
+  LOOM_TARGET_MATH_RECIPE_FIXED_POWER = 35,
 };
 
 // Number of recipe ordinals available to recipe-indexed metadata tables.
 #define LOOM_TARGET_MATH_RECIPE_COUNT \
-  ((int)LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL + 1)
+  ((int)LOOM_TARGET_MATH_RECIPE_FIXED_POWER + 1)
 
-// Packed policy-table sentinel selecting REJECT instead of KEEP or REWRITE.
-#define LOOM_TARGET_MATH_POLICY_RECIPE_REJECT UINT8_C(31)
+// Reserved byte selecting REJECT in a policy rule instead of a recipe.
+#define LOOM_TARGET_MATH_POLICY_RECIPE_REJECT UINT8_MAX
 
 // Representation used to evaluate a target-neutral math recipe.
 typedef uint8_t loom_target_math_evaluation_kind_t;
@@ -404,6 +422,9 @@ typedef struct loom_target_math_policy_table_t {
   loom_string_pool_t constraint_strings;
   // One-based evaluation descriptors referenced by rules.
   const loom_target_math_evaluation_t* evaluations;
+  // Source-width pairs indexed by loom_target_math_source_id_t for the
+  // REDUCED_RADIANS recipe. NULL for targets with other realizations.
+  const loom_target_math_source_function_t* reduced_radians;
   // One-based target feature masks referenced by rule matches.
   const uint64_t* target_feature_masks;
   // One-based policy feature masks referenced by rule matches.

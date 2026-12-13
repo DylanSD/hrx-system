@@ -132,6 +132,9 @@ def _op_semantics_row(op: Op, condition_refinement_index: int = 0) -> list[str]:
         row.append(f".eager_execution_cost = {op.eager_execution_cost},")
     if op.lifetime_effects_only:
         row.append(".lifetime_effects_only = true,")
+    if op.source_function_types:
+        types = " | ".join(f"LOOM_SCALAR_TYPE_SET_{kind.name}" for kind in op.source_function_types)
+        row.append(f".source_function_types = {types},")
     if op.invocation_input:
         row.append(".invocation_input = true,")
     if op.callable_effect_contract is not None:
@@ -468,6 +471,8 @@ def _emit_attr_descriptor_table(
             flags_parts.append("LOOM_ATTR_OPTIONAL")
         if parameter.elide_default:
             flags_parts.append("LOOM_ATTR_ELIDE_DEFAULT")
+        if parameter.elide_empty:
+            flags_parts.append("LOOM_ATTR_ELIDE_EMPTY")
         if parameter.open_enum:
             flags_parts.append("LOOM_ATTR_OPEN_ENUM")
         if parameter.bare_identifier:
@@ -1049,6 +1054,8 @@ def generate_tables_c(
                     flag_names.append("LOOM_ATTR_OPTIONAL")
                 if attr_def.elide_default:
                     flag_names.append("LOOM_ATTR_ELIDE_DEFAULT")
+                if attr_def.elide_empty:
+                    flag_names.append("LOOM_ATTR_ELIDE_EMPTY")
                 if attr_def.open_enum:
                     flag_names.append("LOOM_ATTR_OPEN_ENUM")
                 if attr_def.executable_predicates:

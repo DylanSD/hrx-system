@@ -92,6 +92,12 @@ iree_status_t loom_vector_descriptor_to_scalar_rewrite_op(
     loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
     bool* out_rewritten);
 
+// Uses the same lane program, but emits a counted loop when a static result
+// exceeds |max_unrolled_lanes|. Input vectors stay live across loop iterations.
+iree_status_t loom_vector_descriptor_to_scalar_bounded_rewrite_op(
+    loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
+    uint32_t max_unrolled_lanes, bool* out_rewritten);
+
 // Rewrites one vector atomic op into scalar view atomics. This covers reduce,
 // read-modify-write, masked variants, and compare-exchange.
 iree_status_t loom_vector_atomic_to_scalar_rewrite_op(loom_pass_t* pass,
@@ -110,10 +116,10 @@ iree_status_t loom_vector_decode_to_scalar_rewrite_op(loom_pass_t* pass,
 uint32_t loom_vector_decode_to_scalar_reference_rejection_bits(
     loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op);
 
-// Rewrites one vector.mma op using scalar reference semantics. Dense logical
-// fragments lower directly; target-shaped physical fragments require options
-// that provide the selected matrix-fragment layout and permit subgroup
-// communication in the current source placement.
+// Rewrites one vector.mma using reference semantics. Saturation first
+// expands to a wrapping matrix operation and a final clamp. For scalar
+// evaluation, dense logical fragments lower directly. Distributed fragments
+// require a selected layout and permission to emit subgroup communication.
 iree_status_t loom_vector_mma_to_scalar_rewrite_op(
     loom_pass_t* pass, loom_rewriter_t* rewriter, loom_op_t* op,
     loom_vector_mma_to_scalar_options_t options, bool* out_rewritten);

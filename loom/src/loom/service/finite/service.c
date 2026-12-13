@@ -17,6 +17,7 @@
 #include "loom/service/execution_reconfiguration.h"
 #include "loom/service/finite/accumulation.h"
 #include "loom/service/finite/result.h"
+#include "loom/service/finite/statistics.h"
 #include "loom/service/kind.h"
 #include "loom/service/telemetry/record.h"
 #include "loom/service/telemetry/tracing.h"
@@ -24,10 +25,12 @@
 typedef struct loom_service_finite_job_t {
   // Immutable monotonic receipt time, preserved through every cohort phase.
   iree_time_t arrival_time;
+  // Start of the current pending interval, renewed after every continuation.
+  iree_time_t queue_start;
   // Monotonic request lifetime ID; never reused with a queue slot.
   uint64_t id;
-  // Completed model input work, including work for a cancelled peer.
-  uint64_t input_tokens;
+  // Completed semantic work and host phases retained through terminal handoff.
+  loom_service_finite_request_statistics_t statistics;
   // Final owner outcome; cancellation is the default until work is resolved.
   loom_service_telemetry_outcome_t outcome;
   // CPU-selected membership, consumed after its preparation loan releases.
@@ -36,8 +39,8 @@ typedef struct loom_service_finite_job_t {
   bool lent;
   // batching/: request preparation already ran early (success or rejection).
   bool early_done;
-  // Owner-captured encoding interest, stable through the collection CPU loan.
-  bool encode_output;
+  // Owner-captured host-output interest, stable through collection CPU work.
+  bool host_output;
   // Immutable input borrowed from the consumer through preparation release.
   iree_string_view_t body;
   // Owned receipt; interest and source/CPU input lifetime are independent.
@@ -138,6 +141,8 @@ struct loom_service_finite_service_t {
   loom_runtime_readiness_t readiness;
   // Scheduler-owned exclusive model invocation phase.
   loom_service_finite_phase_t phase;
+  // Start of the current shared specialization, admission, or execution wait.
+  iree_time_t phase_start;
   // Stops new work while accepted CPU/device obligations retire.
   bool stopping;
   // First terminal failure retained across outstanding CPU/source borrowers.
@@ -169,6 +174,13 @@ struct loom_service_finite_service_t {
   iree_host_size_t* rows;
   // Exclusive finite CPU borrower, recycled after its result is consumed.
   loom_runtime_readiness_task_t cpu_task;
+  // CPU-loan durations consumed only after the corresponding task releases.
+  struct {
+    // Shared selection, capacity probing, and cohort capture preparation.
+    uint64_t prepare_ns;
+    // Shared source result collection before per-request response encoding.
+    uint64_t collect_ns;
+  } cpu;
   // Checked device-cohort metadata retained until successful readiness or
   // failure collection. Input work is counted only at that boundary.
   loom_service_finite_result_t* result;
@@ -285,11 +297,28 @@ static void loom_service_finite_job_destroy(
   service->generator.vtable->release_request(service->generator.self,
                                              &job->prepared);
   service->protocol->deinitialize(job->request);
+  const loom_service_finite_request_statistics_t* statistics = NULL;
+  if (iree_status_is_ok(status) &&
+      job->outcome == LOOM_SERVICE_TELEMETRY_COMPLETED) {
+    if (job->consumer.vtable->prepare_output) {
+      iree_status_t append_status =
+          loom_service_finite_response_append_statistics(&job->statistics,
+                                                         &job->response);
+      if (!iree_status_is_ok(append_status)) {
+        iree_status_free(status);
+        status = append_status;
+        job->outcome = LOOM_SERVICE_TELEMETRY_FAILED;
+      }
+    }
+    if (iree_status_is_ok(status)) {
+      statistics = &job->statistics;
+    }
+  }
   bool delivered = false;
   iree_status_t delivery_status =
       job->consumer.vtable->end(job->consumer.self, service->protocol, status,
                                 job->outcome == LOOM_SERVICE_TELEMETRY_REJECTED,
-                                &job->response, &delivered);
+                                statistics, &job->response, &delivered);
   if (!iree_status_is_ok(delivery_status)) {
     loom_service_finite_error(service, job->id, delivery_status);
     job->outcome = LOOM_SERVICE_TELEMETRY_FAILED;
@@ -301,7 +330,8 @@ static void loom_service_finite_job_destroy(
                                                   job->id, job->arrival_time);
   }
   loom_service_finite_request_end(
-      service, job->id, job->arrival_time, job->input_tokens, job->outcome,
+      service, job->id, job->arrival_time, job->statistics.input_tokens,
+      job->outcome,
       iree_status_is_ok(delivery_status) ? status : delivery_status);
   iree_status_free(delivery_status);
   iree_status_free(status);
@@ -351,16 +381,16 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
       z0, loom_runtime_telemetry_stream_identity(service->telemetry.stream)
               .ordinal);
   if (service->phase == FINITE_COLLECTING) {
-    service->trace.collect_begin = iree_time_now();
-    IREE_RETURN_AND_END_ZONE_IF_ERROR(
-        z0, service->generator.vtable->collect(
-                service->generator.self, service->cohort_count,
-                service->prepared, service->result));
-    iree_status_t status = iree_ok_status();
-    for (iree_host_size_t i = 0;
-         i < service->cohort_count && iree_status_is_ok(status); ++i) {
+    const iree_time_t collect_begin = iree_time_now();
+    service->trace.collect_begin = collect_begin;
+    iree_status_t status = service->generator.vtable->collect(
+        service->generator.self, service->cohort_count, service->prepared,
+        service->result);
+    service->cpu.collect_ns = iree_time_now() - collect_begin;
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, status);
+    for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
       loom_service_finite_job_t* job = service->cohort[i];
-      if (service->prepared[i].units || !job->encode_output) {
+      if (service->prepared[i].units || !job->host_output) {
         continue;
       }
       const iree_const_byte_span_t* rows = job->output.host_rows;
@@ -371,14 +401,24 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
         }
         rows = job->rows;
       }
-      status = job->consumer.vtable->encode(
-          job->consumer.self, service->protocol, job->request, service->name,
-          rows,
-          job->input_tokens +
-              loom_service_finite_result_input_tokens(service->result, i),
-          &job->response);
+      iree_status_t output_status = job->consumer.vtable->prepare_output(
+          job->consumer.self, &job->response);
+      if (iree_status_is_ok(output_status)) {
+        const iree_time_t encode_begin = iree_time_now();
+        output_status = service->protocol->response(
+            job->request, service->name, rows,
+            job->statistics.input_tokens +
+                loom_service_finite_result_input_tokens(service->result, i),
+            &job->response);
+        job->statistics.response_encode_ns += iree_time_now() - encode_begin;
+      }
+      if (!iree_status_is_ok(output_status)) {
+        job->status = output_status;
+        job->outcome = LOOM_SERVICE_TELEMETRY_FAILED;
+      }
     }
-    IREE_RETURN_AND_END_ZONE(z0, status);
+    IREE_TRACE_ZONE_END(z0);
+    return iree_ok_status();
   }
   iree_status_t status = iree_ok_status();
   service->trace.cpu_begin = iree_time_now();
@@ -392,32 +432,37 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
       continue;
     }
     ++service->trace.new_requests;
-    job->status = service->protocol->initialize(
-        job->body, service->host_allocator, job->request);
-    // Parser range failures are malformed user numbers, not device errors.
-    if (iree_status_is_invalid_argument(job->status) ||
-        iree_status_is_out_of_range(job->status)) {
-      continue;
-    }
-    status = job->status;
-    job->status = iree_ok_status();
+    const iree_time_t request_begin = iree_time_now();
+    iree_status_t rejection = iree_ok_status();
+    status = service->protocol->initialize(job->body, service->host_allocator,
+                                           job->request, &rejection);
     if (iree_status_is_ok(status)) {
-      job->status = service->generator.vtable->prepare_request(
-          service->generator.self, job->request->input, &job->prepared);
-      if (iree_status_is_invalid_argument(job->status)) {
-        continue;
-      }
-      status = job->status;
-      job->status = iree_ok_status();
+      job->status = rejection;
+    } else {
+      iree_status_free(rejection);
     }
-    if (iree_status_is_ok(status) && job->consumer.vtable->encode) {
+    if (iree_status_is_ok(status) && iree_status_is_ok(job->status)) {
+      rejection = iree_ok_status();
+      status = service->generator.vtable->prepare_request(
+          service->generator.self, job->request->input, &job->prepared,
+          &rejection);
+      if (iree_status_is_ok(status)) {
+        job->status = rejection;
+      } else {
+        iree_status_free(rejection);
+      }
+    }
+    if (iree_status_is_ok(status) && iree_status_is_ok(job->status) &&
+        job->consumer.vtable->prepare_output) {
       status = iree_allocator_malloc_array(
           service->host_allocator, job->request->count, sizeof(*job->rows),
           (void**)&job->rows);
     }
     job->body = iree_string_view_empty();
+    job->statistics.prepare_ns += iree_time_now() - request_begin;
   }
-  service->trace.cpu_prepared = iree_time_now();
+  const iree_time_t shared_prepare_begin = iree_time_now();
+  service->trace.cpu_prepared = shared_prepare_begin;
   service->prepared_count = 0;
   service->admission.selected_capacity =
       service->generator.vtable->capacity_generation
@@ -440,8 +485,15 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
     if (job->prepared.tag == tag && job->prepared.units <= remaining) {
       bool acquired = true;
       if (service->generator.vtable->try_admit_request) {
+        iree_status_t rejection = iree_ok_status();
         status = service->generator.vtable->try_admit_request(
-            service->generator.self, &job->prepared, &acquired);
+            service->generator.self, &job->prepared, &acquired, &rejection);
+        if (iree_status_is_ok(status) && !iree_status_is_ok(rejection)) {
+          job->status = rejection;
+          acquired = false;
+        } else {
+          iree_status_free(rejection);
+        }
       }
       if (!iree_status_is_ok(status) || !acquired) {
         continue;
@@ -458,6 +510,7 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
         service->generator.self, service->prepared_count, service->prepared,
         service->rows);
   }
+  service->cpu.prepare_ns = iree_time_now() - shared_prepare_begin;
   service->trace.cpu_end = iree_time_now();
   IREE_TRACE_ZONE_END(z0);
   return status;
@@ -472,17 +525,37 @@ static iree_status_t loom_service_finite_early_run(void* user_data) {
   service->early.prepared = 0;
   for (iree_host_size_t i = 0; i < service->early.count; ++i) {
     loom_service_finite_job_t* job = service->early.jobs[i];
-    job->status = service->protocol->initialize(
-        job->body, service->host_allocator, job->request);
-    if (iree_status_is_ok(job->status)) {
-      job->status = service->generator.vtable->prepare_request(
-          service->generator.self, job->request->input, &job->prepared);
+    const iree_time_t request_begin = iree_time_now();
+    // Request rejections and preparation failures both stay request-local
+    // here; cpu_run skips early_done jobs and reports job->status.
+    iree_status_t rejection = iree_ok_status();
+    iree_status_t status = service->protocol->initialize(
+        job->body, service->host_allocator, job->request, &rejection);
+    if (iree_status_is_ok(status)) {
+      job->status = rejection;
+    } else {
+      iree_status_free(rejection);
+      job->status = status;
     }
-    if (iree_status_is_ok(job->status) && job->consumer.vtable->encode) {
+    if (iree_status_is_ok(job->status)) {
+      rejection = iree_ok_status();
+      status = service->generator.vtable->prepare_request(
+          service->generator.self, job->request->input, &job->prepared,
+          &rejection);
+      if (iree_status_is_ok(status)) {
+        job->status = rejection;
+      } else {
+        iree_status_free(rejection);
+        job->status = status;
+      }
+    }
+    if (iree_status_is_ok(job->status) &&
+        job->consumer.vtable->prepare_output) {
       job->status = iree_allocator_malloc_array(
           service->host_allocator, job->request->count, sizeof(*job->rows),
           (void**)&job->rows);
     }
+    job->statistics.prepare_ns += iree_time_now() - request_begin;
     job->body = iree_string_view_empty();
     job->early_done = true;
     ++service->early.prepared;
@@ -558,6 +631,7 @@ static iree_status_t loom_service_finite_submit(
       z0, loom_runtime_telemetry_stream_identity(service->telemetry.stream)
               .ordinal);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, service->telemetry.counters.batches + 1);
+  const iree_time_t begin = iree_time_now();
   loom_runtime_execution_frontier_t frontier;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0, service->generator.vtable->submit(service->generator.self,
@@ -567,7 +641,7 @@ static iree_status_t loom_service_finite_submit(
   for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
     loom_service_finite_job_t* job = service->cohort[i];
     needs_host |= loom_service_finite_result_row_count(result, i) &&
-                  job->consumer.vtable->encode &&
+                  job->consumer.vtable->prepare_output &&
                   job->consumer.vtable->is_open(job->consumer.self);
   }
   iree_status_t status = iree_ok_status();
@@ -586,8 +660,9 @@ static iree_status_t loom_service_finite_submit(
           (job->consumer.vtable->publish
                ? LOOM_SERVICE_FINITE_OUTPUT_FLAG_DEVICE
                : 0) |
-          (job->consumer.vtable->encode ? LOOM_SERVICE_FINITE_OUTPUT_FLAG_HOST
-                                        : 0);
+          (job->consumer.vtable->prepare_output
+               ? LOOM_SERVICE_FINITE_OUTPUT_FLAG_HOST
+               : 0);
       status = loom_service_finite_accumulation_append(
           &job->output, job->request->count, flags, result, service->snapshot,
           i, service->host_allocator);
@@ -604,7 +679,7 @@ static iree_status_t loom_service_finite_submit(
           loom_service_finite_result_t* combined = NULL;
           status = loom_service_finite_accumulation_result(
               &job->output,
-              job->input_tokens +
+              job->statistics.input_tokens +
                   loom_service_finite_result_input_tokens(result, i),
               &combined);
           if (iree_status_is_ok(status)) {
@@ -624,8 +699,14 @@ static iree_status_t loom_service_finite_submit(
                                           &service->device.wait);
   }
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, status);
+  const iree_time_t submitted = iree_time_now();
+  const iree_duration_t submit_ns = submitted - begin;
+  for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
+    service->cohort[i]->statistics.submit_ns += submit_ns;
+  }
   service->phase = FINITE_RUNNING;
-  service->trace.submitted = iree_time_now();
+  service->phase_start = submitted;
+  service->trace.submitted = submitted;
   IREE_TRACE(service->device.section = loom_service_trace_section_enter(
                  LOOM_SERVICE_TRACE_SECTION_EXECUTE, service->name));
   loom_service_finite_batch_event(service, &LOOM_SERVICE_TELEMETRY_BATCH_SUBMIT,
@@ -638,12 +719,14 @@ static iree_status_t loom_service_finite_submit(
 // during preparation. Unselected survivors precede later arrivals.
 static void loom_service_finite_prepared(
     loom_service_finite_service_t* service) {
+  const iree_time_t now = iree_time_now();
   memmove(service->pending + service->cohort_count, service->pending,
           service->pending_count * sizeof(*service->pending));
   iree_host_size_t retained = 0;
   iree_host_size_t selected = 0;
   for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
     loom_service_finite_job_t* job = service->cohort[i];
+    job->statistics.prepare_ns += service->cpu.prepare_ns;
     if (job->selected) {
       service->cohort[selected++] = job;
     } else if (!iree_status_is_ok(job->status) ||
@@ -654,6 +737,7 @@ static void loom_service_finite_prepared(
       }
       loom_service_finite_job_destroy(service, job, iree_ok_status());
     } else {
+      job->queue_start = now;
       service->pending[retained++] = job;
     }
   }
@@ -663,6 +747,9 @@ static void loom_service_finite_prepared(
   service->cohort_count = selected;
   service->admission.blocked = selected == 0;
   service->phase = selected ? FINITE_SPECIALIZING : FINITE_IDLE;
+  if (selected) {
+    service->phase_start = now;
+  }
 }
 
 static bool loom_service_finite_has_requests(void* self) {
@@ -730,7 +817,7 @@ static bool loom_service_finite_request_at(
       .phase = phase,
       .arrival_time = job->arrival_time,
       .counters = {.requests = 1,
-                   .input_tokens = job->input_tokens,
+                   .input_tokens = job->statistics.input_tokens,
                    .batches = index >= service->pending_count &&
                               service->phase == FINITE_COLLECTING}};
   return true;
@@ -771,8 +858,9 @@ static void loom_service_finite_complete_execution(
   service->generator.vtable->complete(service->generator.self);
   loom_service_finite_batch_event(service, &LOOM_SERVICE_TELEMETRY_BATCH_END,
                                   ++service->telemetry.counters.batches);
+  const iree_time_t now = iree_time_now();
+  const uint64_t batch_size = service->cohort_count;
   if (loom_service_finite_trace_enabled()) {
-    const iree_time_t now = iree_time_now();
     loom_service_finite_trace_t* t = &service->trace;
 #define FT_MS(a, b) ((double)((b) - (a)) / 1e6)
     fprintf(stderr,
@@ -799,17 +887,37 @@ static void loom_service_finite_complete_execution(
     loom_service_finite_job_t* job = service->cohort[i];
     const uint64_t input_tokens =
         loom_service_finite_result_input_tokens(service->result, i);
-    job->input_tokens += input_tokens;
+    job->statistics.input_tokens += input_tokens;
     service->telemetry.counters.input_tokens += input_tokens;
+    const iree_host_size_t output_rows =
+        loom_service_finite_result_row_count(service->result, i);
+    job->statistics.output_rows += output_rows;
+    for (iree_host_size_t row = 0; row < output_rows; ++row) {
+      job->statistics.output_bytes +=
+          loom_service_finite_result_row(service->result, i, row).length;
+    }
+    ++job->statistics.batch_count;
+    job->statistics.batch_size_sum += batch_size;
+    if (!job->statistics.batch_size_min ||
+        batch_size < job->statistics.batch_size_min) {
+      job->statistics.batch_size_min = batch_size;
+    }
+    if (batch_size > job->statistics.batch_size_max) {
+      job->statistics.batch_size_max = batch_size;
+    }
+    job->statistics.collect_ns += service->cpu.collect_ns;
     job->prepared = service->prepared[i];
     const bool wanted =
         !service->stopping && job->consumer.vtable->is_open(job->consumer.self);
-    if (wanted && job->prepared.units) {
+    if (!iree_status_is_ok(job->status)) {
+      loom_service_finite_error(service, job->id, job->status);
+    } else if (wanted && job->prepared.units) {
+      job->queue_start = now;
       service->pending[service->pending_count++] = job;
       continue;
-    }
-    if (wanted) {
+    } else if (wanted) {
       job->outcome = LOOM_SERVICE_TELEMETRY_COMPLETED;
+      job->statistics.service_ns = now - job->arrival_time;
     }
     service->cohort[retained++] = job;
   }
@@ -848,12 +956,15 @@ static iree_status_t loom_service_finite_collect(
     service->trace.specialize_turns = 0;
     loom_service_finite_prepared(service);
   } else if (service->phase == FINITE_RUNNING) {
+    const iree_duration_t completion_wait_ns =
+        iree_time_now() - service->phase_start;
     service->trace.ready = iree_time_now();
     for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
       loom_service_finite_job_t* job = service->cohort[i];
-      job->encode_output = service->snapshot && !service->stopping &&
-                           job->consumer.vtable->encode &&
-                           job->consumer.vtable->is_open(job->consumer.self);
+      job->statistics.completion_wait_ns += completion_wait_ns;
+      job->host_output = service->snapshot && !service->stopping &&
+                         job->consumer.vtable->prepare_output &&
+                         job->consumer.vtable->is_open(job->consumer.self);
     }
     loom_service_finite_schedule_cpu(service, FINITE_COLLECTING);
   } else if (service->phase == FINITE_COLLECTING) {
@@ -886,29 +997,37 @@ static iree_status_t loom_service_finite_advance(
       has_peer |= consumer.vtable->is_open(consumer.self);
     }
     const bool cancel = service->stopping || !has_peer;
-    bool complete = false;
-    status = service->generator.vtable->advance_batch(service->generator.self,
-                                                      cancel, &complete);
+    loom_service_specialization_result_t result;
+    const loom_service_specialization_flags_t specialization_flags =
+        cancel ? LOOM_SERVICE_SPECIALIZATION_FLAG_CANCEL
+               : LOOM_SERVICE_SPECIALIZATION_FLAG_NONE;
+    status = service->generator.vtable->advance_batch(
+        service->generator.self, specialization_flags, &result);
     ++service->trace.specialize_turns;
-    if (complete) {
+    if (iree_status_is_ok(status) && result.complete) {
       service->trace.specialized = iree_time_now();
     }
-    if (iree_status_is_resource_exhausted(status)) {
-      loom_service_finite_error(service, 0, status);
-      loom_service_finite_reject_cohort(service, status);
-      iree_status_free(status);
-      status = iree_ok_status();
+    if (iree_status_is_ok(status) && !iree_status_is_ok(result.rejection)) {
+      loom_service_finite_error(service, 0, result.rejection);
+      loom_service_finite_reject_cohort(service, result.rejection);
+      iree_status_free(result.rejection);
       *out_progress = true;
     } else if (!iree_status_is_ok(status)) {
       service->generator.vtable->release_batch(service->generator.self);
       loom_service_finite_error(service, 0, status);
       loom_service_finite_finish(service, status);
-    } else if (complete) {
+    } else if (result.complete) {
       if (cancel) {
         service->generator.vtable->release_batch(service->generator.self);
         loom_service_finite_finish(service, iree_ok_status());
       } else {
+        const iree_time_t now = iree_time_now();
+        const iree_duration_t specialization_ns = now - service->phase_start;
+        for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
+          service->cohort[i]->statistics.specialization_ns += specialization_ns;
+        }
         service->phase = FINITE_WAITING;
+        service->phase_start = now;
       }
       *out_progress = true;
     }
@@ -931,6 +1050,11 @@ static iree_status_t loom_service_finite_advance(
           &admission);
       if (iree_status_is_ok(status) &&
           admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+        const iree_duration_t admission_ns =
+            iree_time_now() - service->phase_start;
+        for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
+          service->cohort[i]->statistics.admission_ns += admission_ns;
+        }
         status = loom_service_finite_submit(service);
         *out_progress = true;
       } else if (iree_status_is_ok(status) &&
@@ -960,6 +1084,11 @@ static iree_status_t loom_service_finite_advance(
             service->generator.self) !=
             service->admission.selected_capacity))) {
     service->admission.selected_arrivals = service->admission.arrivals;
+    const iree_time_t now = iree_time_now();
+    for (iree_host_size_t i = 0; i < service->pending_count; ++i) {
+      service->pending[i]->statistics.queue_ns +=
+          now - service->pending[i]->queue_start;
+    }
     memcpy(service->cohort, service->pending,
            service->pending_count * sizeof(*service->cohort));
     service->cohort_count = service->pending_count;
@@ -1012,6 +1141,7 @@ static void loom_service_finite_job_admit(
     loom_service_finite_service_t* service, loom_service_finite_job_t* job,
     iree_string_view_t body, iree_time_t arrival_time) {
   job->arrival_time = arrival_time;
+  job->queue_start = iree_time_now();
   job->id = loom_service_finite_request_begin(service, arrival_time);
   job->body = body;
   service->pending[service->pending_count++] = job;

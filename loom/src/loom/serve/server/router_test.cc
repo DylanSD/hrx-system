@@ -4,19 +4,189 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#include <tuple>
+#include <algorithm>
 
+#include "iree/base/internal/base64.h"
+#include "iree/tokenizer/model.h"
+#include "loom/runtime/telemetry/stream.h"
 #include "loom/serve/dashboard/files.h"
 #include "loom/serve/server/router_test_fixture.h"
 #include "loom/serve/service/reasoning.h"
 #include "loom/serve/transport/http/multipart.h"
 #include "loom/service/telemetry/record.h"
+#include "loom/util/digest.h"
 
 namespace {
+
+std::string CopySequence(const iree_byte_sequence_t* sequence) {
+  const iree_host_size_t length =
+      (iree_host_size_t)iree_byte_sequence_length(sequence);
+  std::string value(length, '\0');
+  IREE_CHECK_OK(iree_byte_sequence_read(
+      sequence, 0, iree_make_byte_span(value.data(), length)));
+  return value;
+}
 
 using loom_serve::testing::HttpRouterTest;
 using loom_serve::testing::loom_serve_test_model_service_t;
 using loom_serve::testing::ObservationClient;
+
+// Test tokenizer dependency that holds real tokenization CPU work at its model
+// boundary. The router and HTTP ownership under test remain unmodified.
+struct BlockingTokenizerGate {
+  // Serializes entry publication and the explicit dependency release.
+  std::mutex mutex;
+  // Wakes the test owner and blocked tokenizer dependencies.
+  std::condition_variable condition;
+  // Number of independent tokenizer states inside their model call.
+  size_t entered_count = 0;
+  // True after every blocked model call may return.
+  bool released = false;
+
+  void EnterAndWait() {
+    std::unique_lock<std::mutex> lock(mutex);
+    ++entered_count;
+    condition.notify_all();
+    condition.wait(lock, [this] { return released; });
+  }
+  void AwaitEntered(size_t count) {
+    std::unique_lock<std::mutex> lock(mutex);
+    condition.wait(lock, [this, count] { return entered_count >= count; });
+  }
+  void Release() {
+    std::lock_guard<std::mutex> lock(mutex);
+    released = true;
+    condition.notify_all();
+  }
+};
+
+struct BlockingTokenizerModel {
+  // Tokenizer model interface transferred into the production tokenizer.
+  iree_tokenizer_model_t base;
+  // Allocator owning this test dependency.
+  iree_allocator_t host_allocator;
+  // Borrowed synchronization owner outliving the tokenizer.
+  BlockingTokenizerGate* gate;
+};
+
+struct BlockingTokenizerState {
+  // Per-request tokenizer state initialized in caller-owned storage.
+  iree_tokenizer_model_state_t base;
+  // Borrowed synchronization owner outliving this state.
+  BlockingTokenizerGate* gate;
+  // Whether this state has published its one dependency wait.
+  bool entered;
+};
+
+void BlockingTokenizerDestroy(iree_tokenizer_model_t* base_model) {
+  auto* model = reinterpret_cast<BlockingTokenizerModel*>(base_model);
+  iree_allocator_free(model->host_allocator, model);
+}
+
+void BlockingTokenizerInitialize(const iree_tokenizer_model_t* base_model,
+                                 void* storage,
+                                 iree_allocator_t workspace_allocator,
+                                 iree_tokenizer_model_state_t** out_state) {
+  const auto* model =
+      reinterpret_cast<const BlockingTokenizerModel*>(base_model);
+  auto* state = static_cast<BlockingTokenizerState*>(storage);
+  *state = {};
+  state->base.model = base_model;
+  state->gate = model->gate;
+  *out_state = &state->base;
+}
+
+void BlockingTokenizerReset(iree_tokenizer_model_state_t* base_state) {
+  auto* state = reinterpret_cast<BlockingTokenizerState*>(base_state);
+  state->entered = false;
+}
+
+void BlockingTokenizerDeinitialize(iree_tokenizer_model_state_t* base_state) {}
+
+iree_status_t BlockingTokenizerEncode(iree_tokenizer_model_state_t* base_state,
+                                      iree_const_byte_span_t transform_buffer,
+                                      iree_tokenizer_segment_list_t segments,
+                                      iree_tokenizer_token_output_t output,
+                                      iree_host_size_t* out_segments_consumed,
+                                      iree_host_size_t* out_token_count) {
+  auto* state = reinterpret_cast<BlockingTokenizerState*>(base_state);
+  *out_segments_consumed = 0;
+  *out_token_count = 0;
+  if (!segments.count || !output.capacity) {
+    return iree_ok_status();
+  }
+  if (!state->entered) {
+    state->entered = true;
+    state->gate->EnterAndWait();
+  }
+  output.token_ids[0] = 0;
+  if (output.token_offsets) {
+    output.token_offsets[0] = {segments.values[0].start,
+                               segments.values[0].end};
+  }
+  *out_segments_consumed = 1;
+  *out_token_count = 1;
+  return iree_ok_status();
+}
+
+iree_status_t BlockingTokenizerFinalize(
+    iree_tokenizer_model_state_t* base_state,
+    iree_tokenizer_token_output_t output, iree_host_size_t* out_token_count) {
+  *out_token_count = 0;
+  return iree_ok_status();
+}
+
+bool BlockingTokenizerHasPending(
+    const iree_tokenizer_model_state_t* base_state) {
+  return false;
+}
+
+iree_host_size_t BlockingTokenizerReclaim(
+    iree_tokenizer_model_state_t* base_state) {
+  return 0;
+}
+
+iree_status_t BlockingTokenizerGetTokenString(
+    const iree_tokenizer_model_t* base_model,
+    iree_tokenizer_token_id_t token_id, iree_string_view_t* out_string) {
+  if (token_id != 0) {
+    *out_string = iree_string_view_empty();
+    return iree_status_from_code(IREE_STATUS_NOT_FOUND);
+  }
+  *out_string = IREE_SV("a");
+  return iree_ok_status();
+}
+
+const iree_tokenizer_model_vtable_t kBlockingTokenizerVtable = {
+    .destroy = BlockingTokenizerDestroy,
+    .state_initialize = BlockingTokenizerInitialize,
+    .state_reset = BlockingTokenizerReset,
+    .state_deinitialize = BlockingTokenizerDeinitialize,
+    .state_encode = BlockingTokenizerEncode,
+    .state_finalize = BlockingTokenizerFinalize,
+    .state_has_pending = BlockingTokenizerHasPending,
+    .state_reclaim = BlockingTokenizerReclaim,
+    .get_token_string = BlockingTokenizerGetTokenString,
+};
+
+iree_status_t CreateBlockingTokenizer(BlockingTokenizerGate* gate,
+                                      iree_tokenizer_t** out_tokenizer) {
+  const iree_allocator_t host_allocator = iree_allocator_system();
+  BlockingTokenizerModel* model = nullptr;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(host_allocator, sizeof(*model),
+                                             reinterpret_cast<void**>(&model)));
+  model->host_allocator = host_allocator;
+  model->gate = gate;
+  iree_tokenizer_model_initialize(&model->base, &kBlockingTokenizerVtable,
+                                  sizeof(BlockingTokenizerState),
+                                  IREE_SV("blocking-test"));
+  iree_tokenizer_builder_t builder;
+  iree_tokenizer_builder_initialize(host_allocator, &builder);
+  iree_tokenizer_builder_set_model(&builder, &model->base);
+  iree_status_t status = iree_tokenizer_builder_build(&builder, out_tokenizer);
+  iree_tokenizer_builder_deinitialize(&builder);
+  return status;
+}
 
 TEST_P(HttpRouterTest, MultipartSelectorFollowsFileAndRetainsFieldsWhileHeld) {
   const std::string body =
@@ -43,12 +213,9 @@ TEST_P(HttpRouterTest, MultipartSelectorFollowsFileAndRetainsFieldsWhileHeld) {
         EXPECT_EQ(std::string(parts.values[0].filename.data,
                               parts.values[0].filename.size),
                   "recording.wav");
-        EXPECT_EQ(std::string(parts.values[0].contents.data,
-                              parts.values[0].contents.size),
+        EXPECT_EQ(CopySequence(parts.values[0].contents),
                   std::string("a\0b", 3));
-        EXPECT_EQ(std::string(parts.values[1].contents.data,
-                              parts.values[1].contents.size),
-                  "held");
+        EXPECT_EQ(CopySequence(parts.values[1].contents), "held");
       }
     }
   }
@@ -186,6 +353,7 @@ TEST_P(HttpRouterTest, MetricsCopyHeldAndQueuedOwnershipWithEscapedLabels) {
       metrics,
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+      "Content-Length: 6590\r\n"
       "Connection: close\r\n\r\n"
       R"(# HELP loom_serve_model_queued_requests Requests outside the active invocation or cohort.
 # TYPE loom_serve_model_queued_requests gauge
@@ -311,19 +479,36 @@ loom_serve_server_latency_available 0
 }
 
 TEST_P(HttpRouterTest, DashboardAssetsUseTheExistingCarrierAndRelativePaths) {
-  for (const auto* path : {"/", "/dashboard"}) {
+  for (const auto& [path, location] : {
+           std::pair{"/", "dashboard/telemetry"},
+           std::pair{"/dashboard?", "dashboard/telemetry?"},
+           std::pair{"/dashboard/?window=30", "telemetry?window=30"},
+           std::pair{"/dashboard/index.html", "telemetry"},
+           std::pair{"/dashboard/chat.html?private&filter=a%2Fb&a=1&a=2",
+                     "conversation?private&filter=a%2Fb&a=1&a=2"},
+       }) {
+    SCOPED_TRACE(path);
     const auto response = Read(Send("GET", path));
     EXPECT_EQ(response.find("HTTP/1.1 302"), 0u);
-    EXPECT_NE(response.find("Location: ./dashboard/\r\n"), std::string::npos);
+    EXPECT_NE(response.find(std::string("\r\nLocation: ") + location + "\r\n"),
+              std::string::npos);
+    EXPECT_NE(response.find("\r\nCache-Control: no-store\r\n"),
+              std::string::npos);
+    EXPECT_EQ(response.find("\r\n\r\n") + 4, response.size());
   }
-  for (const auto& [path, type, name] :
-       {std::tuple{"/dashboard/", "text/html", "index.html"},
-        std::tuple{"/dashboard/index.html", "text/html", "index.html"},
-        std::tuple{"/dashboard/style.css?v=2", "text/css", "style.css"},
-        std::tuple{"/dashboard/app.js", "text/javascript", "app.js"}}) {
+  const auto* files = loom_serve_dashboard_files_create();
+  for (size_t i = 0; i < loom_serve_dashboard_files_size(); ++i) {
+    const auto& file = files[i];
+    const auto name = iree_make_cstring_view(file.name);
+    const bool shell = iree_string_view_equal(name, IREE_SV("index.html"));
+    const std::string path =
+        std::string("/dashboard/") + (shell ? "telemetry" : file.name);
     SCOPED_TRACE(path);
     const auto response = Read(Send("GET", path));
     EXPECT_EQ(response.find("HTTP/1.1 200"), 0u);
+    const char* type = iree_string_view_ends_with(name, IREE_SV(".js"))
+                           ? "text/javascript"
+                           : "text/html";
     EXPECT_NE(response.find(std::string("Content-Type: ") + type),
               std::string::npos);
     EXPECT_NE(response.find("Content-Security-Policy: default-src 'none';"),
@@ -336,21 +521,106 @@ TEST_P(HttpRouterTest, DashboardAssetsUseTheExistingCarrierAndRelativePaths) {
     ASSERT_NE(separator, std::string::npos);
     const auto body = separator + 4;
     EXPECT_EQ(std::stoul(response.substr(header + 16)), response.size() - body);
-    const iree_file_toc_t* file = nullptr;
-    const auto* files = loom_serve_dashboard_files_create();
-    for (size_t i = 0; i < loom_serve_dashboard_files_size(); ++i) {
-      if (std::string(files[i].name) == name) {
-        file = &files[i];
-      }
-    }
-    ASSERT_NE(file, nullptr);
-    EXPECT_EQ(
-        response.substr(body),
-        std::string(reinterpret_cast<const char*>(file->data), file->size));
+    EXPECT_EQ(response.substr(body), std::string(file.data, file.size));
     EXPECT_EQ(response.substr(body, 3), std::string("\x1f\x8b\x08", 3));
+
+    // Encode the first 16 bytes of the wire hash as unpadded base64url.
+    loom_sha256_t digest;
+    loom_sha256_compute(iree_make_const_byte_span(file.data, file.size),
+                        &digest);
+    char encoded[24];
+    iree_host_size_t length = 0;
+    IREE_ASSERT_OK(iree_base64_encode(
+        iree_make_const_byte_span(digest.bytes, 16),
+        iree_make_mutable_string_view(encoded, sizeof(encoded)), &length));
+    std::string tag(encoded, length);
+    tag.erase(tag.find('='));
+    std::replace(tag.begin(), tag.end(), '+', '-');
+    std::replace(tag.begin(), tag.end(), '/', '_');
+    EXPECT_LT(response.find("\r\nETag: \"" + tag + "\"\r\n"), body);
+
+    if (shell) {
+      const auto page = Read(Send("GET", "/dashboard/conversation?private"));
+      EXPECT_EQ(page.find("HTTP/1.1 200"), 0u);
+      const auto end = page.find("\r\n\r\n");
+      ASSERT_NE(end, std::string::npos);
+      EXPECT_EQ(page.substr(end + 4), response.substr(body));
+    }
   }
   EXPECT_EQ(Read(Send("GET", "/dashboard/../app.js")).find("HTTP/1.1 404"), 0u);
   EXPECT_EQ(Read(Send("GET", "/healthz")).find("HTTP/1.1 200"), 0u);
+}
+
+TEST_P(HttpRouterTest, DashboardValidatesTheSelectedGzipRepresentation) {
+  const auto first = Read(Send("GET", "/dashboard/telemetry"));
+  const auto header = first.find("\r\nETag: ");
+  ASSERT_NE(header, std::string::npos);
+  const auto start = header + 8;
+  const auto tag = first.substr(start, first.find("\r\n", start) - start);
+  ASSERT_EQ(tag.size(), 24u);
+  ASSERT_EQ(tag.front(), '"');
+  ASSERT_EQ(tag.back(), '"');
+  auto conditional = [&](const std::string& value, const char* path,
+                         const char* encoding = "gzip") {
+    return Read(Send("GET", path, "",
+                     std::string("Accept-Encoding: ") + encoding +
+                         "\r\nIf-None-Match: " + value + "\r\n"));
+  };
+  for (const auto& match :
+       {tag, "W/" + tag, "\"old,tag\", W/" + tag, std::string("*")}) {
+    const auto cached = conditional(match, "/dashboard/conversation");
+    EXPECT_EQ(cached.find("HTTP/1.1 304"), 0u);
+    EXPECT_NE(cached.find("\r\nETag: " + tag + "\r\n"), std::string::npos);
+    EXPECT_NE(cached.find("\r\nVary: Accept-Encoding\r\n"), std::string::npos);
+    EXPECT_NE(cached.find("\r\nCache-Control: no-cache\r\n"),
+              std::string::npos);
+    EXPECT_EQ(cached.find("\r\n\r\n") + 4, cached.size());
+  }
+  EXPECT_EQ(conditional(tag, "/dashboard/app.js").find("HTTP/1.1 200"), 0u);
+  EXPECT_EQ(conditional(tag + " invalid", "/dashboard/telemetry")
+                .find("HTTP/1.1 200"),
+            0u);
+  EXPECT_EQ(conditional(tag, "/dashboard/telemetry", "gzip;q=0, *;q=1")
+                .find("HTTP/1.1 406"),
+            0u);
+}
+
+TEST_P(HttpRouterTest, ConversationConfinesExecutableToolContent) {
+  const auto policy = [&](const char* path) {
+    const auto response = Read(Send("GET", path));
+    EXPECT_EQ(response.find("HTTP/1.1 200"), 0u);
+    const std::string field = "\r\nContent-Security-Policy: ";
+    const auto index = response.find(field);
+    if (index == std::string::npos) {
+      return std::string();
+    }
+    const auto first = index + field.size();
+    return response.substr(first, response.find("\r\n", first) - first);
+  };
+  const auto chat = policy("/dashboard/conversation");
+  EXPECT_NE(chat.find("style-src 'sha256-"), std::string::npos);
+  EXPECT_NE(chat.find("script-src 'self' 'sha256-"), std::string::npos);
+  const auto telemetry = policy("/dashboard/telemetry");
+  EXPECT_NE(telemetry.find("script-src 'self' 'sha256-"), std::string::npos);
+  EXPECT_EQ(telemetry.find("'unsafe-"), std::string::npos);
+  EXPECT_EQ(telemetry.find("frame-src"), std::string::npos);
+  EXPECT_NE(chat.find("connect-src 'self';"), std::string::npos);
+  EXPECT_NE(chat.find("frame-src 'self';"), std::string::npos);
+  EXPECT_EQ(chat.find("'unsafe-"), std::string::npos);
+  const auto mcp = policy("/dashboard/mcp-worker.js");
+  EXPECT_NE(mcp.find("connect-src https: http:"), std::string::npos);
+  EXPECT_NE(mcp.find("script-src 'self';"), std::string::npos);
+  EXPECT_EQ(mcp.find("'unsafe-"), std::string::npos);
+  const auto code = policy("/dashboard/code.html");
+  EXPECT_EQ(code.find("sandbox"), std::string::npos);
+  EXPECT_NE(code.find("worker-src data:;"), std::string::npos);
+  EXPECT_NE(code.find("frame-ancestors 'self';"), std::string::npos);
+  EXPECT_NE(code.find("default-src 'none';"), std::string::npos);
+  EXPECT_EQ(code.find("connect-src"), std::string::npos);
+  const auto preview = policy("/dashboard/preview.html");
+  EXPECT_NE(preview.find("script-src 'unsafe-inline';"), std::string::npos);
+  EXPECT_NE(preview.find("default-src 'none';"), std::string::npos);
+  EXPECT_EQ(preview.find("connect-src"), std::string::npos);
 }
 
 TEST_P(HttpRouterTest, DashboardNegotiatesItsCompressedRepresentation) {
@@ -391,7 +661,7 @@ TEST_P(HttpRouterTest, DashboardNegotiatesItsCompressedRepresentation) {
        }) {
     SCOPED_TRACE(value);
     const auto response =
-        Read(Send("GET", "/dashboard/", "",
+        Read(Send("GET", "/dashboard/telemetry", "",
                   std::string("aCcEpT-eNcOdInG: ") + value + "\r\n"));
     EXPECT_EQ(response.find(accepted ? "HTTP/1.1 200" : "HTTP/1.1 406"), 0u);
     EXPECT_NE(response.find("Vary: Accept-Encoding\r\n"), std::string::npos);
@@ -587,7 +857,7 @@ TEST_P(HttpRouterTest, IndependentRequestsNeverWaitForHeldCompletion) {
       iree_async_address_format(loom_serve_http_listener_address(listener_),
                                 sizeof(storage), storage, &address));
   const std::string expected =
-      "\"server\":{\"worker_count\":" + std::to_string(GetParam()) +
+      "\"worker_count\":" + std::to_string(GetParam()) +
       R"(,"model_capacity":5,"connection_capacity":64,"request_limits":{"header_byte_capacity":16384,"body_byte_capacity":8388608,"header_capacity":64,"multipart_header_byte_capacity":65536,"multipart_part_capacity":1024},"held_request_capacity":2,"held_requests":0,"observer_capacity":63,"observers":0,"resources":{"listeners":[{"address":")" +
       std::string(address.data, address.size) +
       R"(","waiting_for_capacity":false}],"devices":[],"pools":[]}})";
@@ -616,7 +886,7 @@ TEST_P(HttpRouterTest, RawUtilitiesProgressWhileTheSelectedModelIsHeld) {
   const auto snapshot = Read(Send("GET", "/v1/status"));
   EXPECT_NE(
       snapshot.find(
-          R"("loom":{"kind":"embedding","endpoint":"/v1/test","tokenize":true,"status":{"phase":"held","queued_requests":0,"active_requests":1,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":2.250000000,"admission":"open","held_requests":0,"tokenizer_requests":)"),
+          R"("loom":{"kind":"embedding","endpoint":"/v1/test","tokenize":true,"counters":null,"status":{"phase":"held","queued_requests":0,"active_requests":1,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":2.250000000,"admission":"open","held_requests":0,"tokenizer_requests":)"),
       std::string::npos);
   for (int i = 0; i < 12; ++i) {
     const auto response = Read(clients[i]);
@@ -628,15 +898,10 @@ TEST_P(HttpRouterTest, RawUtilitiesProgressWhileTheSelectedModelIsHeld) {
   const auto decoded =
       Read(Send("POST", "/detokenize", R"({"model":"held","tokens":[1,0,0]})"));
   // No utility reached the model dependency or required its device frontier.
-  held_.Release();
+  EXPECT_EQ(decoded.find("HTTP/1.1 200"), 0u);
   EXPECT_NE(decoded.find(R"({"content":"baa"})"), std::string::npos);
-  if (decoded.find("HTTP/1.1 200") == 0) {
-    EXPECT_NE(Read(held).find("held:/v1/test:"), std::string::npos);
-  } else {
-    // A broken utility may stop the owner; release its held claim in teardown
-    // instead of circularly waiting for a response after that failure.
-    EXPECT_EQ(close(held), 0);
-  }
+  held_.Release();
+  EXPECT_NE(Read(held).find("held:/v1/test:"), std::string::npos);
 }
 
 TEST_P(HttpRouterTest, UtilityRejectionsAndResetPeersPreserveTheOwner) {
@@ -671,6 +936,63 @@ TEST_P(HttpRouterTest, UtilityRejectionsAndResetPeersPreserveTheOwner) {
   EXPECT_NE(
       Read(Send("POST", "/v1/test", R"({"model":"b"})")).find("b:/v1/test:"),
       std::string::npos);
+}
+
+class HttpRouterTokenizationOwnershipTest : public HttpRouterTest {
+ protected:
+  iree_status_t CreatePrimaryTokenizer(
+      iree_tokenizer_t** out_tokenizer) override {
+    return CreateBlockingTokenizer(&gate_, out_tokenizer);
+  }
+  void SetUp() override {
+    connection_capacity_ = 2;
+    holding_capacity_ = 0;
+    HttpRouterTest::SetUp();
+  }
+  void TearDown() override {
+    gate_.Release();
+    HttpRouterTest::TearDown();
+  }
+
+  // Explicit model dependency retaining the real CPU task during peer loss.
+  BlockingTokenizerGate gate_;
+};
+
+TEST_P(HttpRouterTokenizationOwnershipTest,
+       DeadResponseRetiresWhileCpuInputRemainsLive) {
+  const std::string body = R"({"model":"a","content":"ab"})";
+  const int abandoned = Send("POST", "/tokenize", body);
+  const int reader = Send("POST", "/tokenize", body);
+  ASSERT_EQ(shutdown(reader, SHUT_WR), 0);
+  gate_.AwaitEntered(2);
+
+  const linger reset = {1, 0};
+  ASSERT_EQ(setsockopt(abandoned, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)),
+            0);
+  ASSERT_EQ(close(abandoned), 0);
+
+  // Both CPU jobs remain inside their real tokenizer dependency. With both
+  // connection slots occupied, this response proves that the dead receipt and
+  // its parser retired independently of the first job's retained input.
+  EXPECT_NE(Read(Send("GET", "/healthz")).find(R"({"status":"ready"})"),
+            std::string::npos);
+
+  gate_.Release();
+  EXPECT_EQ(Read(reader),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Content-Length: 14\r\n"
+            "Connection: close\r\n\r\n{\"tokens\":[0]}");
+
+  for (;;) {
+    const std::string status = Read(Send("GET", "/v1/status"));
+    const size_t row = status.find(R"("id":"a")");
+    const size_t next_row = status.find(R"("id":"b")", row);
+    const size_t retired = status.find(R"("tokenizer_requests":0)", row);
+    if (retired != std::string::npos &&
+        (next_row == std::string::npos || retired < next_row)) {
+      break;
+    }
+  }
 }
 
 TEST_P(HttpRouterTest, RawUtilitiesCarryLongContextRequests) {
@@ -1307,11 +1629,26 @@ TEST_P(HttpRouterCountersTest, LiveCountersPreservePrecisionOnTheWire) {
             std::string::npos);
   EXPECT_NE(model.find("\"topic\":\"work\",\"version\":1"), std::string::npos);
   EXPECT_NE(model.find("\"value\":\"9007199254740993\""), std::string::npos);
+  const auto status = Read(Send("GET", "/v1/status"));
+  EXPECT_NE(status.find("\"input_tokens\":\"9007199254740993\""),
+            std::string::npos);
+  EXPECT_NE(status.find("\"time_ns\":\""), std::string::npos);
+  const auto source = loom_runtime_telemetry_stream_identity(
+      loom_serve_http_server_diagnostics(server_));
+  const auto identity =
+      std::to_string(source.created_ns) + ":" + std::to_string(source.ordinal);
+  EXPECT_NE(server.find("\"server\":\"" + identity + "\""), std::string::npos);
+  EXPECT_NE(status.find("\"server\":{\"identity\":\"" + identity + "\""),
+            std::string::npos);
+  EXPECT_EQ(Read(Send("GET", "/v1/models")).find("\"counters\""),
+            std::string::npos);
 }
 
 INSTANTIATE_TEST_SUITE_P(Workers, HttpRouterTest, ::testing::Values(4));
 INSTANTIATE_TEST_SUITE_P(Workers, HttpRouterSingleWorkerSchedulingTest,
                          ::testing::Values(1));
+INSTANTIATE_TEST_SUITE_P(Workers, HttpRouterTokenizationOwnershipTest,
+                         ::testing::Values(4));
 INSTANTIATE_TEST_SUITE_P(Workers, HttpRouterReasoningTest,
                          ::testing::Values(4));
 INSTANTIATE_TEST_SUITE_P(Workers, HttpRouterCountersTest, ::testing::Values(4));

@@ -15,6 +15,7 @@
 #include "loom/ir/module.h"
 #include "loom/ir/types.h"
 #include "loom/ops/low/ops.h"
+#include "loom/target/arch/amd/xdna/aie/loop_issue.h"
 #include "loom/target/arch/amd/xdna/aie2p/core_structure.h"
 #include "loom/target/arch/amd/xdna/aie2p/descriptors/core_descriptors.h"
 #include "loom/target/arch/amd/xdna/aie2p/descriptors/encoding.h"
@@ -55,17 +56,6 @@ typedef struct loom_aie2p_pending_bundle_t {
   // Number of populated slots; zero denotes an empty issue position.
   uint8_t slot_count;
 } loom_aie2p_pending_bundle_t;
-
-// One realized instruction retained in semantic publication order while a
-// hardware-loop body is being planned.
-typedef struct loom_aie2p_recurrence_instruction_t {
-  // Planned instruction and source-packet identity.
-  loom_aie2p_planned_slot_t slot;
-  // Concrete descriptor or move binding selected during native realization.
-  loom_aie2p_slot_realization_t realization;
-  // Physical cycle selected in the first loop-body iteration.
-  uint32_t issue_cycle;
-} loom_aie2p_recurrence_instruction_t;
 
 typedef struct loom_aie2p_bundle_plan_builder_t {
   // Emission frame being converted into physical bundles.
@@ -151,14 +141,6 @@ typedef struct loom_aie2p_bundle_plan_builder_t {
     // Native issue floor established by block entry and source-order fences.
     uint32_t minimum_issue_cycle;
   } pending;
-  // Semantic-order native instructions captured for cyclic admission.
-  loom_aie2p_recurrence_instruction_t* recurrence_instructions;
-  // Number of records available in |recurrence_instructions|.
-  iree_host_size_t recurrence_instruction_capacity;
-  // Number of records captured for the current hardware-loop candidate.
-  iree_host_size_t recurrence_instruction_count;
-  // Whether native commits belong to the current hardware-loop body.
-  bool capture_recurrence_instructions;
   // Shared physical event and resource admission state.
   loom_low_physical_issue_t issue;
   // Scratch native bindings per slot. Not retained by the final plan.
@@ -181,22 +163,6 @@ typedef struct loom_aie2p_bundle_plan_builder_t {
   // Accumulated native writes, copied into the final plan.
   loom_aie2p_register_unit_set_t register_writes;
 } loom_aie2p_bundle_plan_builder_t;
-
-static void loom_aie2p_bundle_plan_record_recurrence_instruction(
-    loom_aie2p_bundle_plan_builder_t* builder, loom_aie2p_planned_slot_t slot,
-    loom_aie2p_slot_realization_t realization, uint32_t issue_cycle) {
-  if (!builder->capture_recurrence_instructions) {
-    return;
-  }
-  IREE_ASSERT_LT(builder->recurrence_instruction_count,
-                 builder->recurrence_instruction_capacity);
-  builder->recurrence_instructions[builder->recurrence_instruction_count++] =
-      (loom_aie2p_recurrence_instruction_t){
-          .slot = slot,
-          .realization = realization,
-          .issue_cycle = issue_cycle,
-      };
-}
 
 static iree_host_size_t loom_aie2p_bundle_plan_append_slot(
     loom_aie2p_bundle_plan_builder_t* builder, loom_aie2p_planned_slot_t slot,
@@ -447,10 +413,10 @@ static iree_status_t loom_aie2p_bundle_plan_commit_instruction_group(
       builder->resource_classes, builder->resource_class_count, issue_cycle);
 }
 
-static iree_status_t loom_aie2p_bundle_plan_advance(
+static void loom_aie2p_bundle_plan_advance(
     loom_aie2p_bundle_plan_builder_t* builder, uint64_t next_cycle) {
   if (next_cycle <= builder->next_issue_cycle) {
-    return iree_ok_status();
+    return;
   }
   const uint64_t gap_bytes =
       (next_cycle - builder->next_issue_cycle) *
@@ -459,7 +425,6 @@ static iree_status_t loom_aie2p_bundle_plan_advance(
   builder->encoded_byte_length += (iree_host_size_t)gap_bytes;
   builder->trailing_nop_byte_length += (iree_host_size_t)gap_bytes;
   builder->next_issue_cycle = (uint32_t)next_cycle;
-  return iree_ok_status();
 }
 
 static void loom_aie2p_bundle_plan_collect_register_part_writes(
@@ -578,7 +543,7 @@ static iree_status_t loom_aie2p_bundle_plan_append_bundle(
     loom_aie2p_bundle_format_id_t format, uint32_t issue_cycle) {
   const uint8_t byte_length =
       loom_aie2p_bundle_encoding_format_byte_length(format, slot_count);
-  IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_advance(builder, issue_cycle));
+  loom_aie2p_bundle_plan_advance(builder, issue_cycle);
   IREE_ASSERT_LT(builder->bundle_count, builder->bundle_capacity);
   const iree_host_size_t bundle_index = builder->bundle_count++;
   builder->bundles[bundle_index] = (loom_aie2p_planned_bundle_t){
@@ -607,16 +572,14 @@ static iree_status_t loom_aie2p_bundle_plan_append_single_slot(
   const loom_aie2p_slot_t physical_slot =
       builder->slots[slot_start].encoded_slot.slot;
   const loom_aie2p_bundle_format_id_t format =
-      loom_aie2p_encoding_find_bundle_format_for_slots(&physical_slot, 1);
+      loom_aie2p_encoding_extend_bundle_format(
+          LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID, physical_slot);
   loom_aie2p_bundle_plan_instruction_group(builder, slot_start, 1);
   loom_aie2p_bundle_plan_complete_instruction_group(builder, 1);
   const uint32_t issue_cycle = loom_aie2p_bundle_plan_find_earliest_issue_cycle(
       builder, 1, builder->next_issue_cycle);
   IREE_RETURN_IF_ERROR(
       loom_aie2p_bundle_plan_commit_instruction_group(builder, 1, issue_cycle));
-  loom_aie2p_bundle_plan_record_recurrence_instruction(
-      builder, builder->slots[slot_start],
-      builder->slot_realizations[slot_start], issue_cycle);
   const uint32_t packet_index =
       builder->slots[slot_start].scheduled_packet_index;
   if (packet_index != LOOM_AIE2P_BUNDLE_PLAN_PACKET_NONE) {
@@ -730,7 +693,7 @@ static iree_status_t loom_aie2p_bundle_plan_flush_pending(
     loom_aie2p_pending_bundle_t* pending =
         &builder->pending.bundles[cycle % builder->pending.capacity];
     if (pending->slot_count == 0) {
-      IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_advance(builder, cycle + 1));
+      loom_aie2p_bundle_plan_advance(builder, cycle + 1);
       continue;
     }
     uint8_t retained_indices[LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT];
@@ -760,9 +723,10 @@ static iree_status_t loom_aie2p_bundle_plan_flush_pending(
         format = pending->format;
       }
     }
+    pending->slot_count = 0;
+    pending->format = LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID;
     if (retained_slot_count == 0) {
-      pending->slot_count = 0;
-      IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_advance(builder, cycle + 1));
+      loom_aie2p_bundle_plan_advance(builder, cycle + 1);
       continue;
     }
     const iree_host_size_t slot_start = builder->slot_count;
@@ -775,9 +739,9 @@ static iree_status_t loom_aie2p_bundle_plan_flush_pending(
     IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_append_bundle(
         builder, pending->logical_issue_cycle, slot_start, retained_slot_count,
         format, cycle));
-    pending->slot_count = 0;
   }
-  return loom_aie2p_bundle_plan_advance(builder, end_cycle);
+  loom_aie2p_bundle_plan_advance(builder, end_cycle);
+  return iree_ok_status();
 }
 
 // Publishes one actual instruction in accepted source/expansion order. Its
@@ -806,16 +770,8 @@ static iree_status_t loom_aie2p_bundle_plan_admit_instruction(
     IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_flush_pending(
         builder, cycle > lookback ? cycle - lookback : 0));
     pending = &builder->pending.bundles[cycle % builder->pending.capacity];
-    loom_aie2p_slot_t slots[LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT];
-    format = LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID;
-    if (pending->slot_count < LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT) {
-      for (uint8_t i = 0; i < pending->slot_count; ++i) {
-        slots[i] = pending->slots[i].encoded_slot.slot;
-      }
-      slots[pending->slot_count] = slot.encoded_slot.slot;
-      format = loom_aie2p_encoding_find_bundle_format_for_slots(
-          slots, pending->slot_count + 1);
-    }
+    format = loom_aie2p_encoding_extend_bundle_format(pending->format,
+                                                      slot.encoded_slot.slot);
     if (format == LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID) {
       cycle = loom_aie2p_bundle_plan_find_earliest_issue_cycle(builder, 1,
                                                                cycle + 1);
@@ -823,8 +779,6 @@ static iree_status_t loom_aie2p_bundle_plan_admit_instruction(
   } while (format == LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID);
   IREE_RETURN_IF_ERROR(
       loom_aie2p_bundle_plan_commit_instruction_group(builder, 1, cycle));
-  loom_aie2p_bundle_plan_record_recurrence_instruction(builder, slot,
-                                                       realization, cycle);
   if (slot.scheduled_packet_index != LOOM_AIE2P_BUNDLE_PLAN_PACKET_NONE) {
     loom_low_physical_issue_commit_source(&builder->issue,
                                           slot.scheduled_packet_index, cycle);
@@ -876,7 +830,6 @@ static iree_status_t loom_aie2p_bundle_plan_try_place_control(
       .scheduled_packet_index = slot_packet_index,
       .flags = LOOM_AIE2P_PLANNED_SLOT_FLAG_STRUCTURAL_CONTROL,
   };
-  loom_aie2p_slot_t physical_slots[LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT];
   const iree_host_size_t candidate_slot_start =
       candidate_bundle != NULL ? candidate_bundle->slot_start
                                : builder->slot_count;
@@ -886,18 +839,13 @@ static iree_status_t loom_aie2p_bundle_plan_try_place_control(
                        LOOM_AIE2P_PLANNED_SLOT_FLAG_SYNTHETIC_NOP);
   const iree_host_size_t retained_slot_count =
       inserts_bundle || replaces_nop ? 0 : candidate_bundle->slot_count;
-  if (retained_slot_count == LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT) {
-    return iree_ok_status();
-  }
-  for (iree_host_size_t i = 0; i < retained_slot_count; ++i) {
-    physical_slots[i] =
-        builder->slots[candidate_slot_start + i].encoded_slot.slot;
-  }
-  physical_slots[retained_slot_count] = control_slot.encoded_slot.slot;
   const iree_host_size_t candidate_slot_count = retained_slot_count + 1;
+  const loom_aie2p_bundle_format_id_t retained_format =
+      retained_slot_count ? candidate_bundle->format
+                          : LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID;
   const loom_aie2p_bundle_format_id_t format =
-      loom_aie2p_encoding_find_bundle_format_for_slots(physical_slots,
-                                                       candidate_slot_count);
+      loom_aie2p_encoding_extend_bundle_format(retained_format,
+                                               control_slot.encoded_slot.slot);
   if (format == LOOM_AIE2P_BUNDLE_FORMAT_ID_INVALID) {
     return iree_ok_status();
   }
@@ -994,8 +942,6 @@ static iree_status_t loom_aie2p_bundle_plan_try_place_control(
       builder->encoded_byte_length - old_byte_length + new_byte_length;
   candidate_bundle->format = format;
   candidate_bundle->slot_count = (uint8_t)candidate_slot_count;
-  IREE_ASSERT(!builder->capture_recurrence_instructions &&
-              "hardware-loop bodies cannot contain structural control");
   IREE_RETURN_IF_ERROR(loom_low_physical_issue_commit(
       &builder->issue, &builder->instructions[retained_slot_count], 1,
       candidate_cycle));
@@ -1473,8 +1419,7 @@ static iree_status_t loom_aie2p_bundle_plan_append_control(
           },
           (loom_aie2p_slot_realization_t){.descriptor_ordinal =
                                               descriptor_ordinal});
-  IREE_RETURN_IF_ERROR(
-      loom_aie2p_bundle_plan_advance(builder, candidate_cycle));
+  loom_aie2p_bundle_plan_advance(builder, candidate_cycle);
   *out_bundle_index = (uint32_t)builder->bundle_count;
   IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_append_single_slot(
       builder, logical_issue_cycle, control_slot_start));
@@ -1541,15 +1486,15 @@ static iree_status_t loom_aie2p_bundle_plan_append_terminator(
         builder, builder->pending.end_cycle));
   }
   if (block_analysis->branches.count == 0) {
-    return loom_aie2p_bundle_plan_advance(
+    loom_aie2p_bundle_plan_advance(
         builder, loom_aie2p_bundle_plan_quiescent_cycle(
                      builder, block_analysis->terminator_packet_index));
+    return iree_ok_status();
   }
   iree_status_t status = iree_ok_status();
   for (uint8_t i = 0;
        i < block_analysis->branches.count && iree_status_is_ok(status); ++i) {
-    const loom_aie2p_block_branch_t* branch =
-        &block_analysis->branches.values[i];
+    const loom_aie_branch_t* branch = &block_analysis->branches.values[i];
     const loom_aie2p_encoded_slot_t encoded_branch =
         loom_aie2p_bundle_plan_encode_branch(
             builder, block_analysis->terminator_packet_index,
@@ -1776,7 +1721,7 @@ static iree_status_t loom_aie2p_bundle_plan_snapshot_hardware_loop(
 static void loom_aie2p_bundle_plan_restore_hardware_loop(
     loom_aie2p_bundle_plan_builder_t* builder,
     const loom_aie2p_hardware_loop_snapshot_t* snapshot,
-    const loom_aie2p_hardware_loop_analysis_t* loop) {
+    const loom_aie_counted_loop_t* loop) {
   for (iree_host_size_t i = snapshot->read_only_data_fixup_count;
        i < builder->read_only_data_fixup_count; ++i) {
     const uint32_t scheduled_packet_index =
@@ -1891,103 +1836,31 @@ static iree_status_t loom_aie2p_bundle_plan_append_loop_setup_instruction(
                                           descriptor_ordinal});
 }
 
-// Proves that the fixed native body can repeat at its encoded issue period.
-// Source scheduling has already placed every required cross-iteration effect
-// deadline on the body terminator. This check owns only the concrete register
-// events and resource reservations introduced by native realization.
-static iree_status_t loom_aie2p_bundle_plan_check_hardware_loop_recurrence(
-    loom_aie2p_bundle_plan_builder_t* builder, uint32_t body_issue_cycle,
-    uint16_t trip_count, bool* out_admitted) {
-  *out_admitted = false;
-  IREE_ASSERT_NE(builder->recurrence_instruction_count, 0u);
-  IREE_ASSERT_LT(body_issue_cycle, builder->next_issue_cycle);
-
-  const uint32_t period = builder->next_issue_cycle - body_issue_cycle;
-  const uint64_t native_quiescent_cycle =
-      iree_max(builder->issue.resources.quiescent_cycle,
-               (uint64_t)builder->issue.events.quiescent_cycle);
-  if (native_quiescent_cycle <= builder->next_issue_cycle || trip_count <= 1) {
-    *out_admitted = true;
-    return iree_ok_status();
-  }
-
-  // Copy only the physical histories mutated by instruction admission. Node
-  // readiness is immutable here because replay has no semantic source commit.
-  loom_low_physical_issue_t replay = builder->issue;
-  const iree_host_size_t event_deadline_count =
-      (iree_host_size_t)builder->descriptor_set->physical_register_unit_count *
-      builder->schedule_model->timing_event_count;
-  if (event_deadline_count != 0) {
-    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-        builder->scratch_arena, event_deadline_count,
-        sizeof(*replay.events.deadlines), (void**)&replay.events.deadlines));
-    memcpy(replay.events.deadlines, builder->issue.events.deadlines,
-           event_deadline_count * sizeof(*replay.events.deadlines));
-  }
-  const iree_host_size_t resource_slot_count =
-      builder->schedule_model->resource_calendar_slot_count;
-  if (resource_slot_count != 0) {
-    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-        builder->scratch_arena, resource_slot_count,
-        sizeof(*replay.resources.slots), (void**)&replay.resources.slots));
-    memcpy(replay.resources.slots, builder->issue.resources.slots,
-           resource_slot_count * sizeof(*replay.resources.slots));
-  }
-
-  const uint64_t retained_tail =
-      native_quiescent_cycle - builder->next_issue_cycle;
-  uint64_t replay_count = retained_tail / period;
-  replay_count += retained_tail % period != 0;
-  replay_count = iree_min(replay_count, (uint64_t)trip_count - 1u);
-  for (uint64_t repetition = 1; repetition <= replay_count; ++repetition) {
-    const uint64_t cycle_shift = repetition * period;
-    const uint64_t prior_native_quiescent_cycle =
-        iree_max(replay.resources.quiescent_cycle,
-                 (uint64_t)replay.events.quiescent_cycle);
-    for (iree_host_size_t i = 0; i < builder->recurrence_instruction_count;
-         ++i) {
-      const loom_aie2p_recurrence_instruction_t* instruction =
-          &builder->recurrence_instructions[i];
-      const uint64_t proposed_cycle = instruction->issue_cycle + cycle_shift;
-      if (proposed_cycle > UINT32_MAX) {
-        return iree_ok_status();
-      }
-      // Intermediate repetitions must be complete to construct every live
-      // overlap in the final repetition. There, only instructions issued
-      // before prior native state quiesces can invalidate the fixed pattern.
-      // Publication order is not chronological, so filter each record.
-      if (repetition == replay_count &&
-          proposed_cycle >= prior_native_quiescent_cycle) {
-        continue;
-      }
-      builder->move_step_profile_mask = 0;
-      loom_aie2p_bundle_plan_instruction(builder, &instruction->slot,
-                                         instruction->realization, 0);
-      loom_aie2p_bundle_plan_complete_instruction_group(builder, 1);
-      const uint32_t admitted_cycle =
-          builder->move_step_profile_mask == 0
-              ? loom_low_physical_issue_find_earliest_issue_cycle(
-                    &replay, builder->instructions, 1, (uint32_t)proposed_cycle)
-              : loom_low_physical_issue_find_earliest_issue_cycle_with_resource_classes(
-                    &replay, builder->instructions, 1,
-                    builder->resource_classes, builder->resource_class_count,
-                    (uint32_t)proposed_cycle);
-      if (admitted_cycle != proposed_cycle) {
-        return iree_ok_status();
-      }
-      if (builder->move_step_profile_mask == 0) {
-        IREE_RETURN_IF_ERROR(loom_low_physical_issue_commit(
-            &replay, builder->instructions, 1, admitted_cycle));
-      } else {
-        IREE_RETURN_IF_ERROR(
-            loom_low_physical_issue_commit_with_resource_classes(
-                &replay, builder->instructions, 1, builder->resource_classes,
-                builder->resource_class_count, admitted_cycle));
+// The detached bundles retain all executed slots in issue order. Alignment
+// may widen those packets but preserves both their positions and their period.
+static bool loom_aie2p_bundle_plan_can_repeat(
+    loom_aie2p_bundle_plan_builder_t* builder, iree_host_size_t first_bundle,
+    uint32_t period, uint32_t trip_count) {
+  const uint32_t end =
+      loom_aie_loop_overlap_end(&builder->issue, period, trip_count);
+  for (iree_host_size_t b = first_bundle; b < builder->bundle_count; ++b) {
+    const loom_aie2p_planned_bundle_t* bundle = &builder->bundles[b];
+    if (bundle->issue_cycle >= end) {
+      break;
+    }
+    for (uint8_t i = 0; i < bundle->slot_count; ++i) {
+      const iree_host_size_t slot = bundle->slot_start + i;
+      loom_aie2p_bundle_plan_prepare_single_instruction(
+          builder, &builder->slots[slot], builder->slot_realizations[slot]);
+      if (!loom_aie_loop_instruction_can_repeat(
+              &builder->issue, period, trip_count, bundle->issue_cycle,
+              builder->instructions, builder->resource_classes,
+              builder->resource_class_count)) {
+        return false;
       }
     }
   }
-  *out_admitted = true;
-  return iree_ok_status();
+  return true;
 }
 
 static bool loom_aie2p_bundle_plan_bundle_has_loop_setup_descriptor(
@@ -2006,42 +1879,17 @@ static bool loom_aie2p_bundle_plan_bundle_has_loop_setup_descriptor(
   return false;
 }
 
-static loom_aie2p_block_alignment_t
-loom_aie2p_bundle_plan_effective_block_alignment(
-    const loom_aie2p_bundle_plan_analysis_t* analysis,
-    iree_host_size_t block_count, uint32_t target_block_index) {
-  loom_aie2p_block_alignment_t alignment = LOOM_AIE2P_BLOCK_ALIGNMENT_NONE;
-  for (uint32_t source_block_index = 0; source_block_index < block_count;
-       ++source_block_index) {
-    const loom_aie2p_block_analysis_t* source =
-        &analysis->blocks[source_block_index];
-    if (source->elide_control) {
-      continue;
-    }
-    for (uint8_t i = 0; i < source->branches.count; ++i) {
-      if (source->branches.values[i].target_block_index != target_block_index) {
-        continue;
-      }
-      alignment =
-          iree_max(alignment, target_block_index <= source_block_index
-                                  ? LOOM_AIE2P_BLOCK_ALIGNMENT_DIRECT
-                                  : LOOM_AIE2P_BLOCK_ALIGNMENT_NOP_PREFIX);
-    }
-  }
-  return alignment;
-}
-
 static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
     loom_aie2p_bundle_plan_builder_t* builder,
     loom_aie2p_bundle_plan_analysis_t* analysis,
-    const loom_aie2p_hardware_loop_analysis_t* loop,
+    const loom_aie_counted_loop_t* loop,
     const loom_aie2p_hardware_loop_snapshot_t* snapshot, bool* out_selected) {
-  IREE_ASSERT_EQ(builder->current_block_index, loop->preheader_block_index);
+  IREE_ASSERT_EQ(builder->current_block_index + 1u, loop->header_block_index);
   builder->pending.minimum_issue_cycle = builder->next_issue_cycle;
   builder->pending.end_cycle = builder->next_issue_cycle;
 
   const uint32_t logical_issue_cycle =
-      analysis->blocks[loop->preheader_block_index].terminator_issue_cycle;
+      analysis->blocks[builder->current_block_index].terminator_issue_cycle;
   const iree_host_size_t setup_bundle_start = builder->bundle_count;
   IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_append_loop_setup_instruction(
       builder, AIE2P_CORE_DESCRIPTOR_REF_STATE_LOOP_COUNT_SHORT,
@@ -2091,8 +1939,6 @@ static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
                                      body_byte_offset);
   const uint32_t body_issue_cycle = builder->next_issue_cycle;
   const iree_host_size_t body_bundle_start = builder->bundle_count;
-  builder->recurrence_instruction_count = 0;
-  builder->capture_recurrence_instructions = true;
   loom_aie2p_block_analysis_t* body_analysis =
       &analysis->blocks[loop->body_block_index];
   IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_append_block_packets(
@@ -2110,15 +1956,13 @@ static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
     IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_append_nop_bundle(
         builder, body_analysis->terminator_issue_cycle));
   }
-  builder->capture_recurrence_instructions = false;
   if (builder->bundle_count == body_bundle_start) {
     loom_aie2p_bundle_plan_restore_hardware_loop(builder, snapshot, loop);
     return iree_ok_status();
   }
-  bool recurrence_admitted = false;
-  IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_check_hardware_loop_recurrence(
-      builder, body_issue_cycle, loop->trip_count, &recurrence_admitted));
-  if (!recurrence_admitted) {
+  if (!loom_aie2p_bundle_plan_can_repeat(
+          builder, body_bundle_start,
+          builder->next_issue_cycle - body_issue_cycle, loop->trip_count)) {
     const uint64_t quiescent_cycle =
         loom_low_physical_issue_quiescent_cycle(&builder->issue);
     while (builder->next_issue_cycle < quiescent_cycle) {
@@ -2162,8 +2006,8 @@ static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
     return iree_ok_status();
   }
   loom_aie2p_function_issue_t* issue = builder->options->issue;
+  const uint32_t period = builder->next_issue_cycle - body_issue_cycle;
   if (issue) {
-    const uint32_t period = builder->next_issue_cycle - body_issue_cycle;
     issue->loops[issue->loop_count++] = (loom_aie2p_issue_loop_t){
         .byte_offset = body_byte_offset,
         .first_issue_cycle = body_issue_cycle,
@@ -2186,13 +2030,24 @@ static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
           .bundle_index = (uint32_t)(setup_bundle_start + 1u),
           .target_byte_offset = loop_end_byte_offset,
       };
-  analysis->blocks[loop->header_block_index].elide_control = true;
-  body_analysis->elide_control = true;
+  // Only the continuation can lose an incoming jump. Its predecessor in
+  // layout order was the latch, which had just a backedge. Any predecessor
+  // besides the header still jumps here and keeps its alignment requirement.
+  const uint16_t continuation = loop->body_block_index + 1;
+  if (loom_cfg_graph_predecessors(&builder->frame->schedule.cfg_graph,
+                                  continuation)
+          .count == 1) {
+    analysis->blocks[continuation].alignment = LOOM_AIE2P_BLOCK_ALIGNMENT_NONE;
+  }
 
-  // The fixed body's physical history also describes its final iteration,
-  // relative to the continuation. Recurrence admits a following iteration,
-  // not arbitrary consumers: preserve outstanding register and resource
-  // deadlines so continuation instructions wait only for their own hazards.
+  // Final register deadlines dominate earlier iterations. A penultimate
+  // port use can fall in a hole in the final resource calendar, though.
+  // Start the continuation after those older uses and retain the final
+  // iteration's history to admit each consumer at its earliest legal cycle.
+  const uint64_t port_end = builder->issue.resources.quiescent_cycle;
+  if (loop->trip_count > 1 && port_end > period) {
+    loom_aie2p_bundle_plan_advance(builder, port_end - period);
+  }
   builder->execution_bundle_start = builder->bundle_count;
   builder->execution_issue_cycle = builder->next_issue_cycle;
   builder->pending.minimum_issue_cycle = builder->next_issue_cycle;
@@ -2204,7 +2059,7 @@ static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop_impl(
 static iree_status_t loom_aie2p_bundle_plan_try_append_hardware_loop(
     loom_aie2p_bundle_plan_builder_t* builder,
     loom_aie2p_bundle_plan_analysis_t* analysis,
-    const loom_aie2p_hardware_loop_analysis_t* loop, bool* out_selected) {
+    const loom_aie_counted_loop_t* loop, bool* out_selected) {
   *out_selected = false;
   const iree_arena_checkpoint_t scratch_checkpoint =
       iree_arena_checkpoint_save(builder->scratch_arena);
@@ -2344,8 +2199,6 @@ static iree_status_t loom_aie2p_bundle_plan_build_impl(
           analysis.address_fixup_indices_by_packet,
       .storage_fixup_count = analysis.storage_fixup_count,
       .block_count = frame->schedule.block_count,
-      .recurrence_instruction_capacity =
-          analysis.hardware_loop_candidate_count != 0 ? slot_capacity : 0,
       .code_address_fixup_capacity =
           analysis.hardware_loop_candidate_count * 2u,
       .pending.capacity = frame->schedule.target.schedule_model
@@ -2362,12 +2215,6 @@ static iree_status_t loom_aie2p_bundle_plan_build_impl(
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       scratch_arena, slot_capacity, sizeof(*builder.slot_realizations),
       (void**)&builder.slot_realizations));
-  if (builder.recurrence_instruction_capacity != 0) {
-    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-        scratch_arena, builder.recurrence_instruction_capacity,
-        sizeof(*builder.recurrence_instructions),
-        (void**)&builder.recurrence_instructions));
-  }
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       scratch_arena,
       LOOM_AIE2P_ENCODING_MAX_BUNDLE_SLOT_COUNT *
@@ -2435,7 +2282,7 @@ static iree_status_t loom_aie2p_bundle_plan_build_impl(
        block_index < (uint32_t)frame->schedule.block_count;) {
     const loom_aie2p_block_analysis_t* block_analysis =
         &analysis.blocks[block_index];
-    if (block_analysis->hardware_loop.is_candidate) {
+    if (block_analysis->hardware_loop.trip_count) {
       bool selected = false;
       IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_try_append_hardware_loop(
           &builder, &analysis, &block_analysis->hardware_loop, &selected));
@@ -2445,9 +2292,7 @@ static iree_status_t loom_aie2p_bundle_plan_build_impl(
       }
     }
     uint32_t block_byte_offset = (uint32_t)builder.encoded_byte_length;
-    const loom_aie2p_block_alignment_t alignment =
-        loom_aie2p_bundle_plan_effective_block_alignment(
-            &analysis, frame->schedule.block_count, block_index);
+    const loom_aie2p_block_alignment_t alignment = block_analysis->alignment;
     if (alignment != LOOM_AIE2P_BLOCK_ALIGNMENT_NONE) {
       IREE_RETURN_IF_ERROR(loom_aie2p_bundle_plan_align_next_block(
           &builder,

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -82,6 +83,16 @@ class SourceTextServiceTest : public ::testing::Test {
                                  const std::string& target_path,
                                  const std::string& original,
                                  const std::string& replacement);
+
+  // Compiles the fixture's numerical program with a command-owned temporary
+  // of the requested size in place of its retained residual root.
+  void CompileWorkspaceVariant(uint64_t workspace_bytes,
+                               loom_serve_text_variant_t** out_variant,
+                               std::string* out_source_path = nullptr);
+
+  // Returns idle elastic workspace backing so a test's physical-capacity
+  // premise is independent of variants exercised by earlier tests.
+  void ResetWorkspaceBacking();
 
   void WriteWeights(uint32_t bias) {
     std::string header =
@@ -340,6 +351,9 @@ class SourceTextServiceTest : public ::testing::Test {
     EXPECT_NE(log.find(R"("scheduled_tokens":)"), std::string::npos) << log;
   }
 
+  using Topics = std::map<std::string, std::map<std::string, uint64_t>>;
+  static Topics Sample(const loom_serve_service_t& interface);
+
   void Observe(const loom_serve_service_t& interface) {
     const loom_runtime_wake_callback_t observer = {
         [](void* payload) {
@@ -353,26 +367,23 @@ class SourceTextServiceTest : public ::testing::Test {
   }
 
   void Accept(int client, const loom_serve_service_t& interface,
-              loom_serve_http_connection_t** out_connection) {
+              loom_serve_http_claim_t** out_connection) {
     ASSERT_FALSE(HasFatalFailure());
     const loom_serve_http_request_t* request = nullptr;
     IREE_ASSERT_OK(http_.TakeRequest(client, out_connection, &request));
-    IREE_ASSERT_OK(
-        interface.accept(interface.runtime.self, *out_connection, request, 0));
+    interface.http.accept(interface.http.self, *out_connection, 0);
   }
 
   void AcceptLoopback(const loom_serve_service_t& interface,
-                      loom_serve_http_connection_t** out_connection) {
+                      loom_serve_http_claim_t** out_connection) {
     auto* notification = loom_serve_http_server_notification(server_);
     for (;;) {
       const auto ticket = iree_notification_prepare_wait(notification);
-      const loom_serve_http_request_t* request = nullptr;
-      auto* connection = loom_serve_http_server_take_request(server_, &request);
+      auto* connection = loom_serve_http_server_take_request(server_);
       if (connection) {
         iree_notification_cancel_wait(notification);
         *out_connection = connection;
-        IREE_ASSERT_OK(
-            interface.accept(interface.runtime.self, connection, request, 0));
+        interface.http.accept(interface.http.self, connection, 0);
         return;
       }
       iree_notification_commit_wait(notification, ticket, IREE_DURATION_ZERO,
@@ -423,16 +434,26 @@ class SourceTextServiceTest : public ::testing::Test {
                   std::string::npos)
             << metrics;
       }
+      return metrics;
     };
     // The initial SSE header occupies the single carrier slot. The model can
     // still fill its one row packet, but cannot generate unbounded output.
-    expect_counts(0, 0, 1);
+    const auto held = expect_counts(0, 0, 1);
+    EXPECT_NE(held.find("field=\"backpressured_rows\",unit=\"requests\"} 1\n"),
+              std::string::npos);
+    EXPECT_EQ(held.find("topic=\"text_cohort\""), std::string::npos);
+    EXPECT_EQ(held.find("topic=\"text_work_wait\""), std::string::npos);
     const auto active =
         Read(Send("", "X-Loom-Model: fixture-text\r\n", "/v1/requests", "GET"));
     EXPECT_NE(active.find(R"("data":[{"id":1,"phase":"active","session":1,)"),
               std::string::npos)
         << active;
     EXPECT_NE(active.find(R"("output_tokens":1,)"), std::string::npos);
+    EXPECT_NE(
+        active.find(
+            R"("prompt":{"total_tokens":4,"cached_tokens":0,"processed_tokens":4})"),
+        std::string::npos)
+        << active;
     const auto sessions =
         Read(Send("", "X-Loom-Model: fixture-text\r\n", "/v1/sessions", "GET"));
     EXPECT_NE(sessions.find(R"("name":"stalled","request":1,"storage":"row",)"),
@@ -512,7 +533,7 @@ class SourceTextServiceTest : public ::testing::Test {
     const std::string first_prompt = "abxabbax";
     const int first = Send(Request(Message("user", first_prompt), 4),
                            "X-Loom-Session: first\r\n");
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* connection = nullptr;
     ASSERT_NO_FATAL_FAILURE(Accept(first, interface, &connection));
     EXPECT_FALSE(interface.runtime.vtable->is_pending(interface.runtime.self));
     ASSERT_NO_FATAL_FAILURE(AdvanceUntil(
@@ -539,6 +560,10 @@ class SourceTextServiceTest : public ::testing::Test {
     EXPECT_EQ(interface.telemetry.counters->batches, 0u);
     // Metadata stays owner-readable while preparation borrows the second
     // prompt and the device still owns the first epoch's rows.
+    const auto topics = Sample(interface);
+    EXPECT_EQ(topics.at("text_cohort").at("epoch"), 1u);
+    EXPECT_TRUE(topics.count("text_device_epoch"));
+    EXPECT_TRUE(topics.count("text_cpu_prepare"));
     loom_service_request_snapshot_t queued_snapshot = {};
     ASSERT_TRUE(interface.inspection.request_at(interface.runtime.self, 0,
                                                 &queued_snapshot));
@@ -558,6 +583,9 @@ class SourceTextServiceTest : public ::testing::Test {
       EXPECT_EQ(snapshot.id, 1u);
       EXPECT_EQ(snapshot.session, 1u);
       EXPECT_EQ(snapshot.counters.batches, 0u);
+      EXPECT_EQ(snapshot.prompt.total_tokens, first_prompt.size());
+      EXPECT_EQ(snapshot.prompt.cached_tokens, 0u);
+      EXPECT_EQ(snapshot.prompt.processed_tokens, 0u);
     }
     EXPECT_EQ(active_requests, 1u);
     if (action == OverlapAction::kDisconnect) {
@@ -568,8 +596,8 @@ class SourceTextServiceTest : public ::testing::Test {
       iree_notification_await(
           notification,
           [](void* self) {
-            return loom_serve_http_connection_failed(
-                static_cast<loom_serve_http_connection_t*>(self));
+            return !loom_serve_http_claim_is_open(
+                static_cast<loom_serve_http_claim_t*>(self));
           },
           connection, iree_infinite_timeout());
     }
@@ -640,7 +668,7 @@ class SourceTextServiceTest : public ::testing::Test {
              !interface.runtime.vtable->is_active(interface.runtime.self) &&
              !interface.snapshot(interface.runtime.self).queued_requests;
     };
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* connection = nullptr;
     const auto first = Oracle::Complete("abxa", 2);
     for (size_t i = 0; i < 4; ++i) {
       const int client =
@@ -672,8 +700,8 @@ class SourceTextServiceTest : public ::testing::Test {
       iree_notification_await(
           notification,
           [](void* self) {
-            return loom_serve_http_connection_failed(
-                static_cast<loom_serve_http_connection_t*>(self));
+            return !loom_serve_http_claim_is_open(
+                static_cast<loom_serve_http_claim_t*>(self));
           },
           connection, iree_infinite_timeout());
     }

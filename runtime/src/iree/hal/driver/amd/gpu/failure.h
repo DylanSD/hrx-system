@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+typedef struct iree_hal_amd_gpu_execution_failure_observation_t
+    iree_hal_amd_gpu_execution_failure_observation_t;
+
 // Cold terminal phases used by the native cleanup owner and its independent
 // existing-worker monitor. Native removal has no cancellable deadline; expiry
 // reports retained ownership without certifying that native access stopped.
@@ -31,9 +34,9 @@ typedef struct iree_hal_amd_gpu_failure_t {
   const amdf_endpoint_info_t* endpoint;
   // Copied diagnostic destination, borrowed through the worker joins.
   iree_hal_device_event_sink_t event_sink;
-  // Borrowed HAL identity, live through completion and publication worker
-  // joins.
-  iree_hal_device_t* device;
+  // Copied event source whose borrowed HAL identity and strings remain live
+  // through completion and publication worker joins.
+  iree_hal_device_event_source_t source;
   // Native-stop software wait budget and report threshold in milliseconds.
   uint32_t timeout_ms;
   // Host progress/callback notification, independent of the failed native wake.
@@ -69,6 +72,15 @@ void iree_hal_amd_gpu_failure_deinitialize(iree_hal_amd_gpu_failure_t* failure);
 bool iree_hal_amd_gpu_failure_begin(iree_hal_amd_gpu_failure_t* failure,
                                     amdf_status_t status, const char* operation,
                                     iree_time_t now);
+
+// Reports the first execution failure at its device-terminal observation
+// boundary. The observing physical endpoint is exact. An optional exact queue
+// observation remains explicitly observational and does not classify any
+// listed work as the failure origin.
+void iree_hal_amd_gpu_failure_report(
+    const iree_hal_amd_gpu_failure_t* failure, amdf_status_t status,
+    const char* operation,
+    const iree_hal_amd_gpu_execution_failure_observation_t* observation);
 
 // Updates cached diagnostics before a native call or software ownership join.
 // Ordinals below 256 are compute queues. UINT32_MAX - 1 denotes the transfer

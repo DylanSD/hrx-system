@@ -32,11 +32,11 @@ typedef enum loom_aie2p_compute_dma_reset_state_e {
   LOOM_AIE2P_COMPUTE_DMA_RESET_ASSERTED = 1,
 } loom_aie2p_compute_dma_reset_state_t;
 
-// Compute-memory DMA reset fields in architectural register order.
+// Compute-memory DMA reset fields indexed by transfer direction minus one.
 static const loom_xdna_register_field_id_t
     loom_aie2p_compute_dma_reset_fields[] = {
-        LOOM_XDNA_REGISTER_FIELD_COMPUTE_MEMORY_DMA_CHANNEL_S2MM_CONTROL_RESET,
         LOOM_XDNA_REGISTER_FIELD_COMPUTE_MEMORY_DMA_CHANNEL_MM2S_CONTROL_RESET,
+        LOOM_XDNA_REGISTER_FIELD_COMPUTE_MEMORY_DMA_CHANNEL_S2MM_CONTROL_RESET,
 };
 
 typedef struct loom_aie2p_program_record_builder_t {
@@ -368,15 +368,16 @@ static void loom_aie2p_program_append_compute_dma_reset(
     loom_aie2p_compute_dma_reset_state_t reset_state) {
   const loom_xdna_tile_facts_t* tile =
       loom_xdna_array_tile_facts(builder->plan->family, coordinate);
-  for (iree_host_size_t i = 0;
-       i < IREE_ARRAYSIZE(loom_aie2p_compute_dma_reset_fields); ++i) {
-    for (uint16_t channel = 0; channel < tile->dma.channel_count_per_direction;
-         ++channel) {
+  // Reset receivers before senders, in register address order.
+  for (unsigned direction = LOOM_XDNA_DMA_DIRECTION_STREAM_TO_MEMORY;
+       direction >= LOOM_XDNA_DMA_DIRECTION_MEMORY_TO_STREAM; --direction) {
+    const uint8_t count = tile->dma.channel_counts[direction - 1];
+    for (uint16_t channel = 0; channel < count; ++channel) {
       const uint16_t indices[] = {channel};
       loom_aie2p_program_append_masked_field(
           builder->plan, &builder->array,
-          loom_aie2p_compute_dma_reset_fields[i], coordinate, indices,
-          reset_state);
+          loom_aie2p_compute_dma_reset_fields[direction - 1], coordinate,
+          indices, reset_state);
     }
   }
 }
@@ -413,7 +414,7 @@ static iree_status_t loom_aie2p_program_stream_ordinal(
 
 static iree_status_t loom_aie2p_program_accumulate_stream_route(
     loom_aie2p_array_program_builder_t* builder,
-    const loom_aie2p_array_route_plan_t* route) {
+    const loom_xdna_array_route_plan_t* route) {
   const loom_xdna_tile_facts_t* tile =
       loom_xdna_array_tile_facts(builder->plan->family, route->coordinate);
   uint16_t source_ordinal = 0;
@@ -513,7 +514,7 @@ static iree_status_t loom_aie2p_program_build_completion_route(
 
 static iree_status_t loom_aie2p_program_accumulate_shim_mux_route(
     loom_aie2p_array_program_builder_t* builder,
-    const loom_aie2p_array_route_plan_t* route) {
+    const loom_xdna_array_route_plan_t* route) {
   loom_xdna_register_field_id_t field_id = LOOM_XDNA_REGISTER_FIELD_INVALID;
   if (route->source_port == LOOM_XDNA_STREAM_PORT_DMA &&
       route->destination_port == LOOM_XDNA_STREAM_PORT_NORTH) {
@@ -542,14 +543,14 @@ static iree_status_t loom_aie2p_program_accumulate_shim_mux_route(
 static iree_status_t loom_aie2p_program_build_routes(
     loom_aie2p_array_program_builder_t* builder) {
   for (iree_host_size_t i = 0; i < builder->plan->route_count; ++i) {
-    const loom_aie2p_array_route_plan_t* route = &builder->plan->routes[i];
+    const loom_xdna_array_route_plan_t* route = &builder->plan->routes[i];
     switch (route->switch_kind) {
-      case LOOM_AIE2P_ARRAY_SWITCH_KIND_STREAM_SWITCH: {
+      case LOOM_XDNA_ARRAY_SWITCH_KIND_STREAM_SWITCH: {
         IREE_RETURN_IF_ERROR(
             loom_aie2p_program_accumulate_stream_route(builder, route));
         break;
       }
-      case LOOM_AIE2P_ARRAY_SWITCH_KIND_SHIM_MUX: {
+      case LOOM_XDNA_ARRAY_SWITCH_KIND_SHIM_MUX: {
         IREE_RETURN_IF_ERROR(
             loom_aie2p_program_accumulate_shim_mux_route(builder, route));
         break;
@@ -599,7 +600,7 @@ static const loom_xdna_register_field_id_t
 };
 
 static_assert(IREE_ARRAYSIZE(loom_aie2p_program_shim_dma_step_fields) <=
-                  LOOM_AIE2P_ARRAY_BINDING_DMA_DIMENSION_CAPACITY,
+                  LOOM_XDNA_DMA_DIMENSION_CAPACITY,
               "retained dimensions must fit every shim DMA step field");
 static_assert(IREE_ARRAYSIZE(loom_aie2p_program_shim_dma_wrap_fields) + 1u ==
                   IREE_ARRAYSIZE(loom_aie2p_program_shim_dma_step_fields),
@@ -759,15 +760,15 @@ static void loom_aie2p_program_build_shim_dma_descriptor(
       LOOM_AIE2P_SHIM_DMA_BUFFER_DESCRIPTOR_WORD_COUNT);
   memset(words, 0,
          LOOM_AIE2P_SHIM_DMA_BUFFER_DESCRIPTOR_WORD_COUNT * sizeof(*words));
-  const uint32_t encoded_length = binding_plan->transfer_byte_length /
+  const uint32_t encoded_length = binding_plan->transfer.byte_length /
                                       tile->dma.transfer_length_granularity -
                                   tile->dma.transfer_length_offset;
   loom_aie2p_program_encode_admitted_field(
       LOOM_XDNA_REGISTER_FIELD_SHIM_NOC_DMA_BD_WORD0_BUFFER_LENGTH,
       encoded_length, &words[0]);
-  for (uint8_t i = 0; i < binding_plan->dma_dimension_count; ++i) {
-    const loom_aie2p_array_binding_dma_dimension_t* dimension =
-        &binding_plan->dma_dimensions[i];
+  for (uint8_t i = 0; i < binding_plan->transfer.dimension_count; ++i) {
+    const loom_xdna_dma_dimension_t* dimension =
+        &binding_plan->transfer.dimensions[i];
     const uint8_t word_index = i + 3u;
     loom_aie2p_program_encode_admitted_field(
         loom_aie2p_program_shim_dma_step_fields[i], dimension->step_size - 1u,
@@ -791,8 +792,8 @@ static void loom_aie2p_program_build_shim_dma_descriptor(
       builder->plan->bindings[binding_plan->binding_index].ordinal;
   loom_aie2p_program_append_relocation(
       builder, target_record_index, binding_ordinal,
-      (int64_t)binding_plan->binding_byte_offset,
-      binding_plan->binding_span_byte_length, &tile->dma);
+      (int64_t)binding_plan->transfer.byte_offset,
+      binding_plan->transfer.span_byte_length, &tile->dma);
 }
 
 static void loom_aie2p_program_build_shim_dma_queue(
@@ -825,7 +826,7 @@ static void loom_aie2p_program_build_shim_dma_queue(
       start_field, dma->buffer_descriptor_start);
   queue_value |= loom_xdna_register_field_encode(
       loom_aie2p_program_shim_dma_queue_repeat_field(dma->direction),
-      binding_plan->task_repeat_count - 1u);
+      binding_plan->transfer.task_repeat_count - 1u);
   if (issues_completion) {
     queue_value |= loom_xdna_register_field_encode(
         loom_aie2p_program_shim_dma_queue_token_field(dma->direction), 1);
@@ -914,8 +915,7 @@ static iree_status_t loom_aie2p_program_count_storage(
         const loom_xdna_tile_facts_t* tile =
             loom_xdna_array_tile_facts(plan->family, dma->coordinate);
         IREE_RETURN_IF_ERROR(loom_aie2p_program_add_scaled_capacity(
-            tile->dma.channel_count_per_direction,
-            2 * IREE_ARRAYSIZE(loom_aie2p_compute_dma_reset_fields),
+            tile->dma.channel_counts[0] + tile->dma.channel_counts[1], 2,
             &compute_dma_lifecycle_record_count));
       }
     }
@@ -925,11 +925,11 @@ static iree_status_t loom_aie2p_program_count_storage(
         plan->family, plan->worker_plans[i].coordinate);
     // Each reset field is emitted once to assert and once to release reset.
     IREE_RETURN_IF_ERROR(loom_aie2p_program_add_scaled_capacity(
-        tile->dma.channel_count_per_direction,
-        2 * IREE_ARRAYSIZE(loom_aie2p_compute_dma_reset_fields),
+        tile->dma.channel_counts[0] + tile->dma.channel_counts[1], 2,
         &compute_dma_lifecycle_record_count));
   }
-  iree_host_size_t array_record_capacity = 0;
+  // Clear every permit in the establishing range and grant it in control.
+  iree_host_size_t array_record_capacity = plan->source_lock_count;
   IREE_RETURN_IF_ERROR(loom_aie2p_program_add_scaled_capacity(
       plan->worker_plan_count, 4, &array_record_capacity));
   IREE_RETURN_IF_ERROR(loom_aie2p_program_add_capacity(dma_service_tile_count,
@@ -953,7 +953,7 @@ static iree_status_t loom_aie2p_program_count_storage(
       LOOM_AIE2P_COMPUTE_DMA_BUFFER_DESCRIPTOR_WORD_COUNT,
       &array_word_capacity));
 
-  iree_host_size_t control_record_capacity = 0;
+  iree_host_size_t control_record_capacity = plan->source_lock_count;
   IREE_RETURN_IF_ERROR(loom_aie2p_program_add_scaled_capacity(
       plan->binding_plan_count, 4, &control_record_capacity));
   iree_host_size_t control_word_capacity = 0;
@@ -995,6 +995,22 @@ static iree_status_t loom_aie2p_program_build_array(
     }
   }
   for (iree_host_size_t i = 0; i < builder->plan->worker_plan_count; ++i) {
+    if (builder->plan->workers[i].source_record_count) {
+      // Clear stale permits under reset. Both establishing and continuation
+      // commands grant a single invocation before queuing their shim tasks.
+      const loom_aie2p_array_worker_plan_t* worker =
+          &builder->plan->worker_plans[i];
+      const uint16_t indices[] = {worker->source_lock};
+      const loom_aie2p_register_update_t permit =
+          loom_aie2p_program_resolve_field_update(
+              builder->plan,
+              LOOM_XDNA_REGISTER_FIELD_COMPUTE_MEMORY_LOCK_VALUE_VALUE,
+              worker->coordinate, indices, 1);
+      loom_aie2p_program_append_register_write32(&builder->array,
+                                                 permit.address, 0);
+      loom_aie2p_program_append_register_write32(&builder->control,
+                                                 permit.address, permit.value);
+    }
     loom_aie2p_program_append_tile_program_load(&builder->array, (uint32_t)i);
   }
   loom_aie2p_program_append_owned_compute_dma_resets(

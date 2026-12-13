@@ -8,13 +8,25 @@
 
 #include <inttypes.h>
 
+#include "iree/hal/device.h"
+#include "iree/hal/driver/amd/gpu/context.h"
+#include "iree/hal/driver/amd/status.h"
+
 void iree_hal_amd_gpu_failure_initialize(
     const amdf_endpoint_info_t* endpoint, iree_hal_device_t* device,
     iree_hal_device_event_sink_t event_sink, uint32_t timeout_ms,
     iree_hal_amd_gpu_failure_t* failure) {
+  iree_hal_device_event_source_t source =
+      iree_hal_device_event_source_default();
+  source.device = device;
+  source.driver_id = IREE_SV("amd");
+  if (device) {
+    source.device_id = iree_hal_device_id(device);
+    source.physical_device_ordinal = 0;
+  }
   *failure = (iree_hal_amd_gpu_failure_t){.endpoint = endpoint,
                                           .event_sink = event_sink,
-                                          .device = device,
+                                          .source = source,
                                           .timeout_ms = timeout_ms};
   iree_notification_initialize(&failure->changed);
 }
@@ -46,6 +58,39 @@ bool iree_hal_amd_gpu_failure_begin(iree_hal_amd_gpu_failure_t* failure,
     iree_atomic_store(&failure->status, status, iree_memory_order_release);
   }
   return first;
+}
+
+void iree_hal_amd_gpu_failure_report(
+    const iree_hal_amd_gpu_failure_t* failure, amdf_status_t status,
+    const char* operation,
+    const iree_hal_amd_gpu_execution_failure_observation_t* observation) {
+  const amdf_endpoint_info_t* endpoint = failure->endpoint;
+  char message[4608];
+  iree_hal_device_event_source_t source = failure->source;
+  iree_const_byte_span_t implementation_payload = iree_const_byte_span_empty();
+  if (observation) {
+    source.queue_ordinal = observation->queue_ordinal;
+    implementation_payload = observation->implementation_payload;
+    const int detail_length =
+        (int)iree_min(observation->details.size, (iree_host_size_t)INT32_MAX);
+    iree_snprintf(message, sizeof(message),
+                  "GPU execution failure observed by %s; observing endpoint "
+                  "%s (id/%016" PRIx64 "%016" PRIx64 "); %.*s",
+                  operation, endpoint->name, endpoint->id.words[0],
+                  endpoint->id.words[1], detail_length,
+                  observation->details.data);
+  } else {
+    iree_snprintf(message, sizeof(message),
+                  "GPU execution failure observed by %s; observing endpoint "
+                  "%s (id/%016" PRIx64 "%016" PRIx64
+                  "); originating endpoint, queue, and dispatch are not "
+                  "identified at this terminal boundary",
+                  operation, endpoint->name, endpoint->id.words[0],
+                  endpoint->id.words[1]);
+  }
+  iree_hal_amd_report_failure_event(failure->event_sink, &source, status,
+                                    iree_make_cstring_view(message),
+                                    implementation_payload);
 }
 
 void iree_hal_amd_gpu_failure_set_phase(iree_hal_amd_gpu_failure_t* failure,
@@ -116,8 +161,7 @@ iree_time_t iree_hal_amd_gpu_failure_poll(iree_hal_amd_gpu_failure_t* failure,
   iree_hal_device_event_t event = iree_hal_device_event_default();
   event.type = IREE_HAL_DEVICE_EVENT_TYPE_DRIVER_FAILURE;
   event.severity = IREE_HAL_DEVICE_EVENT_SEVERITY_ERROR;
-  event.source.device = failure->device;
-  event.source.driver_id = IREE_SV("amd");
+  event.source = failure->source;
   event.payload = iree_make_const_byte_span(&payload, sizeof(payload));
   iree_hal_device_event_sink_publish(failure->event_sink, &event);
   return IREE_TIME_INFINITE_FUTURE;

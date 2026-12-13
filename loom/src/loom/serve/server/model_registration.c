@@ -9,8 +9,10 @@
 #include "loom/runtime/storage/memory.h"
 #include "loom/runtime/wake.h"
 #include "loom/serve/service/finite/http.h"
+#include "loom/serve/service/image/http.h"
 #include "loom/serve/service/image/model.h"
 #include "loom/serve/service/image/service.h"
+#include "loom/serve/service/recognition/http.h"
 #include "loom/serve/service/recognition/model.h"
 #include "loom/serve/service/recognition/service.h"
 #include "loom/serve/service/speech/model.h"
@@ -191,7 +193,7 @@ static iree_status_t loom_serve_image_registration_prepare(
         &registration->service);
   }
   if (iree_status_is_ok(status)) {
-    *out_service = loom_serve_image_service_interface(registration->service);
+    *out_service = loom_serve_image_http_interface(registration->service);
   }
   return status;
 }
@@ -579,7 +581,9 @@ static iree_status_t loom_serve_recognition_registration_prepare(
   }
   if (iree_status_is_ok(status)) {
     *out_service =
-        loom_serve_recognition_service_interface(registration->service);
+        registration->configuration->kind == LOOM_SERVICE_KIND_RECOGNITION
+            ? loom_serve_recognition_http_interface(registration->service)
+            : loom_serve_recognition_service_interface(registration->service);
   }
   return status;
 }
@@ -762,6 +766,7 @@ static iree_status_t loom_serve_text_registration_prepare(
         .session_cache_capacity = cache.session_capacity,
         .prefix_cache_capacity = cache.prefix_capacity,
         .admission_overtakes = text->admission_overtakes,
+        .scheduling_quantum = configuration->scheduling_quantum,
         .heartbeat_interval = registration->options->heartbeat_interval,
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
@@ -913,6 +918,17 @@ static iree_status_t loom_serve_text_registration_create(
   loom_runtime_memory_pool_t* memory_pool = loom_runtime_pool_memory(pool);
   const uint64_t cache_limit_bytes =
       memory_pool ? loom_runtime_memory_pool_limit(memory_pool) : 0;
+  const loom_runtime_memory_geometry_t state_geometry =
+      memory_pool ? loom_runtime_pool_state_geometry(pool)
+                  : (loom_runtime_memory_geometry_t){0};
+  const uint64_t cache_reservation_limit_bytes =
+      state_geometry.mapping_size
+          ? state_geometry.maximum_reservation_size -
+                state_geometry.maximum_reservation_size %
+                    state_geometry.mapping_size
+          : 0;
+  const uint64_t cache_default_limit_bytes =
+      iree_min(cache_limit_bytes, cache_reservation_limit_bytes);
   loom_serve_text_registration_t* registration = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(
       host_allocator, sizeof(*registration), (void**)&registration));
@@ -932,6 +948,7 @@ static iree_status_t loom_serve_text_registration_create(
       .context_capacity = text->context_capacity,
       .pool_capacity = memory_pool ? 0 : text->context_capacity,
       .cache_limit_bytes = cache_limit_bytes,
+      .cache_reservation_limit_bytes = cache_reservation_limit_bytes,
       .span_capacity = text->max_sessions ? iree_min(text->max_sessions,
                                                      text->prefill_capacity)
                                           : text->prefill_capacity,
@@ -942,13 +959,10 @@ static iree_status_t loom_serve_text_registration_create(
       .tokenizer_path = text->tokenizer,
       .row_count = text->rows,
       .checkpoint_capacity = text->checkpoint_capacity,
-      .cache = {.target_bytes =
-                    text->cache_target_bytes == IREE_HOST_SIZE_MAX
-                        ? loom_serve_text_cache_default_target(
-                              memory_pool
-                                  ? loom_runtime_memory_pool_limit(memory_pool)
-                                  : 0)
-                        : text->cache_target_bytes,
+      .cache = {.target_bytes = text->cache_target_bytes == IREE_HOST_SIZE_MAX
+                                    ? loom_serve_text_cache_default_target(
+                                          cache_default_limit_bytes)
+                                    : text->cache_target_bytes,
                 .session_capacity = text->session_cache_capacity,
                 .prefix_capacity = text->prefix_cache_capacity},
       .options = configuration->options};

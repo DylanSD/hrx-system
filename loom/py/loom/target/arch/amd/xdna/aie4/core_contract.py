@@ -1,0 +1,525 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""AIE4 core operations and exact-width indexed SRAM transfers."""
+
+from dataclasses import replace
+from enum import Enum, auto
+
+from loom.dialect.index import ALL_INDEX_OPS
+from loom.dialect.index import defs as index
+from loom.dialect.scalar import ALL_SCALAR_OPS, bitwise, comparison
+from loom.dialect.scalar import arithmetic as scalar
+from loom.dialect.scalar import math as scalar_math
+from loom.dialect.scf import ALL_SCF_OPS
+from loom.dialect.vector import ALL_VECTOR_OPS
+from loom.dialect.vector import defs as vector
+from loom.dialect.view import ALL_VIEW_OPS
+from loom.dialect.view import defs as view
+from loom.target.arch.amd.xdna.aie import arithmetic
+from loom.target.arch.amd.xdna.aie.arithmetic import constant, register_op
+from loom.target.arch.amd.xdna.aie.floating_dot import dot_terms
+from loom.target.arch.amd.xdna.aie.memory import (
+    access_guards,
+    indexed_memory,
+    indexed_transfer,
+    matrix_fragment_guards,
+    static_index,
+    transfer_bytes,
+)
+from loom.target.arch.amd.xdna.aie.word_casts import WordCasts, WordToFloat
+from loom.target.arch.amd.xdna.aie.word_division import WordDivider
+from loom.target.arch.amd.xdna.aie4.core_descriptors import (
+    AIE4_ADDRESS_INDEX_BITS,
+    AIE4_CORE_DESCRIPTOR_SET,
+    AIE4_VECTOR_TRANSFER_BYTES,
+    vector_transfer_view,
+)
+from loom.target.arch.amd.xdna.aie4.core_lanes import (
+    HALFWORD_UNZIP,
+    lane_rules,
+    packed_halves,
+)
+from loom.target.arch.amd.xdna.aie4.core_logic import logic_rules
+from loom.target.arch.amd.xdna.aie4.core_panels import panel_rules
+from loom.target.contracts import (
+    ContractFragment,
+    DescriptorEmitForm,
+    DescriptorMatrixRule,
+    DescriptorResultType,
+    DescriptorRule,
+    EmitDescriptorOp,
+    EmitRegisterCopy,
+    Guard,
+    Scalar,
+    SourceMemoryAddressLayout,
+    SourceMemoryByteOffsetMaterializer,
+    SourceMemoryOperation,
+    UnsupportedRule,
+    ValueAliasRule,
+    ValueRef,
+    Vector,
+    descriptor_by_key,
+)
+
+
+def _descriptor(name: str):
+    return descriptor_by_key(AIE4_CORE_DESCRIPTOR_SET, f"amd.xdna.aie4.core.{name}")
+
+
+_INDEX, _OFFSET = Scalar("index"), Scalar("offset")
+
+
+def _word_rules():
+    yield from arithmetic.address_constants(
+        _descriptor("mov.r"), _descriptor("mov.r.long")
+    )
+    yield from arithmetic.word_arithmetic(
+        move=_descriptor("mov.r"),
+        add=_descriptor("add.r"),
+        subtract=_descriptor("sub.r"),
+        multiply=_descriptor("mul.r"),
+        accumulate=_descriptor("mac.r"),
+        bit_and=_descriptor("and.r"),
+        bit_or=_descriptor("or.r"),
+        bit_xor=_descriptor("xor.r"),
+    )
+    yield from arithmetic.word_comparisons(
+        index.index_cmp, (_INDEX, _OFFSET), lambda mode: _descriptor(f"cmp.{mode}")
+    )
+    divider = WordDivider(
+        arithmetic_shift=_descriptor("ashl.r"),
+        bit_xor=_descriptor("xor.r"),
+        subtract=_descriptor("sub.r"),
+        initialize=_descriptor("mov.dividend"),
+        step=_descriptor("divs"),
+        quotient=_descriptor("mov.quotient"),
+        constant=_descriptor("mov.r"),
+    )
+    yield divider.rule(index.index_div, _INDEX, quotient="result")
+    yield divider.rule(index.index_rem, _INDEX, remainder="result")
+    yield from divider.scalar_rules()
+    for element, left, signed_right, unsigned_right, clz, ctz, popcount in (
+        (
+            _INDEX,
+            index.index_shli,
+            index.index_shrsi,
+            index.index_shrui,
+            index.index_ctlzi,
+            index.index_cttzi,
+            index.index_ctpopi,
+        ),
+        (
+            Scalar("i32"),
+            bitwise.scalar_shli,
+            bitwise.scalar_shrsi,
+            bitwise.scalar_shrui,
+            bitwise.scalar_ctlzi,
+            bitwise.scalar_cttzi,
+            bitwise.scalar_ctpopi,
+        ),
+    ):
+        yield arithmetic.binary(left, element, _descriptor("lshl.r"))
+        for op, form in ((signed_right, "ashl.r"), (unsigned_right, "lshl.r")):
+            yield from arithmetic.right_shift_rules(
+                op,
+                element,
+                _descriptor(form),
+                move=_descriptor("mov.r"),
+                subtract=_descriptor("sub.r"),
+            )
+        yield arithmetic.trailing_zeros(
+            ctz,
+            element,
+            _descriptor("mov.r"),
+            _descriptor("add.r.imm"),
+            _descriptor("xor.r"),
+            _descriptor("and.r"),
+            _descriptor("popcount.r"),
+        )
+        for op, form in ((clz, "clz.r"), (popcount, "popcount.r")):
+            descriptor = _descriptor(form)
+            yield DescriptorRule(
+                source_op=op,
+                descriptor=descriptor,
+                guards=(
+                    Guard.value_type("input", element),
+                    Guard.value_type("result", element),
+                ),
+                emit=(
+                    register_op(
+                        descriptor, ValueRef.result("result"), ValueRef.operand("input")
+                    ),
+                ),
+            )
+    for op, element, form in (
+        (index.index_min, _INDEX, "min.r"),
+        (index.index_max, _INDEX, "max.r"),
+        (scalar.scalar_minsi, Scalar("i32"), "min.r"),
+        (scalar.scalar_maxsi, Scalar("i32"), "max.r"),
+        (scalar.scalar_minui, Scalar("i32"), "minu.r"),
+        (scalar.scalar_maxui, Scalar("i32"), "maxu.r"),
+    ):
+        yield arithmetic.binary(op, element, _descriptor(form))
+    yield from _WORD_CASTS.address_rules()
+
+
+_WORD_CASTS = WordCasts(
+    move=_descriptor("mov.r"),
+    bit_and=_descriptor("and.r"),
+    signed_byte=_descriptor("extend.s8"),
+    signed_halfword=_descriptor("extend.s16"),
+    unsigned_byte=_descriptor("extend.u8"),
+    unsigned_halfword=_descriptor("extend.u16"),
+)
+
+# Low retains the affine byte offset and carries constant increments
+# around loops. Only its final projection needs an address register.
+_OFFSET_ARITHMETIC = SourceMemoryByteOffsetMaterializer(
+    constant=_descriptor("mov.r.long"),
+    add=_descriptor("add.r"),
+    multiply=_descriptor("mul.r"),
+    shift_left=_descriptor("lshl.r"),
+    increment=_descriptor("add.r.imm"),
+    multiply_add=_descriptor("mac.r"),
+    constant_immediate="i",
+    increment_immediate="imm",
+)
+
+
+class _Address(Enum):
+    IMMEDIATE = auto()
+    STATIC = auto()
+    DYNAMIC = auto()
+
+
+def _dynamic_index(memory, byte_offset, result):
+    displacement = ValueRef.source_memory_byte_offset()
+    if byte_offset:
+        # A split accumulator uses the same displacement for both halves.
+        part = ValueRef.temporary("part_offset")
+        setup = (constant(_descriptor("mov.r"), part, byte_offset),)
+        descriptor = _descriptor("add.dj")
+        operands = {"s0": displacement, "s1": part}
+    else:
+        setup = ()
+        descriptor = _descriptor("mov.dj.r")
+        operands = {"src": displacement}
+    move = EmitDescriptorOp(
+        descriptor=descriptor,
+        operands=operands,
+        results={"dst": result},
+        result_types={"dst": DescriptorResultType()},
+        source_memory=memory,
+        source_memory_byte_offset_materializer=_OFFSET_ARITHMETIC,
+        form=DescriptorEmitForm.OP,
+    )
+    return (*setup, move), result
+
+
+def _transfer(
+    operation: SourceMemoryOperation,
+    elements: tuple[str, ...],
+    element_bytes: int,
+    lanes: int,
+    *,
+    fragment: bool = False,
+    scalar: bool = False,
+    address: _Address,
+) -> DescriptorRule:
+    load = operation is SourceMemoryOperation.LOAD
+    width = lanes * element_bytes
+    split_store = not load and width == 256
+    if scalar:
+        name = f"{operation.name.lower()}.r.{8 * width}"
+    elif width == 256:
+        name = "load.cm" if load else "store.dm.low"
+    else:
+        carrier = vector_transfer_view(8 * width, pair=width > 64 or "f32" in elements)
+        name = f"{operation.name.lower()}.{carrier}"
+    immediate = _descriptor(name)
+    part_bytes = transfer_bytes(immediate)
+    parts = width // part_bytes
+    last_offset = (parts - 1) * part_bytes
+    memory = indexed_memory(
+        operation,
+        immediate,
+        address_layout=SourceMemoryAddressLayout.COMPACT_ROW_MAJOR
+        if fragment
+        else SourceMemoryAddressLayout.ANY,
+        element_byte_count=element_bytes,
+        vector_lane_count=1 if fragment else lanes,
+        last_byte_offset=last_offset,
+    )
+    register_offset = address is not _Address.IMMEDIATE
+    suffix = ".dj" if register_offset else ""
+    descriptor = _descriptor(name + suffix) if register_offset else immediate
+    modifiers = ()
+    if address is _Address.STATIC:
+        # Each part needs an exact signed displacement from the same root.
+        limit = 1 << (AIE4_ADDRESS_INDEX_BITS - 1)
+        memory = replace(
+            memory,
+            static_byte_offset_minimum=-limit,
+            static_byte_offset_maximum=limit - 1 - last_offset,
+        )
+        move = _descriptor("mov.dj")
+        modifiers = tuple(
+            static_index(move, memory, i * part_bytes, ValueRef.temporary(f"index_{i}"))
+            for i in range(parts)
+        )
+    elif address is _Address.DYNAMIC:
+        memory = replace(
+            memory,
+            static_byte_offset_minimum=-(1 << 31),
+            static_byte_offset_maximum=(1 << 31) - 1 - last_offset,
+            dynamic_term_count=None,
+            dynamic_term_count_minimum=1,
+            allow_dynamic_stride_values=True,
+            reuse_view_base=True,
+            byte_offset_bit_count=AIE4_ADDRESS_INDEX_BITS,
+        )
+        modifiers = tuple(
+            _dynamic_index(memory, i * part_bytes, ValueRef.temporary(f"index_{i}"))
+            for i in range(parts)
+        )
+    guards = access_guards(
+        memory, Scalar(elements) if scalar else Vector(elements, lanes=lanes)
+    )
+    source_op = vector.vector_load if load else vector.vector_store
+    if scalar:
+        source_op = view.view_load if load else view.view_store
+    elif fragment:
+        source_op = (
+            vector.vector_fragment_load if load else vector.vector_fragment_store
+        )
+        guards += matrix_fragment_guards(elements[0])
+    store_views = (
+        (descriptor, _descriptor("store.dm.high" + suffix)) if split_store else ()
+    )
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=descriptor,
+        guards=guards,
+        emit=indexed_transfer(
+            descriptor, memory, parts, store_views=store_views, modifiers=modifiers
+        ),
+    )
+
+
+AIE4_CORE_CONTRACT_DIALECT_OPS = {
+    "index": ALL_INDEX_OPS,
+    "scalar": ALL_SCALAR_OPS,
+    "scf": ALL_SCF_OPS,
+    "vector": ALL_VECTOR_OPS,
+    "view": ALL_VIEW_OPS,
+}
+
+# The transfer moves bits. F32 lanes share the Y view consumed and produced
+# by native floating arithmetic even when only its low lanes are live.
+_PAYLOADS = (
+    (1, ("i8", "f8E4M3", "f8E5M2")),
+    (2, ("i16", "bf16", "f16")),
+    (4, ("i32",)),
+    (4, ("f32",)),
+    (8, ("i64", "f64")),
+)
+_WORD_ELEMENTS = tuple(
+    element for size, elements in _PAYLOADS if size <= 4 for element in elements
+)
+
+
+def _transfers(operation: SourceMemoryOperation, address: _Address):
+    for size, elements in _PAYLOADS:
+        if size <= 4:
+            yield _transfer(operation, elements, size, 1, scalar=True, address=address)
+        for width in AIE4_VECTOR_TRANSFER_BYTES:
+            yield _transfer(
+                operation,
+                elements,
+                size,
+                width // size,
+                address=address,
+            )
+    # Dense byte panels fit in X. The 64-word integer accumulator occupies
+    # two CM units. Fragment transfers additionally require the compact layout.
+    yield _transfer(operation, ("i32",), 4, 64, address=address)
+    for element, size in (("i8", 1), ("i32", 4)):
+        yield _transfer(
+            operation,
+            (element,),
+            size,
+            64,
+            fragment=True,
+            address=address,
+        )
+
+
+def _floating_arithmetic():
+    # VADD/VSUB use the plain floating operation. VMUL/VMAC select two
+    # signed F32 sources, a floating accumulator and the 32x32 data path.
+    multiply = (3 << 8) | (3 << 3) | (1 << 1)
+    for name, single, packet, fields, mode in (
+        ("add", scalar.scalar_addf, vector.vector_addf, ("lhs", "rhs"), 0),
+        ("sub", scalar.scalar_subf, vector.vector_subf, ("lhs", "rhs"), 0),
+        ("mul", scalar.scalar_mulf, vector.vector_mulf, ("lhs", "rhs"), multiply),
+        ("mac", scalar_math.scalar_fmaf, vector.vector_fmaf, ("c", "a", "b"), multiply),
+    ):
+        # Both datapaths treat subnormal inputs and results as signed zero.
+        permission = Guard.instance_flags_has_all("fastmath", "afn")
+        args = tuple(ValueRef.operand(field) for field in fields)
+        # Scalar floating ports can only address R0..R7. Keep that
+        # restriction local to the instruction and coalesce copies.
+        op = _descriptor(f"{name}.f")
+        result = ValueRef.temporary("restricted")
+        yield DescriptorRule(
+            source_op=single,
+            descriptor=op,
+            guards=(Guard.value_type("result", Scalar("f32")), permission),
+            emit=(
+                register_op(
+                    op,
+                    result,
+                    *args,
+                    copy_operands=tuple(o.field_name for o in op.operands[1:]),
+                ),
+                EmitRegisterCopy(result, ValueRef.result("result")),
+            ),
+        )
+        op = _descriptor(f"v{name}.f32")
+        control = ValueRef.temporary("control")
+        yield DescriptorRule(
+            source_op=packet,
+            descriptor=op,
+            guards=(
+                Guard.value_type(
+                    "result",
+                    Vector(
+                        "f32", minimum_static_elements=1, maximum_static_elements=32
+                    ),
+                ),
+                permission,
+            ),
+            emit=(
+                constant(_descriptor("mov.rv8"), control, mode),
+                register_op(op, ValueRef.result("result"), *args, control),
+            ),
+        )
+
+
+def _dot2f(element: str, *, wide: bool, zero: bool) -> DescriptorRule:
+    # T16_32x2_lo/hi gather the even and odd halfwords of two X registers.
+    # A single X supplies both ports when only the low 16 sums are live.
+    slices = []
+
+    move = _descriptor("mov.rv8")
+    accumulate = _descriptor("vmac.f")
+    control = ValueRef.temporary("accumulate_control")
+    # Signed X and Y, floating accumulator, 16x16 products. Bits 5 and 6
+    # independently select BF16 over FP16 for the two factors.
+    formats = (3 << 5) if element == "bf16" else 0
+    mode = (3 << 8) | formats | (1 << 3) | (1 << 1)
+    even, odd = dot_terms(
+        move,
+        _descriptor("vshuffle.x"),
+        HALFWORD_UNZIP,
+        (_descriptor("vmul.f") if zero else accumulate, accumulate),
+        control,
+        None if zero else ValueRef.operand("acc"),
+        ValueRef.result("result"),
+        lhs=packed_halves("lhs", wide, slices),
+        rhs=packed_halves("rhs", wide, slices),
+    )
+    inputs = Vector(
+        element,
+        minimum_static_elements=34 if wide else 2,
+        maximum_static_elements=64 if wide else 32,
+    )
+    return DescriptorRule(
+        source_op=vector.vector_dot2f,
+        descriptor=accumulate,
+        guards=(Guard.value_type("lhs", inputs),)
+        + ((Guard.value_float_equals("acc", 0.0),) if zero else ()),
+        emit=(
+            *slices,
+            even.selector,
+            *even.gathers,
+            odd.selector,
+            *odd.gathers,
+            constant(move, control, mode),
+            even.product,
+            odd.product,
+        ),
+    )
+
+
+AIE4_CORE_CONTRACT_FRAGMENT = ContractFragment(
+    name="amd.xdna.aie4.core",
+    descriptor_set=AIE4_CORE_DESCRIPTOR_SET,
+    public_header="loom/target/arch/amd/xdna/aie4/core_contract.h",
+    cases=(
+        # Scalarized lanes use the same math recipe as an authored scalar.
+        UnsupportedRule(source_op=scalar.scalar_remf),
+        *_word_rules(),
+        *arithmetic.word_constants(_descriptor("mov.r"), _descriptor("mov.r.long")),
+        arithmetic.word_select(
+            _descriptor("sel.nez"),
+            Scalar(("i1", "index", "offset", *_WORD_ELEMENTS)),
+        ),
+        *_WORD_CASTS.scalar_rules(),
+        *WordToFloat(
+            words=_WORD_CASTS,
+            arithmetic_shift=_descriptor("ashl.r"),
+            logical_shift=_descriptor("lshl.r"),
+            bit_or=_descriptor("or.r"),
+            constant_scale=_descriptor("mov.s2"),
+            move_scale=_descriptor("mov.s2.r"),
+            convert=_descriptor("fx2flt"),
+        ).rules(),
+        *arithmetic.word_comparisons(
+            comparison.scalar_cmpi,
+            (Scalar("i32"),),
+            lambda mode: _descriptor(f"cmp.{mode}"),
+        ),
+        *_floating_arithmetic(),
+        *logic_rules(_descriptor),
+        *lane_rules(_descriptor, _PAYLOADS),
+        *panel_rules(_descriptor, _OFFSET_ARITHMETIC),
+        ValueAliasRule(
+            source_op=vector.vector_fragment,
+            source=ValueRef.operand("data"),
+            result=ValueRef.result("result"),
+            # Ordinary register fragments only relabel payload bits. Panel
+            # rules own bank interpretations, including four-bit sign planes.
+            guards=(
+                Guard.value_type(
+                    "data",
+                    Vector(
+                        tuple(
+                            element for _, elements in _PAYLOADS for element in elements
+                        ),
+                        minimum_static_elements=1,
+                        maximum_static_elements=128,
+                    ),
+                ),
+            ),
+        ),
+        DescriptorMatrixRule(source_op=vector.vector_mma, source="vector_mma"),
+        *(
+            _dot2f(element, wide=wide, zero=zero)
+            for element in ("bf16", "f16")
+            for wide in (False, True)
+            for zero in (True, False)
+        ),
+        *(
+            rule
+            # Prefer immediates whenever all parts of a transfer fit.
+            for address in _Address
+            for operation in (SourceMemoryOperation.LOAD, SourceMemoryOperation.STORE)
+            for rule in _transfers(operation, address)
+        ),
+    ),
+)

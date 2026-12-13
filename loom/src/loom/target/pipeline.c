@@ -442,6 +442,11 @@ loom_target_pipeline_build_source_preparation_before_legalize(
   (void)user_data;
   IREE_RETURN_IF_ERROR(
       loom_target_pipeline_build_run(builder, IREE_SV("legalize-math")));
+  // Several recipes can widen the same operand. Share those expressions
+  // before target legalization expands each conversion into instructions.
+  loom_op_t* math_changed = NULL;
+  IREE_RETURN_IF_ERROR(loom_pass_ir_build_if_changed(
+      builder, loom_target_pipeline_build_cse_body, NULL, &math_changed));
   // Materialize selected and carried view origins before native memory
   // legalization queries their address expressions.
   return loom_target_pipeline_build_run(builder,
@@ -817,6 +822,8 @@ static iree_status_t loom_target_pipeline_build_expanded_source_body(
       builder, loom_target_pipeline_build_cleanup_expanded_target_functions,
       NULL));
   IREE_RETURN_IF_ERROR(loom_target_pipeline_build_run(
+      builder, IREE_SV("materialize-math-functions")));
+  IREE_RETURN_IF_ERROR(loom_target_pipeline_build_run(
       builder, IREE_SV("materialize-buffer-constants")));
   return loom_target_pipeline_build_run(builder,
                                         IREE_SV("materialize-locations"));
@@ -912,6 +919,10 @@ static iree_status_t loom_target_pipeline_build_finalize_refined_callgraph(
       loom_target_pipeline_build_run(builder, IREE_SV("symbol-dce")));
   IREE_RETURN_IF_ERROR(loom_target_pipeline_build_run(
       builder, IREE_SV("specialize-target-callgraph")));
+  // Refinement can leave one call to a formerly shared body. Reprice those
+  // calls while the source representation and caller facts remain available.
+  IREE_RETURN_IF_ERROR(
+      loom_target_pipeline_build_inline_callables(builder, IREE_SV("prepare")));
   // Exact boundary facts become body constants. Remove newly unreachable
   // branches and their edge assumptions before target legalization checks
   // those assumptions against the refined facts.

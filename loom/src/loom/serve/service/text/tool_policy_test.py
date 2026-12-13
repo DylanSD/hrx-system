@@ -19,10 +19,21 @@ CONTROL = Path(sys.argv.pop(1)).resolve()
 
 class ToolPolicyTest(unittest.TestCase):
     def execute(
-        self, calls, stream=True, messages=None, tools=None, checker_args=(), **options
+        self,
+        calls,
+        stream=True,
+        messages=None,
+        tools=None,
+        checker_args=(),
+        control_source=None,
+        **options,
     ):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
+            control = CONTROL
+            if control_source is not None:
+                control = directory / "control.loom"
+                control.write_text(control_source, encoding="utf-8")
             tokenizer = directory / "tokenizer.json"
             tokenizer.write_text(
                 json.dumps(
@@ -76,7 +87,7 @@ class ToolPolicyTest(unittest.TestCase):
             return subprocess.run(
                 [
                     str(CHECKER),
-                    f"--control={CONTROL}",
+                    f"--control={control}",
                     f"--tokenizer={tokenizer}",
                     f"--request={request}",
                     f"--response={response}",
@@ -88,6 +99,69 @@ class ToolPolicyTest(unittest.TestCase):
                 encoding="utf-8",
                 check=False,
             )
+
+    def test_render_context_contract(self):
+        source = CONTROL.read_text().replace(
+            "func.def public @chat_end(", "func.def @fixture_end("
+        )
+        cases = [
+            ("", "", "'chat_end' argument count mismatch"),
+            (
+                ", %context: buffer",
+                """
+  %origin = index.constant 0 : offset
+  %byte = scalar.constant 65 : i32
+  buffer.store.i8 %byte, %context[%origin]
+""",
+                "PERMISSION_DENIED",
+            ),
+        ]
+        for context, body, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                control_source = (
+                    source
+                    + f"""
+func.def public @chat_end(%state: i64{context}) -> (buffer, i64) {{
+  {body}
+  %empty = buffer.constant utf8("") : buffer
+  func.return %empty, %state : buffer, i64
+}}
+"""
+                )
+                result = self.execute("[]", control_source=control_source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_render_context_distinguishes_empty_from_null(self):
+        source = CONTROL.read_text().replace(
+            "func.def public @chat_begin(", "func.def @fixture_begin("
+        )
+        cases = [
+            ('%context = buffer.constant utf8("") : buffer', None),
+            (
+                "%context = buffer.null : buffer",
+                "source returned a null chat render context",
+            ),
+        ]
+        for context, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                control_source = (
+                    source
+                    + f"""
+func.def public @chat_begin(%request: buffer, %tools: buffer) -> (buffer, i64, buffer) {{
+  %empty = buffer.constant utf8("") : buffer
+  %state = scalar.constant 0 : i64
+  {context}
+  func.return %empty, %state, %context : buffer, i64, buffer
+}}
+"""
+                )
+                result = self.execute("[]", control_source=control_source)
+                if diagnostic:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_count_includes_source_selected_beginning_of_sequence(self):
         result = self.execute("[]")
@@ -154,6 +228,55 @@ class ToolPolicyTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("INVALID_ARGUMENT", result.stderr)
+                self.assertIn("tool call record 1 failed", result.stderr)
+
+    def test_invalid_returned_record_set_identifies_source_root(self):
+        result = self.execute("[not-json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(
+            "source parse_tools returned invalid tool-call records", result.stderr
+        )
+
+    def test_source_renderer_failure_identifies_later_call(self):
+        control = CONTROL.read_text(encoding="utf-8")
+        declaration = (
+            'func.decl import("input") @encode(%text: buffer, %flags: i32, '
+            "%capacity: i64) -> (buffer, i64)\n"
+        )
+        self.assertIn(declaration, control)
+        control = control.replace(
+            declaration,
+            declaration + '\nfunc.decl import("input") @require(%condition: i32, '
+            "%diagnostic: buffer)\n",
+            1,
+        )
+        signature = (
+            "func.def public @render_tool(%name: buffer, %arguments: buffer, "
+            "%ordinal: i64) -> (buffer, i64) {\n"
+        )
+        self.assertIn(signature, control)
+        control = control.replace(
+            signature,
+            signature
+            + "  %c1_i64 = scalar.constant 1 : i64\n"
+            + "  %valid = scalar.cmpi ne, %ordinal, %c1_i64 : i64\n"
+            + "  %condition = scalar.extui %valid : i1 to i32\n"
+            + '  %diagnostic = buffer.constant utf8("generated-private-canary") '
+            ": buffer\n"
+            + "  func.call @require(%condition, %diagnostic) : (i32, buffer)\n",
+            1,
+        )
+        result = self.execute(
+            json.dumps([self.call(), self.call("list", "{}")]),
+            control_source=control,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(
+            "source render_tool failed for tool call 1: generated-private-canary",
+            result.stderr,
+        )
 
     def test_argument_strings_are_opaque_to_the_protocol(self):
         calls = [

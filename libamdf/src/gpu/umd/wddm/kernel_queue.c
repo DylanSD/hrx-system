@@ -37,6 +37,8 @@ struct amdf_gpu_umd_kernel_queue_t {
   D3DKMT_HANDLE context;
   // Native hardware queue borrowed for ordering mapping completion.
   D3DKMT_HANDLE hardware_queue;
+  // Immutable WDDM scheduling facts copied before queue publication.
+  amdf_gpu_wddm_kernel_queue_info_t wddm_info;
   // First failure after native acceptance, independent of retirement.
   amdf_atomic_uint64_t failure;
   // Serializes use of the reusable asynchronous wait event.
@@ -102,6 +104,7 @@ amdf_status_t amdf_gpu_umd_kernel_queue_create(
     queue->progress_fence_pointer = queue_info.progress_fence_pointer;
     queue->progress_fence_device_address =
         queue_info.progress_fence_device_address;
+    queue->wddm_info = queue_info.wddm;
     *out_queue = queue;
   } else {
     if (queue->wait_event != NULL && !CloseHandle(queue->wait_event)) {
@@ -110,6 +113,13 @@ amdf_status_t amdf_gpu_umd_kernel_queue_create(
     amdf_free(device->host_allocator, queue);
   }
   return status;
+}
+
+amdf_status_t amdf_gpu_umd_kernel_queue_query_wddm_info(
+    const amdf_gpu_umd_kernel_queue_t* queue,
+    amdf_gpu_wddm_kernel_queue_info_t* out_info) {
+  *out_info = queue->wddm_info;
+  return AMDF_STATUS_OK;
 }
 
 amdf_status_t amdf_gpu_umd_kernel_queue_submit(
@@ -216,7 +226,8 @@ const volatile uint64_t* amdf_gpu_umd_kernel_queue_progress_address(
 uint64_t amdf_gpu_umd_kernel_queue_query_progress(
     const amdf_gpu_umd_kernel_queue_t* queue) {
   return amdf_kmt_device_status_query_fence_progress(
-      &queue->device->status, queue->progress_fence_pointer);
+      &queue->device->status, queue->device->kmt, queue->device->device,
+      queue->progress_fence_pointer);
 }
 
 amdf_native_event_types_t amdf_gpu_umd_kernel_queue_query_notification_types(

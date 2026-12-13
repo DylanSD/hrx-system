@@ -15,11 +15,11 @@ extern "C" {
 //===----------------------------------------------------------------------===//
 
 typedef struct hrx_queue_s* hrx_queue_t;
-typedef struct hrx_allocator_s* hrx_allocator_t;
 typedef struct hrx_semaphore_s* hrx_semaphore_t;
 typedef struct hrx_stream_s* hrx_stream_t;
 typedef struct hrx_fence_s* hrx_fence_t;
 typedef struct hrx_buffer_view_s* hrx_buffer_view_t;
+typedef const struct hrx_executable_target_s* hrx_executable_target_t;
 typedef struct hrx_executable_s* hrx_executable_t;
 typedef struct hrx_event_s* hrx_event_t;
 typedef struct hrx_graph_s* hrx_graph_t;
@@ -27,17 +27,27 @@ typedef struct hrx_graph_exec_s* hrx_graph_exec_t;
 typedef struct hrx_graph_node_s* hrx_graph_node_t;
 
 //===----------------------------------------------------------------------===//
-// Enums and flags
-//
-// All values match their IREE counterparts. Verified by static_assert
-// in the implementation. Bitfield types use typedef + #define.
+// Dispatch flags
 //===----------------------------------------------------------------------===//
 
-// Dispatch flags (hrx-specific, no IREE equivalent).
+// Argument layout and execution options for queue, stream, and graph kernels.
 typedef enum hrx_dispatch_flags_t {
+  // Pack by-value arguments densely in |constants| and pass buffer references
+  // in |bindings|. Match the export's |constant_byte_length| and
+  // |binding_count| exactly.
   HRX_DISPATCH_FLAG_NONE = 0,
+  // On supporting targets, pack all explicit arguments, including device
+  // addresses, at their native offsets in |constants|. Pass zero bindings.
+  // Keep the addressed allocations live through completion of every launch,
+  // including graph replays. See hrx_queue_dispatch() for AMD GPU layout rules.
   HRX_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS = 1 << 0,
+  // Allow a cheap dispatch to run on the submitting thread. This hint works
+  // with either argument layout and does not guarantee completion on return.
   HRX_DISPATCH_FLAG_ALLOW_INLINE_EXECUTION = 1 << 1,
+  // Require cooperative grid synchronization. The exact queue executing the
+  // dispatch must advertise HRX_QUEUE_FEATURE_COOPERATIVE_DISPATCH. Graphs
+  // retain this requirement through instantiation, updates, and launch.
+  HRX_DISPATCH_FLAG_COOPERATIVE = 1 << 2,
 } hrx_dispatch_flags_t;
 
 //===----------------------------------------------------------------------===//
@@ -45,25 +55,20 @@ typedef enum hrx_dispatch_flags_t {
 //===----------------------------------------------------------------------===//
 
 typedef struct hrx_timeline_point_t {
+  // Caller-owned timeline semaphore.
   hrx_semaphore_t semaphore;
+  // Exact value published on the timeline.
   uint64_t value;
 } hrx_timeline_point_t;
 
 typedef struct hrx_semaphore_list_t {
+  // Borrowed array of |count| semaphore handles.
   hrx_semaphore_t* semaphores;
+  // Borrowed array of |count| correlated timeline values.
   uint64_t* values;
+  // Number of correlated semaphore/value entries.
   size_t count;
 } hrx_semaphore_list_t;
-
-// Buffer parameters for allocator operations.
-typedef struct hrx_buffer_params_t {
-  // Required memory properties used to select the allocation source.
-  hrx_memory_type_t type;
-  // Declared read/write access; does not restrict the source pool's access.
-  hrx_memory_access_t access;
-  // Operations for which the allocation source must prepare the buffer.
-  hrx_buffer_usage_t usage;
-} hrx_buffer_params_t;
 
 typedef struct hrx_transfer_strides_t {
   // Byte displacement between consecutive rows.
@@ -108,18 +113,138 @@ typedef struct hrx_fill_region_t {
   hrx_transfer_strides_t target_strides;
 } hrx_fill_region_t;
 
-// Export metadata for direct executable dispatch. |name| is owned by the
-// executable and remains valid until hrx_executable_release() drops the last
-// reference. |constant_byte_length| is the byte length of the constants buffer
-// expected by hrx_queue_dispatch()/hrx_stream_dispatch().
+// Optional behavior selected while loading a native executable.
+typedef uint32_t hrx_executable_load_flags_t;
+#define HRX_EXECUTABLE_LOAD_FLAG_NONE 0u
+#define HRX_EXECUTABLE_LOAD_FLAG_ALLOW_OPTIMIZATION (1u << 0)
+#define HRX_EXECUTABLE_LOAD_FLAG_ENABLE_DEBUGGING (1u << 1)
+#define HRX_EXECUTABLE_LOAD_FLAG_DISABLE_VERIFICATION (1u << 2)
+
+// One queue-compatible native executable target advertised by a device.
+typedef uint32_t hrx_executable_target_kind_t;
+#define HRX_EXECUTABLE_TARGET_KIND_EXACT 0u
+#define HRX_EXECUTABLE_TARGET_KIND_GENERIC 1u
+#define HRX_EXECUTABLE_TARGET_KIND_VIRTUAL 2u
+#define HRX_EXECUTABLE_TARGET_KIND_SIMULATOR 3u
+#define HRX_EXECUTABLE_TARGET_KIND_COMPOSITE 4u
+
+// Target kinds accepted by hrx_queue_select_executable_target().
+typedef uint32_t hrx_executable_target_kind_flags_t;
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_NONE 0u
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_EXACT \
+  (1u << HRX_EXECUTABLE_TARGET_KIND_EXACT)
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_GENERIC \
+  (1u << HRX_EXECUTABLE_TARGET_KIND_GENERIC)
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_VIRTUAL \
+  (1u << HRX_EXECUTABLE_TARGET_KIND_VIRTUAL)
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_SIMULATOR \
+  (1u << HRX_EXECUTABLE_TARGET_KIND_SIMULATOR)
+#define HRX_EXECUTABLE_TARGET_KIND_FLAG_COMPOSITE \
+  (1u << HRX_EXECUTABLE_TARGET_KIND_COMPOSITE)
+
+typedef struct hrx_executable_target_info_t {
+  // Opaque target borrowed from the queue's device for the device lifetime.
+  hrx_executable_target_t target;
+  // Canonical family-owned target identity.
+  hrx_string_view_t target_key;
+} hrx_executable_target_info_t;
+
+typedef struct hrx_executable_load_options_t {
+  // Optional loading behavior.
+  hrx_executable_load_flags_t flags;
+  // Number of executable-level specialization constants.
+  size_t constant_count;
+  // Compiler-defined specialization constants borrowed through the load call.
+  const uint32_t* constants;
+} hrx_executable_load_options_t;
+
+// Behavior flags reported for an exported kernel.
+typedef uint64_t hrx_executable_export_flags_t;
+#define HRX_EXECUTABLE_EXPORT_FLAG_NONE UINT64_C(0)
+#define HRX_EXECUTABLE_EXPORT_FLAG_SEQUENTIAL (UINT64_C(1) << 0)
+#define HRX_EXECUTABLE_EXPORT_FLAG_WORKGROUP_SIZE_DYNAMIC (UINT64_C(1) << 1)
+#define HRX_EXECUTABLE_EXPORT_FLAG_REQUIRES_UNIFORM_WORKGROUPS \
+  (UINT64_C(1) << 2)
+
+// Resource fields available in hrx_executable_resource_usage_t.
+typedef uint32_t hrx_executable_resource_flags_t;
+#define HRX_EXECUTABLE_RESOURCE_FLAG_NONE 0u
+#define HRX_EXECUTABLE_RESOURCE_FLAG_WORKGROUP_LOCAL_MEMORY (1u << 0)
+#define HRX_EXECUTABLE_RESOURCE_FLAG_PRIVATE_MEMORY (1u << 1)
+#define HRX_EXECUTABLE_RESOURCE_FLAG_INVOCATION_REGISTERS (1u << 2)
+
+typedef struct hrx_executable_resource_usage_t {
+  // Resource fields populated for this export.
+  hrx_executable_resource_flags_t provided_flags;
+  // Fixed workgroup-local memory required per workgroup, in bytes.
+  uint32_t fixed_workgroup_local_memory_size;
+  // Fixed private memory required per invocation, in bytes.
+  uint32_t fixed_private_memory_size;
+  // Number of 32-bit register units used per invocation.
+  uint32_t invocation_register_count;
+} hrx_executable_resource_usage_t;
+
+// Semantic role of one explicit kernel parameter.
+typedef uint8_t hrx_executable_parameter_type_t;
+#define HRX_EXECUTABLE_PARAMETER_TYPE_CONSTANT 0u
+#define HRX_EXECUTABLE_PARAMETER_TYPE_BINDING 1u
+#define HRX_EXECUTABLE_PARAMETER_TYPE_BUFFER_POINTER 2u
+
+// Facts available for one explicit kernel parameter.
+typedef uint8_t hrx_executable_parameter_flags_t;
+#define HRX_EXECUTABLE_PARAMETER_FLAG_NONE 0u
+#define HRX_EXECUTABLE_PARAMETER_FLAG_NATIVE_OFFSET (1u << 0)
+
+// Compact source-order description of one explicit kernel parameter.
+typedef struct hrx_executable_parameter_t {
+  // Unpadded parameter width in bytes.
+  uint16_t size;
+  // Dense constant byte offset or binding ordinal, selected by |type|.
+  uint16_t dense_offset;
+  // Native argument byte offset when NATIVE_OFFSET is present in |flags|.
+  uint16_t native_offset;
+  // Parameter semantic role.
+  hrx_executable_parameter_type_t type;
+  // Available parameter facts.
+  hrx_executable_parameter_flags_t flags;
+} hrx_executable_parameter_t;
+
+// Summary facts available for one source-order parameter layout.
+typedef uint32_t hrx_executable_parameter_layout_flags_t;
+#define HRX_EXECUTABLE_PARAMETER_LAYOUT_FLAG_NONE 0u
+#define HRX_EXECUTABLE_PARAMETER_LAYOUT_FLAG_NATIVE_OFFSETS_COMPLETE (1u << 0)
+
+// Metadata for an exported kernel.
 typedef struct hrx_executable_export_info_t {
-  const char* name;
-  uint32_t flags;
+  // Name borrowed until final executable release.
+  hrx_string_view_t name;
+  // Function behavior flags.
+  hrx_executable_export_flags_t flags;
+  // Compact parameter rows in explicit source order. NULL with a nonzero
+  // |parameter_count| indicates that parameter reflection is unavailable.
+  const hrx_executable_parameter_t* parameters;
+  // Summary facts about |parameters|. Empty layouts have complete offsets.
+  hrx_executable_parameter_layout_flags_t parameter_layout_flags;
+  // Size in bytes of |constants| for the dense argument layout.
   uint32_t constant_byte_length;
+  // Number of buffer references in |bindings| for the dense argument layout.
   uint32_t binding_count;
+  // Number of logical parameters, excluding runtime-supplied arguments.
   uint32_t parameter_count;
+  // Maximum invocations accepted in one workgroup, or zero when unspecified.
+  uint32_t maximum_workgroup_invocations;
+  // Static or minimum workgroup dimensions.
   uint32_t workgroup_size[3];
+  // Immutable resource usage for the loaded export.
+  hrx_executable_resource_usage_t resource_usage;
 } hrx_executable_export_info_t;
+
+typedef struct hrx_executable_global_info_t {
+  // Executable-local global name borrowed through final executable release.
+  hrx_string_view_t name;
+  // Total global storage length in bytes.
+  uint64_t byte_length;
+} hrx_executable_global_info_t;
 
 //===----------------------------------------------------------------------===//
 // Exact queues
@@ -256,33 +381,6 @@ HRX_API hrx_status_t hrx_queue_query_params(hrx_queue_t queue,
                                             hrx_queue_params_t* out_params);
 
 //===----------------------------------------------------------------------===//
-// Allocator
-//
-// Each device owns an allocator. hrx_device_allocator() returns a
-// borrowed reference — valid for the lifetime of the device. Do NOT
-// call hrx_allocator_release() unless you first called
-// hrx_allocator_retain().
-//===----------------------------------------------------------------------===//
-
-// Returns borrowed reference. Always succeeds (every device has an allocator).
-HRX_API hrx_allocator_t hrx_device_allocator(hrx_device_t device);
-
-HRX_API void hrx_allocator_retain(hrx_allocator_t allocator);
-HRX_API void hrx_allocator_release(hrx_allocator_t allocator);
-
-// Allocate buffer with explicit params. No stream ordering.
-HRX_API hrx_status_t hrx_allocator_allocate_buffer(hrx_allocator_t allocator,
-                                                   hrx_buffer_params_t params,
-                                                   size_t size,
-                                                   hrx_buffer_t* buffer);
-
-// Import external host pointer as a hrx buffer.
-HRX_API hrx_status_t hrx_allocator_import_buffer(hrx_allocator_t allocator,
-                                                 hrx_buffer_params_t params,
-                                                 void* host_ptr, size_t size,
-                                                 hrx_buffer_t* buffer);
-
-//===----------------------------------------------------------------------===//
 // Semaphores (timeline synchronization primitives)
 //===----------------------------------------------------------------------===//
 
@@ -306,6 +404,21 @@ HRX_API hrx_status_t hrx_semaphore_wait(hrx_semaphore_t semaphore,
 
 HRX_API hrx_status_t hrx_semaphore_signal(hrx_semaphore_t semaphore,
                                           uint64_t value);
+
+// Atomically captures final allocation releases already issued by this native
+// source and publishes |signal| after their death frontiers and provider
+// returns reach terminal completion. Allocations still retained at capture and
+// releases issued later are excluded. Host-accessible sources use the same
+// provider-completion contract as device-local sources.
+//
+// This operation never blocks and may publish inline. Synchronous rejection
+// leaves the timeline untouched. After acceptance, native cleanup failure
+// fails the timeline; semaphore failure is sticky, so a failed semaphore cannot
+// carry an independent later capture. The caller keeps the HRX semaphore handle
+// alive until the point is reached or failed and may wait with
+// hrx_semaphore_wait(). Caches and suballocators reject the operation.
+HRX_API hrx_status_t hrx_slab_pool_signal_releases(hrx_mem_pool_t source_pool,
+                                                   hrx_timeline_point_t signal);
 
 //===----------------------------------------------------------------------===//
 // Streams (ordered batching on an explicit queue)
@@ -613,13 +726,34 @@ HRX_API hrx_status_t hrx_queue_barrier(
     const hrx_semaphore_list_t* signal_semaphores,
     const hrx_queue_barriers_t* barriers);
 
-// Dispatch config for kernel launch.
+// Workgroup geometry for a kernel launch. Any fixed subgroup size is a
+// property of the selected executable export.
 typedef struct hrx_dispatch_config_t {
+  // Number of workgroups along each grid axis (X, Y, Z).
+  // Ignored when |workitem_count| selects an exact workitem extent.
   uint32_t workgroup_count[3];
+  // Number of workitems along each workgroup axis (X, Y, Z).
   uint32_t workgroup_size[3];
-  uint32_t subgroup_size;
+  // Exact workitem extent along each grid axis (X, Y, Z). Leave all three
+  // dimensions zero to use |workgroup_count|; otherwise every dimension must
+  // be nonzero and the final workgroup may be only partially populated.
+  uint32_t workitem_count[3];
+  // Additional dynamically sized workgroup-local storage in bytes. This is
+  // added to any fixed workgroup-local storage declared by the executable.
+  uint32_t dynamic_workgroup_local_memory_bytes;
 } hrx_dispatch_config_t;
 
+// Enqueues a kernel using the argument layout selected by hrx_dispatch_flags_t.
+// The constant bytes and binding list are captured before return.
+//
+// With HRX_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS on the native AMD GPU driver,
+// |constants_size| must be at least the largest `.offset + .size` among the
+// explicit arguments in the code object (zero if there are none). This
+// length check cannot detect misplaced arguments. The host buffer needs no
+// special alignment or trailing padding. HRX aligns its own storage, preserves
+// supplied padding, zeroes the omitted tail, and writes runtime-owned hidden
+// arguments even if their bytes were supplied. Bytes beyond
+// `.kernarg_segment_size` are ignored.
 HRX_API hrx_status_t hrx_queue_dispatch(
     hrx_queue_t queue, const hrx_semaphore_list_t* wait_semaphores,
     const hrx_semaphore_list_t* signal_semaphores, hrx_executable_t executable,
@@ -628,6 +762,8 @@ HRX_API hrx_status_t hrx_queue_dispatch(
     const hrx_buffer_ref_t* bindings, size_t binding_count,
     const hrx_queue_barriers_t* barriers, uint32_t flags);
 
+// Records a stream dispatch with the argument and lifetime rules of
+// hrx_queue_dispatch().
 HRX_API hrx_status_t hrx_stream_dispatch(
     hrx_stream_t stream, hrx_executable_t executable, uint32_t export_ordinal,
     const hrx_dispatch_config_t* config, const void* constants,
@@ -660,24 +796,28 @@ HRX_API hrx_status_t hrx_stream_flush_with_barrier(
 // Direct executables
 //
 // Load native executable packages and inspect export metadata for direct
-// dispatch. Kernel tensor/storage arguments should be passed as bindings;
-// scalars, strides, and sizes should be packed into the constants block.
-// Callers pass the executable artifact target family and key. The runtime
-// selects a compatible advertised device target using family-owned rules.
+// dispatch. Loading is bound to the exact queue family and device target
+// selected by the caller.
 //===----------------------------------------------------------------------===//
 
-HRX_API hrx_status_t hrx_executable_load_data(hrx_device_t device,
-                                              const void* executable_data,
-                                              size_t executable_data_size,
-                                              const char* target_family,
-                                              const char* target_key,
-                                              hrx_executable_t* executable);
+// Selects the unique target of an accepted kind for |queue|'s physical-device
+// set. The target and key are borrowed from the queue's device. No match
+// returns HRX_STATUS_NOT_FOUND and equal-ranked matches return
+// HRX_STATUS_FAILED_PRECONDITION.
+HRX_API hrx_status_t hrx_queue_select_executable_target(
+    hrx_queue_t queue, hrx_string_view_t family,
+    hrx_executable_target_kind_flags_t kind_flags,
+    hrx_executable_target_info_t* out_info);
 
-HRX_API hrx_status_t hrx_executable_load_file(hrx_device_t device,
-                                              const char* path,
-                                              const char* target_family,
-                                              const char* target_key,
-                                              hrx_executable_t* executable);
+// Loads one executable for an exact target selected from |queue|'s device.
+// |target| must remain live through the call and must cover the queue family's
+// physical-device affinity. The executable data and options are captured before
+// return.
+HRX_API hrx_status_t
+hrx_executable_load_data(hrx_queue_t queue, hrx_executable_target_t target,
+                         hrx_const_byte_span_t executable_data,
+                         const hrx_executable_load_options_t* options,
+                         hrx_executable_t* out_executable);
 
 HRX_API void hrx_executable_retain(hrx_executable_t executable);
 HRX_API void hrx_executable_release(hrx_executable_t executable);
@@ -685,12 +825,20 @@ HRX_API void hrx_executable_release(hrx_executable_t executable);
 HRX_API hrx_status_t hrx_executable_export_count(hrx_executable_t executable,
                                                  size_t* count);
 
+// Returns immutable metadata borrowed until final |executable| release.
 HRX_API hrx_status_t
 hrx_executable_export_info(hrx_executable_t executable, uint32_t export_ordinal,
-                           hrx_executable_export_info_t* out_info);
+                           const hrx_executable_export_info_t** out_info);
 
 HRX_API hrx_status_t hrx_executable_lookup_export_by_name(
     hrx_executable_t executable, const char* name, uint32_t* export_ordinal);
+
+// Resolves one executable global and returns an owning HRX buffer reference.
+// When no global matches, |out_found| is false, |out_info| is zeroed, and
+// |out_buffer| is NULL. The caller releases a returned buffer normally.
+HRX_API hrx_status_t hrx_executable_try_lookup_global(
+    hrx_executable_t executable, hrx_string_view_t name, bool* out_found,
+    hrx_executable_global_info_t* out_info, hrx_buffer_t* out_buffer);
 
 //===----------------------------------------------------------------------===//
 // Fences
@@ -915,8 +1063,8 @@ typedef struct hrx_graph_kernel_node_attrs_t {
   uint32_t export_ordinal;
   // Workgroup geometry for the dispatch.
   hrx_dispatch_config_t config;
-  // Argument bytes copied when the node is added. Embedded pointers do not
-  // imply ownership of the allocations they address.
+  // Argument bytes as described by hrx_queue_dispatch(), copied when the node
+  // is added. Allocations addressed by embedded pointers are not retained.
   const void* constants;
   // Number of bytes in |constants|.
   size_t constants_size;

@@ -12,11 +12,11 @@
 
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
-#include "loom/target/arch/amd/xdna/aie2p/array/route.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/connectivity.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/dma_queues.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/input.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/switch.h"
+#include "loom/target/arch/amd/xdna/array/route.h"
 #include "loom/testing/diagnostic_matchers.h"
 
 namespace {
@@ -180,7 +180,7 @@ TEST_F(PayloadTest, SourceOwnsPrefixesIndependentlyOfRouteLabels) {
   Form();
   // Two destinations share one physical sender. Large destination labels
   // cannot select a prefix root or consume additional root-table capacity.
-  IREE_ASSERT_OK(loom_aie2p_array_route_builder_initialize(
+  IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
       context_.family, 16, &arena_, &context_.routing));
   routes_.resize(16);
   context_.routes = routes_.data();
@@ -229,23 +229,84 @@ TEST_F(PayloadTest, PhasedInputAndOrdinaryIngressUseTheSamePhysicalClass) {
   EXPECT_FALSE(phase.payload->distribution_only);
 }
 
+TEST_F(PayloadTest, ColumnIngressFitsBothSRAMQueuesAndAllComputeRows) {
+  // One shim queue serves both SRAM queues and all four compute rows. In
+  // discovery order the northbound IDs would be 1..4, requiring three
+  // filters in addition to the two SRAM destinations on the same input.
+  const loom_aie2p_native_connection_endpoint_t destinations[] = {
+      {{0, 1}, LOOM_XDNA_STREAM_PORT_DMA, 0},
+      {{0, 2}, LOOM_XDNA_STREAM_PORT_DMA, 0},
+      {{0, 3}, LOOM_XDNA_STREAM_PORT_DMA, 0},
+      {{0, 4}, LOOM_XDNA_STREAM_PORT_DMA, 0},
+      {{0, 5}, LOOM_XDNA_STREAM_PORT_DMA, 0},
+      {{0, 1}, LOOM_XDNA_STREAM_PORT_DMA, 4},
+  };
+  loom_aie2p_native_dma_path_t ingress[IREE_ARRAYSIZE(destinations)] = {};
+  for (size_t i = IREE_ARRAYSIZE(ingress); i > 0; --i) {
+    auto& path = ingress[i - 1];
+    path.shim = &tiles_[0];
+    path.local = &tiles_[destinations[i - 1].coordinate.row];
+    path.local_engine = destinations[i - 1].channel;
+    path.ingress = true;
+    path.next_demand = workers_[0].transfer_paths;
+    workers_[0].transfer_paths = &path;
+  }
+  Form();
+  IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
+      context_.family, 64, &arena_, &context_.routing));
+  routes_.resize(64);
+  context_.routes = routes_.data();
+  uint32_t next_source = 0;
+  bool valid = false;
+  IREE_ASSERT_OK(loom_aie2p_native_route_payload(
+      &context_, ingress[0].payload, nullptr, &next_source, &valid));
+  ASSERT_TRUE(valid);
+  const loom_aie2p_native_switch_input_t input = {
+      .routing = &context_.routing,
+      .routes = context_.routes,
+  };
+  iree_string_view_t requirement = iree_string_view_empty();
+  IREE_ASSERT_OK(loom_aie2p_native_switches_build(
+      &input, &arena_, &context_.switches, &requirement));
+  ASSERT_TRUE(iree_string_view_is_empty(requirement));
+  loom_aie2p_native_connectivity_t* connectivity = nullptr;
+  IREE_ASSERT_OK(loom_aie2p_native_connectivity_allocate(
+      context_.family, context_.switches, context_.routing.routes,
+      context_.routing.route_count, &arena_, &connectivity));
+  const loom_aie2p_native_connection_endpoint_t shim = {
+      {0, 0}, LOOM_XDNA_STREAM_PORT_DMA, 0};
+  for (size_t i = 0; i < IREE_ARRAYSIZE(ingress); ++i) {
+    EXPECT_EQ(loom_aie2p_native_connectivity_check(connectivity, shim,
+                                                   ingress[i].payload->packet,
+                                                   &destinations[i], 1, false)
+                  .failure,
+              LOOM_AIE2P_NATIVE_CONNECTIVITY_NONE);
+  }
+  for (uint8_t packet = IREE_ARRAYSIZE(ingress); packet < 32; ++packet) {
+    EXPECT_EQ(loom_aie2p_native_connectivity_check(connectivity, shim, packet,
+                                                   nullptr, 0, false)
+                  .failure,
+              LOOM_AIE2P_NATIVE_CONNECTIVITY_DEAD_END);
+  }
+}
+
 TEST_F(PayloadTest, LaterPassthroughConstrainsAnEarlierShortIngress) {
   loom::testing::DiagnosticEmissionCapture diagnostics;
   pass_.diagnostic_emitter = diagnostics.emitter();
   Ordinary(0, 1, true);
   Ordinary(1, 3, true);
   Form();
-  IREE_ASSERT_OK(loom_aie2p_array_route_builder_initialize(
+  IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
       context_.family, 32, &arena_, &context_.routing));
   routes_.resize(32);
   context_.routes = routes_.data();
   // The SRAM sender occupies north lane zero. A shim packet terminating in
   // SRAM may arrive on south lane zero, but that lane cannot subsequently
   // pass through: the SRAM switch pairs south/north passthrough lanes.
-  loom_aie2p_array_route_tree_t sram = {};
-  ASSERT_TRUE(loom_aie2p_array_route_stream(
-      &context_.routing, 0, &sram, {0, 1}, LOOM_XDNA_STREAM_PORT_DMA, 0, {0, 3},
-      LOOM_XDNA_STREAM_PORT_DMA, 1, true));
+  loom_xdna_array_route_tree_t sram = {};
+  ASSERT_TRUE(loom_xdna_array_route_stream(&context_.routing, 0, &sram, {0, 1},
+                                           LOOM_XDNA_STREAM_PORT_DMA, 0, {0, 3},
+                                           LOOM_XDNA_STREAM_PORT_DMA, 1, true));
   loom_aie2p_native_route_label(&context_, 0, 7, false, UINT32_MAX);
   uint32_t next_source = 1;
   for (size_t i = 0; i < 2; ++i) {
@@ -333,7 +394,7 @@ TEST_F(PayloadTest, SRAMDistributionLeavesPassthroughForShimCommands) {
   ASSERT_EQ(egress->source, path.payloads[0]->source);
   EXPECT_NE(egress->packet, path.payloads[0]->packet);
 
-  IREE_ASSERT_OK(loom_aie2p_array_route_builder_initialize(
+  IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
       context_.family, 64, &arena_, &context_.routing));
   routes_.resize(64);
   context_.routes = routes_.data();
@@ -345,19 +406,19 @@ TEST_F(PayloadTest, SRAMDistributionLeavesPassthroughForShimCommands) {
 
   // All four compute rows return data to SRAM. The first row grants its
   // return lane to a command that continues through SRAM to the shim.
-  loom_aie2p_array_route_tree_t returns[4] = {};
+  loom_xdna_array_route_tree_t returns[4] = {};
   const size_t first = context_.routing.route_count;
   for (uint8_t i = 0; i < 4; ++i) {
-    ASSERT_TRUE(loom_aie2p_array_route_workers(
+    ASSERT_TRUE(loom_xdna_array_route_dma(
         &context_.routing, next_source++, &returns[i],
         {0, static_cast<uint16_t>(2 + i)}, 0, {0, 1}, i, i == 0));
   }
-  loom_aie2p_array_route_sharing_t sharing = {};
-  IREE_ASSERT_OK(loom_aie2p_array_route_sharing_initialize(
+  loom_xdna_array_route_sharing_t sharing = {};
+  IREE_ASSERT_OK(loom_xdna_array_route_sharing_initialize(
       &context_.routing, first, 2, {0, 1},
-      LOOM_AIE2P_ARRAY_ROUTE_CARRIER_GRANTED_PAYLOAD, &sharing));
-  loom_aie2p_array_route_tree_t command = {};
-  ASSERT_TRUE(loom_aie2p_array_route_control(
+      LOOM_XDNA_ARRAY_ROUTE_CARRIER_GRANTED_PAYLOAD, &sharing));
+  loom_xdna_array_route_tree_t command = {};
+  ASSERT_TRUE(loom_xdna_array_route_control(
       &context_.routing, next_source++, &command, {0, 2},
       LOOM_XDNA_STREAM_PORT_CORE, 0, {0, 0}, &sharing));
   ASSERT_TRUE(sharing.used);
@@ -452,7 +513,7 @@ class MulticastPayloadTest
     IREE_ASSERT_OK(loom_pipeline_lifetimes_index(
         &arena_, &realization_.invocations.lifetimes));
     const size_t route_capacity = sources * (32 + (queries ? 4 : 0)) * 16;
-    IREE_ASSERT_OK(loom_aie2p_array_route_builder_initialize(
+    IREE_ASSERT_OK(loom_xdna_array_route_builder_initialize(
         context_.family, route_capacity, &arena_, &context_.routing));
     routes_.resize(route_capacity);
     context_.routes = routes_.data();

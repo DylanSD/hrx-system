@@ -14,8 +14,10 @@
 #include "loom/transforms/math/approximate_f32.h"
 #include "loom/transforms/math/evaluation.h"
 #include "loom/transforms/math/exponential.h"
+#include "loom/transforms/math/fixed_power.h"
 #include "loom/transforms/math/inverse_hyperbolic.h"
 #include "loom/transforms/math/logarithm.h"
+#include "loom/transforms/math/narrow_arithmetic.h"
 #include "loom/transforms/math/patterns.h"
 #include "loom/transforms/math/trigonometry.h"
 #include "loom/util/fact_extensions.h"
@@ -91,64 +93,11 @@ static iree_status_t loom_math_legalize_build_rsqrt_sqrt_div(
                                            out_value);
 }
 
-static bool loom_math_legalize_facts_prove_positive_normal_finite(
-    loom_scalar_type_t element_type, loom_value_facts_t facts) {
-  if (loom_value_facts_is_positive(facts) &&
-      loom_value_facts_is_finite(facts) &&
-      loom_value_facts_is_not_subnormal(facts)) {
-    return true;
-  }
-  switch (element_type) {
-    case LOOM_SCALAR_TYPE_F32:
-      return loom_value_facts_float_range_within(element_type, facts, 0x1p-126,
-                                                 0x1.fffffep+127);
-    case LOOM_SCALAR_TYPE_F64:
-      return loom_value_facts_float_range_within(element_type, facts, 0x1p-1022,
-                                                 0x1.fffffffffffffp+1023);
-    default:
-      return false;
-  }
-}
-
-static bool loom_math_legalize_source_proves_positive_normal_finite(
-    const loom_math_legalize_source_t* source) {
-  const loom_scalar_type_t element_type =
-      loom_type_element_type(source->source_result_type);
-  const loom_value_facts_t facts =
-      loom_rewriter_value_facts(source->rewriter, source->source_input);
-  if (loom_type_is_scalar(source->source_result_type)) {
-    return loom_math_legalize_facts_prove_positive_normal_finite(element_type,
-                                                                 facts);
-  }
-  if (source->rewriter->fact_table == NULL) {
-    return false;
-  }
-
-  const loom_fact_context_t* fact_context =
-      &source->rewriter->fact_table->context;
-  loom_value_fact_uniform_element_t uniform = {0};
-  if (loom_value_facts_query_uniform_element(fact_context, facts, &uniform)) {
-    return loom_math_legalize_facts_prove_positive_normal_finite(
-        element_type, uniform.element);
-  }
-
-  uint64_t element_count = 0;
-  if (!loom_type_static_element_count(source->source_result_type,
-                                      &element_count)) {
-    return false;
-  }
-  loom_value_fact_small_static_lanes_t lanes = {0};
-  if (!loom_value_facts_query_small_static_lanes(fact_context, facts, &lanes) ||
-      lanes.count != element_count) {
-    return false;
-  }
-  for (iree_host_size_t i = 0; i < lanes.count; ++i) {
-    if (!loom_math_legalize_facts_prove_positive_normal_finite(
-            element_type, lanes.lanes[i])) {
-      return false;
-    }
-  }
-  return true;
+static bool loom_math_legalize_proves_positive_normal_finite(
+    const loom_rewriter_t* rewriter, loom_type_t type, loom_value_id_t input) {
+  return loom_value_facts_all_positive_normal_finite(
+      rewriter->fact_table ? &rewriter->fact_table->context : NULL, type,
+      loom_rewriter_value_facts(rewriter, input));
 }
 
 static iree_status_t loom_math_legalize_build_rsqrt_newton(
@@ -192,7 +141,8 @@ static iree_status_t loom_math_legalize_build_rsqrt_newton(
         &correction, &refined));
   }
 
-  if (loom_math_legalize_source_proves_positive_normal_finite(source)) {
+  if (loom_math_legalize_proves_positive_normal_finite(
+          source->rewriter, source->source_result_type, source->source_input)) {
     *out_value = refined;
     return iree_ok_status();
   }
@@ -384,42 +334,27 @@ static bool loom_math_legalize_try_project_turns_input(
   return false;
 }
 
-static iree_status_t loom_math_legalize_build_turns_input(
-    loom_builder_t* builder, loom_math_legalize_source_t* source,
+// Native trigonometric leaves consume whole turns. Half-turn inputs have an
+// exact binary scale except at underflow, which AFN permits here. Only radian
+// inputs can project a preexisting multiplication by two pi.
+static iree_status_t loom_math_legalize_build_native_turns(
+    loom_math_legalize_source_t* source, loom_target_math_op_t math_op,
+    loom_math_evaluation_unary_op_t projection,
     loom_math_legalize_value_t* out_value) {
-  if (loom_math_legalize_try_project_turns_input(source, out_value)) {
-    return iree_ok_status();
+  const bool half_turns = math_op == LOOM_TARGET_MATH_OP_SINPIF ||
+                          math_op == LOOM_TARGET_MATH_OP_COSPIF;
+  loom_math_legalize_value_t turns;
+  if (half_turns ||
+      !loom_math_legalize_try_project_turns_input(source, &turns)) {
+    loom_math_legalize_value_t scale;
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_constant(
+        source, half_turns ? 0.5 : 0.15915494309189533577, &scale));
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        source, LOOM_MATH_EVALUATION_BINARY_MULF, &source->input, &scale,
+        &turns));
   }
-
-  loom_math_legalize_value_t inverse_two_pi =
-      loom_math_evaluation_value_invalid();
-  IREE_RETURN_IF_ERROR(loom_math_legalize_build_constant(
-      builder, source, 0.15915494309189533577, &inverse_two_pi));
-  return loom_math_legalize_build_binary(
-      builder, source, LOOM_MATH_EVALUATION_BINARY_MULF, &source->input,
-      &inverse_two_pi, out_value);
-}
-
-static iree_status_t loom_math_legalize_build_sin_turns(
-    loom_builder_t* builder, loom_math_legalize_source_t* source,
-    loom_math_legalize_value_t* out_value) {
-  loom_math_legalize_value_t turns_input = loom_math_evaluation_value_invalid();
-  IREE_RETURN_IF_ERROR(
-      loom_math_legalize_build_turns_input(builder, source, &turns_input));
-  return loom_math_legalize_build_unary(builder, source,
-                                        LOOM_MATH_EVALUATION_UNARY_SINTURNSF,
-                                        &turns_input, out_value);
-}
-
-static iree_status_t loom_math_legalize_build_cos_turns(
-    loom_builder_t* builder, loom_math_legalize_source_t* source,
-    loom_math_legalize_value_t* out_value) {
-  loom_math_legalize_value_t turns_input = loom_math_evaluation_value_invalid();
-  IREE_RETURN_IF_ERROR(
-      loom_math_legalize_build_turns_input(builder, source, &turns_input));
-  return loom_math_legalize_build_unary(builder, source,
-                                        LOOM_MATH_EVALUATION_UNARY_COSTURNSF,
-                                        &turns_input, out_value);
+  return loom_math_evaluation_build_unary(source, projection, &turns,
+                                          out_value);
 }
 
 static iree_status_t loom_math_legalize_build_logistic_exp2(
@@ -438,6 +373,8 @@ static iree_status_t loom_math_legalize_build_logistic_exp2(
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
       builder, source, LOOM_MATH_EVALUATION_BINARY_MULF, &source->input,
       &negative_log2_e, &scaled));
+  // The denominator rounds 1 + any subnormal to 1, so the target may use
+  // an exp2 instruction that flushes subnormal outputs here.
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_unary(
       builder, source, LOOM_MATH_EVALUATION_UNARY_EXP2F, &scaled, &exponent));
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
@@ -499,19 +436,41 @@ static iree_status_t loom_math_legalize_build_logistic_tanh(
                                          &half, &shifted, out_value);
 }
 
-static iree_status_t loom_math_legalize_build_pow_log2_exp2(
-    loom_builder_t* builder, loom_math_legalize_source_t* source,
+// Facts shared by every lane of the operand.
+static loom_value_facts_t loom_math_legalize_float_operand_facts(
+    const loom_math_legalize_source_t* source, loom_value_id_t operand) {
+  loom_value_facts_t facts =
+      loom_rewriter_value_facts(source->rewriter, operand);
+  if (loom_type_is_vector(source->value_type) &&
+      facts.extension_id != LOOM_VALUE_FACT_EXTENSION_ID_NONE) {
+    const loom_fact_context_t* context = &source->rewriter->fact_table->context;
+    loom_value_fact_uniform_element_t uniform = {0};
+    if (loom_value_facts_query_uniform_element(context, facts, &uniform)) {
+      facts = uniform.element;
+    } else {
+      loom_value_fact_small_static_lanes_t lanes = {0};
+      if (!loom_value_facts_query_small_static_lanes(context, facts, &lanes) ||
+          !lanes.count) {
+        return loom_value_facts_unknown();
+      }
+      facts = lanes.lanes[0];
+      for (iree_host_size_t i = 1; i < lanes.count; ++i) {
+        loom_value_facts_meet_float(&facts, &lanes.lanes[i], &facts);
+      }
+    }
+  }
+  return facts;
+}
+
+static iree_status_t loom_math_legalize_build_power(
+    loom_math_legalize_source_t* source,
     loom_math_legalize_value_t* out_value) {
-  loom_math_legalize_value_t log2_base = loom_math_evaluation_value_invalid();
-  loom_math_legalize_value_t exponent = loom_math_evaluation_value_invalid();
-  IREE_RETURN_IF_ERROR(loom_math_legalize_build_unary(
-      builder, source, LOOM_MATH_EVALUATION_UNARY_LOG2F, &source->input,
-      &log2_base));
-  IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
-      builder, source, LOOM_MATH_EVALUATION_BINARY_MULF, &log2_base,
-      &source->secondary_input, &exponent));
-  return loom_math_legalize_build_unary(
-      builder, source, LOOM_MATH_EVALUATION_UNARY_EXP2F, &exponent, out_value);
+  const loom_value_facts_t base =
+      loom_math_legalize_float_operand_facts(source, source->input.accumulator);
+  const loom_value_facts_t exponent = loom_math_legalize_float_operand_facts(
+      source, source->secondary_input.accumulator);
+  return loom_math_approximate_f32_build_power(source, base, exponent,
+                                               out_value);
 }
 
 static iree_status_t loom_math_legalize_build_silu_logistic(
@@ -548,6 +507,8 @@ static iree_status_t loom_math_legalize_build_softplus_exp2(
   loom_math_legalize_value_t safe_increment =
       loom_math_evaluation_value_invalid();
   loom_math_legalize_value_t correction = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t log_argument =
+      loom_math_evaluation_value_invalid();
   loom_math_legalize_value_t log2_sum = loom_math_evaluation_value_invalid();
   loom_math_legalize_value_t log_sum = loom_math_evaluation_value_invalid();
   loom_math_legalize_value_t corrected = loom_math_evaluation_value_invalid();
@@ -589,8 +550,13 @@ static iree_status_t loom_math_legalize_build_softplus_exp2(
       source, has_increment, &increment, &one, &safe_increment));
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_division(
       builder, source, &exponent, &safe_increment, &correction));
+  // A numeric sum lies in [1, 2]. The tail select returns the original
+  // exponential on NaN. Its unused logarithm still needs a valid operand.
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_clamped_encoding(
+      source, &sum, 0x3F800000, 0x40000000, &log_argument));
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_unary(
-      builder, source, LOOM_MATH_EVALUATION_UNARY_LOG2F, &sum, &log2_sum));
+      builder, source, LOOM_MATH_EVALUATION_UNARY_LOG2F, &log_argument,
+      &log2_sum));
   IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
       builder, source, LOOM_MATH_EVALUATION_BINARY_MULF, &log2_sum, &ln2,
       &log_sum));
@@ -888,6 +854,12 @@ static iree_status_t loom_math_legalize_build_widen_f32_round(
   }
   IREE_RETURN_IF_ERROR(status);
 
+  if (context->decision.recipe != LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND) {
+    return loom_math_build_fp8_arithmetic(builder, op, &context->query,
+                                          context->decision.recipe,
+                                          wide_operands, out_value);
+  }
+
   loom_op_t* wide_op = NULL;
   IREE_RETURN_IF_ERROR(
       loom_builder_allocate_op(builder, op->kind, op->operand_count, 1, 0, 0,
@@ -930,18 +902,36 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
     loom_rewriter_t* rewriter, loom_math_legalize_source_t* source,
     loom_math_legalize_value_t* out_value) {
   switch (context->decision.recipe) {
-    case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL:
+    case LOOM_TARGET_MATH_RECIPE_FIXED_POWER:
+      return loom_math_build_fixed_power(
+          source, context->power_degree,
+          loom_math_legalize_float_operand_facts(source, source->source_input),
+          out_value);
+    case LOOM_TARGET_MATH_RECIPE_GRADUAL_EXP2_F32:
+      return loom_math_build_gradual_exp2_f32(
+          source,
+          loom_math_legalize_float_operand_facts(source,
+                                                 source->input.accumulator),
+          out_value);
+    case LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_EXPONENTIAL:
       return loom_math_build_exponential(context->query.math_op, source,
                                          out_value);
-    case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_LOGARITHM:
-      return loom_math_build_logarithm(context->query.math_op, source,
-                                       out_value);
+    case LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_LOGARITHM:
+      return loom_math_build_logarithm(
+          context->query.math_op, source,
+          loom_math_legalize_proves_positive_normal_finite(
+              source->rewriter, source->source_result_type,
+              source->source_input),
+          out_value);
     case LOOM_TARGET_MATH_RECIPE_PRESERVE_TRIGONOMETRIC_ZEROS:
-      return loom_math_build_preserved_trigonometric(context->query.math_op,
-                                                     source, out_value);
+      return loom_math_build_preserved_trigonometric(
+          context->query.math_op, op->kind, source, out_value);
     case LOOM_TARGET_MATH_RECIPE_INVERSE_HYPERBOLIC_F32:
       return loom_math_build_inverse_hyperbolic(context->query.math_op, source,
                                                 out_value);
+    case LOOM_TARGET_MATH_RECIPE_FOLDED_TURNS:
+      return loom_math_build_folded_turns(context->query.math_op, source,
+                                          out_value);
     case LOOM_TARGET_MATH_RECIPE_TRIGONOMETRIC_F32:
       return loom_math_build_trigonometric(context->query.math_op, source,
                                            out_value);
@@ -958,17 +948,18 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
       return loom_math_legalize_build_logistic_tanh(&rewriter->builder, source,
                                                     out_value);
     case LOOM_TARGET_MATH_RECIPE_POW_LOG2_EXP2_F32:
-      return loom_math_legalize_build_pow_log2_exp2(&rewriter->builder, source,
-                                                    out_value);
+      return loom_math_legalize_build_power(source, out_value);
     case LOOM_TARGET_MATH_RECIPE_ROUND_AWAY:
       return loom_math_legalize_build_round_away(&rewriter->builder, source,
                                                  out_value);
     case LOOM_TARGET_MATH_RECIPE_SIN_TURNS_F32:
-      return loom_math_legalize_build_sin_turns(&rewriter->builder, source,
-                                                out_value);
+      return loom_math_legalize_build_native_turns(
+          source, context->query.math_op, LOOM_MATH_EVALUATION_UNARY_SINTURNSF,
+          out_value);
     case LOOM_TARGET_MATH_RECIPE_COS_TURNS_F32:
-      return loom_math_legalize_build_cos_turns(&rewriter->builder, source,
-                                                out_value);
+      return loom_math_legalize_build_native_turns(
+          source, context->query.math_op, LOOM_MATH_EVALUATION_UNARY_COSTURNSF,
+          out_value);
     case LOOM_TARGET_MATH_RECIPE_ERF_RATIONAL_F32:
       return loom_math_legalize_build_erf_rational(&rewriter->builder, source,
                                                    &source->input, out_value);
@@ -1001,15 +992,18 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
                                                    2, out_value);
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXP2_F32:
       return loom_math_approximate_f32_build(
-          source, LOOM_MATH_APPROXIMATE_F32_OP_EXP2, &source->input, out_value);
+          source, LOOM_MATH_APPROXIMATE_F32_OP_EXP2, out_value);
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_SIN_TURNS_F32:
       return loom_math_approximate_f32_build(
-          source, LOOM_MATH_APPROXIMATE_F32_OP_SIN_TURNS, &source->input,
-          out_value);
+          source, LOOM_MATH_APPROXIMATE_F32_OP_SIN_TURNS, out_value);
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_COS_TURNS_F32:
       return loom_math_approximate_f32_build(
-          source, LOOM_MATH_APPROXIMATE_F32_OP_COS_TURNS, &source->input,
-          out_value);
+          source, LOOM_MATH_APPROXIMATE_F32_OP_COS_TURNS, out_value);
+    case LOOM_TARGET_MATH_RECIPE_REMAINDER_U32:
+    case LOOM_TARGET_MATH_RECIPE_REMAINDER_U64:
+    case LOOM_TARGET_MATH_RECIPE_FP8_QUOTIENT_F32:
+    case LOOM_TARGET_MATH_RECIPE_FP8_FINITE_ARITHMETIC:
+    case LOOM_TARGET_MATH_RECIPE_REDUCED_RADIANS:
     case LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND:
       IREE_ASSERT_UNREACHABLE("recipe is not elementwise math legalization");
       IREE_BUILTIN_UNREACHABLE();
@@ -1023,7 +1017,16 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
 static iree_status_t loom_math_legalize_build_recipe(
     const loom_math_legalize_recipe_context_t* context, loom_op_t* op,
     loom_rewriter_t* rewriter, loom_value_id_t* out_value) {
-  if (context->decision.recipe == LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND) {
+  if (context->decision.recipe == LOOM_TARGET_MATH_RECIPE_REMAINDER_U32 ||
+      context->decision.recipe == LOOM_TARGET_MATH_RECIPE_REMAINDER_U64) {
+    return loom_math_build_narrow_remainder(
+        &rewriter->builder, op, &context->query, context->decision.recipe,
+        out_value);
+  }
+  if (context->decision.recipe == LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND ||
+      context->decision.recipe == LOOM_TARGET_MATH_RECIPE_FP8_QUOTIENT_F32 ||
+      context->decision.recipe ==
+          LOOM_TARGET_MATH_RECIPE_FP8_FINITE_ARITHMETIC) {
     return loom_math_legalize_build_widen_f32_round(&rewriter->builder, context,
                                                     op, out_value);
   }
@@ -1038,28 +1041,16 @@ static iree_status_t loom_math_legalize_build_recipe(
   return loom_math_evaluation_export(&source, &value, out_value);
 }
 
-static iree_status_t loom_math_legalize_rewrite_math_op(
-    const loom_math_legalize_recipe_context_t* context, loom_op_t* op,
-    loom_rewriter_t* rewriter) {
-  loom_builder_set_before(&rewriter->builder, op);
-  const loom_value_id_t value_checkpoint =
-      loom_rewriter_value_checkpoint(rewriter);
-  loom_value_id_t replacement = LOOM_VALUE_ID_INVALID;
-  IREE_RETURN_IF_ERROR(
-      loom_math_legalize_build_recipe(context, op, rewriter, &replacement));
-  IREE_RETURN_IF_ERROR(loom_rewriter_preserve_result_names_on_new_values(
-      rewriter, op, &replacement, 1, value_checkpoint));
-  return loom_rewriter_replace_all_uses_and_erase(rewriter, op, &replacement,
-                                                  1);
-}
-
 static bool loom_math_legalize_elementwise_recipe_is_supported(
     loom_target_math_recipe_t recipe) {
   switch (recipe) {
-    case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL:
-    case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_LOGARITHM:
+    case LOOM_TARGET_MATH_RECIPE_FIXED_POWER:
+    case LOOM_TARGET_MATH_RECIPE_GRADUAL_EXP2_F32:
+    case LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_EXPONENTIAL:
+    case LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_LOGARITHM:
     case LOOM_TARGET_MATH_RECIPE_PRESERVE_TRIGONOMETRIC_ZEROS:
     case LOOM_TARGET_MATH_RECIPE_INVERSE_HYPERBOLIC_F32:
+    case LOOM_TARGET_MATH_RECIPE_FOLDED_TURNS:
     case LOOM_TARGET_MATH_RECIPE_TRIGONOMETRIC_F32:
     case LOOM_TARGET_MATH_RECIPE_EXP_EXP2_F32:
     case LOOM_TARGET_MATH_RECIPE_LOG_LOG2_F32:
@@ -1082,21 +1073,31 @@ static bool loom_math_legalize_elementwise_recipe_is_supported(
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXP2_F32:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_SIN_TURNS_F32:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_COS_TURNS_F32:
+    case LOOM_TARGET_MATH_RECIPE_REMAINDER_U32:
+    case LOOM_TARGET_MATH_RECIPE_REMAINDER_U64:
+    case LOOM_TARGET_MATH_RECIPE_FP8_QUOTIENT_F32:
+    case LOOM_TARGET_MATH_RECIPE_FP8_FINITE_ARITHMETIC:
     case LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND:
       return true;
+    case LOOM_TARGET_MATH_RECIPE_REDUCED_RADIANS:
     case LOOM_TARGET_MATH_RECIPE_UNKNOWN:
       return false;
   }
   return false;
 }
 
-iree_status_t loom_math_legalize_rewrite_elementwise_recipe(
+iree_status_t loom_math_legalize_build_elementwise_recipe(
     const loom_math_legalize_recipe_context_t* context, loom_op_t* op,
-    loom_rewriter_t* rewriter, bool* out_rewritten) {
+    loom_rewriter_t* rewriter, loom_value_id_t* out_value) {
+  *out_value = LOOM_VALUE_ID_INVALID;
   if (!loom_math_legalize_elementwise_recipe_is_supported(
           context->decision.recipe)) {
     return iree_ok_status();
   }
-  *out_rewritten = true;
-  return loom_math_legalize_rewrite_math_op(context, op, rewriter);
+  loom_builder_set_before(&rewriter->builder, op);
+  const loom_value_id_t checkpoint = loom_rewriter_value_checkpoint(rewriter);
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_recipe(context, op, rewriter, out_value));
+  return loom_rewriter_preserve_result_names_on_new_values(
+      rewriter, op, out_value, 1, checkpoint);
 }

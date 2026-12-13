@@ -13,6 +13,7 @@
 #include "loom/serve/service/text/consumer.h"
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/model.h"
+#include "loom/serve/service/text/prefix_cache.h"
 #include "loom/serve/service/text/sequence.h"
 #include "loom/service/inspection.h"
 #include "loom/service/telemetry/record.h"
@@ -79,7 +80,9 @@ typedef struct loom_serve_text_session_t {
   struct {
     // Input lifetime and output delivery, consumed after request borrowers.
     loom_serve_text_consumer_t consumer;
-    // Validated chat borrowing the consumer-owned request body.
+    // Immutable request protocol selected before queue admission.
+    loom_serve_text_protocol_t protocol;
+    // Validated chat or raw completion borrowing the request body.
     loom_serve_text_chat_t chat;
     // Headless known-input policy, exclusive of chat and transferred at admit.
     loom_serve_text_sequence_t sequence;
@@ -103,6 +106,8 @@ typedef struct loom_serve_text_session_t {
       iree_host_size_t capture_count;
       iree_host_size_t captures[4];
     } input;
+    // Unowned cache provenance used only at serialized capture boundaries.
+    loom_serve_text_prefix_request_t prefix;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;
     // Selected output tokens, including EOS.
@@ -120,6 +125,23 @@ typedef struct loom_serve_text_session_t {
     iree_host_size_t reserved_tokens;
     // First selected token time, including a possible immediate EOS.
     iree_time_t first_token_time;
+    // Model-completed accounting independent of CPU output translation.
+    struct {
+      // Uncached caller input tokens consumed by completed prefill work.
+      iree_host_size_t processed_input_tokens;
+      // Selected outputs after the initial host-observed output group.
+      iree_host_size_t timed_output_tokens;
+      // Exact speculative candidates reported before any unknown result.
+      iree_host_size_t proposed_draft_tokens;
+      // Candidate inputs accepted by target verification.
+      iree_host_size_t accepted_draft_tokens;
+      // First host observation containing selected output, or zero beforehand.
+      iree_time_t first_output_time;
+      // Most recent host observation containing selected output.
+      iree_time_t last_output_time;
+      // At least one contributing result omitted its proposal count.
+      bool draft_counts_unknown;
+    } completed;
     // CPU-produced publication metadata consumed after its borrow returns.
     struct {
       // The staged output contains content, reasoning, or tool calls. Cleared
@@ -127,6 +149,8 @@ typedef struct loom_serve_text_session_t {
       bool pending;
       // The owner already recorded this request's first accepted output.
       bool recorded;
+      // Nonzero delivery failure; the owner aborts after the borrower retires.
+      loom_service_telemetry_diagnostic_t diagnostic;
     } publication;
     // Owner-only completed work, independent of client output translation.
     loom_service_telemetry_counters_t counters;
@@ -174,10 +198,16 @@ void loom_serve_text_session_deinitialize(loom_serve_text_session_t* session);
 // Starts output for the request already transferred into session->request.
 // Discards the previous canonical completion, initializes the shared-tokenizer
 // decoder for generation, and starts the consumer with admission metadata.
-// Failure leaves request and receipt cleanup to the owner.
+// Consumer staging failure is recorded on the request for owner cancellation;
+// only shared tokenizer initialization failure is returned.
 iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,
                                             const iree_tokenizer_t* tokenizer,
                                             iree_string_view_t model_name);
+
+// Consumes a delivery failure on a finite CPU loan. The serialized owner aborts
+// the receipt only after this borrower retires.
+void loom_serve_text_session_fail_delivery(loom_serve_text_session_t* session,
+                                           iree_status_t status);
 
 // Releases request-owned host state before the owner ends the consumer receipt.
 // Canonical completion and reusable host buffers survive retained continuation.
@@ -188,16 +218,16 @@ void loom_serve_text_session_release_request(
 // Source VM calls use the request policy; scratch/tool_calls are exclusive
 // shared CPU storage, not per-row caches. scratch_allocator owns call-local
 // VM wrappers and may be reset after return. Translation failures invalidate
-// the continuation and stage a terminal consumer error. Encoding allocation
-// failure propagates. No transport send or receipt release occurs on this CPU
-// loan.
+// the continuation and stage a terminal consumer error. Failure to encode that
+// error is recorded for owner cancellation. No transport send or receipt
+// release occurs on this CPU loan.
 // KS logprobs: appends the logprobs entry of one selected token (the result
 // of a span whose request asked for logprobs) before its token is appended.
 iree_status_t loom_serve_text_session_append_logprob(
     loom_serve_text_session_t* session, const iree_tokenizer_t* tokenizer,
     const loom_serve_text_result_t* result);
 
-iree_status_t loom_serve_text_session_append_tokens(
+void loom_serve_text_session_append_tokens(
     loom_serve_text_session_t* session, iree_string_view_t model_name,
     iree_host_size_t count, const int32_t* tokens,
     iree_string_builder_t* scratch, loom_serve_text_tool_calls_t* tool_calls,

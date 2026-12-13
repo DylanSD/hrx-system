@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from loom import constraint_validation
 from loom.assembly import AssemblyFormat, FormatElement, OptionalGroup
 from loom.errors import ErrorDef
-from loom.scalar_type import SCALAR_TYPE_SPELLINGS
+from loom.scalar_type import SCALAR_TYPE_SPELLINGS, ScalarTypeKind
 
 if TYPE_CHECKING:
     from loom.assembly import BlockArgs, FuncArgs
@@ -976,6 +976,9 @@ class AttrDef:
         zero/false scalar attribute when its value equals default, and parsing
         restores the default when the attribute is omitted from that inline
         dictionary.
+    elide_empty: If True, text printing omits this optional parameterized
+        attribute array when it is empty. Parsing may retain an explicitly
+        authored empty value, but it has the same semantics as absence.
     open_enum: If True, generic verification preserves future raw enum
         ordinals and leaves selected/supported-case policy to the op verifier.
     bare_identifier: If True, string values use bare identifier spelling in
@@ -1002,6 +1005,7 @@ class AttrDef:
     parameterized_attr: ParameterizedAttrDef | None = None
     bare_identifier: bool = False
     executable_predicates: bool = False
+    elide_empty: bool = False
 
     def __post_init__(self) -> None:
         if self.attr_type not in _VALID_ATTR_TYPES:
@@ -1106,6 +1110,16 @@ class AttrDef:
                 raise ValueError(
                     f"AttrDef '{self.name}': elide_default currently supports "
                     "only i64 and bool attrs"
+                )
+        if self.elide_empty:
+            if not self.optional:
+                raise ValueError(
+                    f"AttrDef '{self.name}': elide_empty attrs must be optional"
+                )
+            if self.attr_type != ATTR_TYPE_PARAMETERIZED_ARRAY:
+                raise ValueError(
+                    f"AttrDef '{self.name}': elide_empty currently supports "
+                    "only parameterized_array attrs"
                 )
         if self.bare_identifier and self.attr_type != ATTR_TYPE_STRING:
             raise ValueError(
@@ -5976,8 +5990,8 @@ class FuncLikeInterface(NamedTuple):
     inline_policy: str | None = None
     # Predicate list attr for where-clause constraints. None if absent.
     predicates: str | None = None
-    # Parameterized attribute array naming provider proof requirements.
-    # None for function kinds that are not implementation providers.
+    # Optional parameterized attribute array naming target requirements over
+    # the effective function context. None when the op cannot state them.
     requires: str | None = None
     # Optional i64 attr containing the number of leading arguments that
     # participate in staged specialization. Remaining arguments form the
@@ -6129,6 +6143,10 @@ class RegionBranchInterface(NamedTuple):
     # Region entered when a Boolean selector is false. None when the selector
     # has keyed or otherwise non-Boolean branch semantics.
     false_region: str | None = None
+
+    # Sorted unique integer keys for a region table. The required first
+    # region handles a miss and the variadic regions follow in key order.
+    case_keys: str | None = None
 
 
 _DEFAULT_INTERFACE_FIELD = object()
@@ -6849,6 +6867,8 @@ class Op:
         and only publishes its own results. Publications include extensions and
         retained numeric origins; execution context and independently changing
         values are separate dependencies.
+    source_function_types: Element types for which target policy can realize this
+        unary operation with a private source function.
     invocation_input: Whether this pure zero-operand query reads a stable value
         from the current execution invocation that helpers can receive as an
         ordinary argument. The operation kind, attributes, and result type
@@ -6886,6 +6906,7 @@ class Op:
     facts: str = ""  # C function name for fact inference, or "".
     facts_from_operands: bool = False
     invocation_input: bool = False
+    source_function_types: tuple[ScalarTypeKind, ...] = ()
     type_transfer: str = ""  # C function name for semantic type transfer, or "".
     condition_refinement: ConditionRefinement | None = None
     execution_condition: ExecutionCondition | None = None
@@ -6931,6 +6952,7 @@ class Op:
         facts: str = "",
         facts_from_operands: bool = False,
         invocation_input: bool = False,
+        source_function_types: tuple[ScalarTypeKind, ...] = (),
         type_transfer: str = "",
         condition_refinement: ConditionRefinement | None = None,
         execution_condition: ExecutionCondition | None = None,
@@ -7084,6 +7106,11 @@ class Op:
                 "and closed enum parameters"
             )
         object.__setattr__(self, "invocation_input", invocation_input)
+        if source_function_types and (len(operands) != 1 or len(results) != 1):
+            raise ValueError(
+                f"{name}: source function candidates require one operand and one result"
+            )
+        object.__setattr__(self, "source_function_types", source_function_types)
         object.__setattr__(self, "type_transfer", type_transfer)
         object.__setattr__(self, "condition_refinement", condition_refinement)
         object.__setattr__(self, "execution_condition", execution_condition)

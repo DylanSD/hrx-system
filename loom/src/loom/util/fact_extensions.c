@@ -862,6 +862,18 @@ bool loom_value_fact_table_facts_equal_for_type(
 // Fact extensions
 //===----------------------------------------------------------------------===//
 
+// Each numeric property holds on every lane. Topology and floating sign
+// share storage, so only a floating element can contribute the sign bit.
+static void loom_value_facts_project_float_elements(loom_value_facts_t element,
+                                                    loom_value_facts_t* out) {
+  if (loom_value_facts_is_float(element)) {
+    out->flags |= element.flags & (LOOM_VALUE_FACT_FLOAT_PREDICATE_MASK |
+                                   LOOM_VALUE_FACT_FLOAT_SIGN_CLEAR);
+    loom_value_facts_set_exact_float_types(
+        out, loom_value_facts_exact_float_types(element));
+  }
+}
+
 iree_status_t loom_value_facts_make_uniform_element(
     loom_fact_context_t* context, loom_value_facts_t element,
     loom_value_facts_t* out) {
@@ -869,11 +881,7 @@ iree_status_t loom_value_facts_make_uniform_element(
   entry.kind = LOOM_VALUE_FACT_EXTENSION_UNIFORM_ELEMENT;
   entry.payload.uniform_element.element = element;
   IREE_RETURN_IF_ERROR(loom_value_facts_make_extension(context, &entry, out));
-  out->flags |= element.flags & LOOM_VALUE_FACT_FLOAT_PREDICATE_MASK;
-  if (loom_value_facts_is_float(element)) {
-    loom_value_facts_set_exact_float_types(
-        out, loom_value_facts_exact_float_types(element));
-  }
+  loom_value_facts_project_float_elements(element, out);
   return iree_ok_status();
 }
 
@@ -887,6 +895,41 @@ bool loom_value_facts_query_uniform_element(
   }
   if (out) {
     *out = entry->payload.uniform_element;
+  }
+  return true;
+}
+
+bool loom_value_facts_all_positive_normal_finite(
+    const loom_fact_context_t* context, loom_type_t type,
+    loom_value_facts_t facts) {
+  const loom_scalar_type_t element_type = loom_type_element_type(type);
+  if (loom_value_facts_prove_positive_normal_finite(element_type, facts)) {
+    return true;
+  }
+  if (loom_type_is_scalar(type) || context == NULL) {
+    return false;
+  }
+
+  loom_value_fact_uniform_element_t uniform = {0};
+  if (loom_value_facts_query_uniform_element(context, facts, &uniform)) {
+    return loom_value_facts_prove_positive_normal_finite(element_type,
+                                                         uniform.element);
+  }
+
+  uint64_t element_count = 0;
+  if (!loom_type_static_element_count(type, &element_count)) {
+    return false;
+  }
+  loom_value_fact_small_static_lanes_t lanes = {0};
+  if (!loom_value_facts_query_small_static_lanes(context, facts, &lanes) ||
+      lanes.count != element_count) {
+    return false;
+  }
+  for (iree_host_size_t i = 0; i < lanes.count; ++i) {
+    if (!loom_value_facts_prove_positive_normal_finite(element_type,
+                                                       lanes.lanes[i])) {
+      return false;
+    }
   }
   return true;
 }
@@ -908,11 +951,7 @@ iree_status_t loom_value_facts_make_small_static_lanes(
     for (iree_host_size_t i = 1; i < lanes.count; ++i) {
       common.flags &= lanes.lanes[i].flags;
     }
-    out->flags |= common.flags & LOOM_VALUE_FACT_FLOAT_PREDICATE_MASK;
-    if (loom_value_facts_is_float(*out)) {
-      loom_value_facts_set_exact_float_types(
-          out, loom_value_facts_exact_float_types(common));
-    }
+    loom_value_facts_project_float_elements(common, out);
   }
   return iree_ok_status();
 }
@@ -1071,6 +1110,9 @@ bool loom_value_fact_vector_iota_bounds(loom_value_fact_vector_iota_t iota,
 bool loom_value_facts_query_vector_integer_bounds(
     const loom_fact_context_t* context, loom_value_facts_t facts,
     uint64_t maximum_lane_count, int64_t* out_lower, int64_t* out_upper) {
+  if (facts.extension_id == LOOM_VALUE_FACT_EXTENSION_ID_NONE) {
+    return loom_value_facts_bounded_integer_range(facts, out_lower, out_upper);
+  }
   const loom_value_fact_extension_entry_t* entry =
       loom_value_facts_lookup_extension(context, facts);
   if (!entry) {
@@ -1170,6 +1212,23 @@ bool loom_value_facts_query_encoding_summary(
     *out = entry->payload.encoding_summary;
   }
   return true;
+}
+
+loom_value_fact_memory_space_t loom_value_facts_reference_memory_space(
+    const loom_fact_context_t* context, loom_value_facts_t facts) {
+  const loom_value_fact_extension_entry_t* entry =
+      loom_value_facts_lookup_extension(context, facts);
+  if (entry) {
+    switch (entry->kind) {
+      case LOOM_VALUE_FACT_EXTENSION_BUFFER_REFERENCE:
+        return entry->payload.buffer_reference.memory_space;
+      case LOOM_VALUE_FACT_EXTENSION_VIEW_REFERENCE:
+        return entry->payload.view_reference.memory_space;
+      default:
+        break;
+    }
+  }
+  return LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN;
 }
 
 iree_status_t loom_value_facts_make_buffer_reference(
@@ -1526,19 +1585,8 @@ iree_status_t loom_value_fact_table_widen_for_type(
     // Classifications have finite height. Retained intervals do not: a loop
     // can expand one endpoint on every visit. Keep a stable interval, but
     // forget changing bounds after the two precise feedback rounds above.
-    const loom_scalar_type_t scalar_type = loom_type_element_type(type);
-    double previous_lo = 0.0;
-    double previous_hi = 0.0;
-    double next_lo = 0.0;
-    double next_hi = 0.0;
-    const bool previous_has_range = loom_value_facts_as_float_range(
-        scalar_type, previous, &previous_lo, &previous_hi);
-    const bool next_has_range =
-        loom_value_facts_as_float_range(scalar_type, next, &next_lo, &next_hi);
-    if ((previous_has_range || next_has_range) &&
-        (previous_has_range != next_has_range ||
-         previous.range_lo != next.range_lo ||
-         previous.range_hi != next.range_hi)) {
+    if (previous.range_lo != next.range_lo ||
+        previous.range_hi != next.range_hi) {
       loom_value_facts_drop_float_range(out_facts);
     }
   } else {

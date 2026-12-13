@@ -651,6 +651,45 @@ TEST_F(HipModuleLibraryExecutionTest, FailedModuleLoadsClearOutputHandles) {
 }
 
 TEST_F(HipModuleLibraryExecutionTest,
+       MatchingImagesContributeExactlyOneExecutableEach) {
+  hipModule_t single_module = nullptr;
+  ASSERT_EQ(hipSuccess, api_.module_load_data_ex(
+                            &single_module, executable_image_.file->data,
+                            /*option_count=*/0, /*options=*/nullptr,
+                            /*option_values=*/nullptr));
+  unsigned int single_function_count = 0;
+  ASSERT_EQ(hipSuccess, api_.module_get_function_count(&single_function_count,
+                                                       single_module));
+  ASSERT_GT(single_function_count, 0u);
+  ASSERT_EQ(hipSuccess, api_.module_unload(single_module));
+
+  const std::string triple =
+      "hipv4-amdgcn-amd-amdhsa--" + executable_image_.target_key;
+  const std::vector<uint8_t> image(
+      executable_image_.file->data,
+      executable_image_.file->data + executable_image_.file->size);
+  constexpr unsigned int kBundledImageCount = 5;
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
+  entries.reserve(kBundledImageCount);
+  for (unsigned int i = 0; i < kBundledImageCount; ++i) {
+    entries.emplace_back(triple, image);
+  }
+  std::vector<uint8_t> bundle = MakeBundle(entries);
+  hipModule_t bundled_module = nullptr;
+  ASSERT_EQ(hipSuccess,
+            api_.module_load_data_ex(&bundled_module, bundle.data(),
+                                     /*option_count=*/0, /*options=*/nullptr,
+                                     /*option_values=*/nullptr));
+  std::fill(bundle.begin(), bundle.end(), uint8_t{0xA5});
+
+  unsigned int bundled_function_count = 0;
+  EXPECT_EQ(hipSuccess, api_.module_get_function_count(&bundled_function_count,
+                                                       bundled_module));
+  EXPECT_EQ(kBundledImageCount * single_function_count, bundled_function_count);
+  EXPECT_EQ(hipSuccess, api_.module_unload(bundled_module));
+}
+
+TEST_F(HipModuleLibraryExecutionTest,
        ModuleAndLazyLibraryMetadataUseNativeArgumentLayout) {
   hipModule_t module = nullptr;
   ASSERT_EQ(hipSuccess,
@@ -1096,6 +1135,12 @@ TEST_F(HipModuleLibraryExecutionTest,
   ASSERT_NE(nullptr, captured_params.extra);
   ASSERT_EQ(hipSuccess,
             api_.graph_kernel_node_set_params(exact_node, &captured_params));
+  // The public grid describes two groups but cannot express the 36 active
+  // workitems in the last group. Edits must preserve the captured extent.
+  hipKernelNodeParams changed_grid = captured_params;
+  changed_grid.gridDim.x = 1;
+  ASSERT_EQ(hipErrorInvalidValue,
+            api_.graph_kernel_node_set_params(exact_node, &changed_grid));
 
   hipGraphExec_t exact_exec = nullptr;
   ASSERT_EQ(hipSuccess, api_.graph_instantiate(&exact_exec, exact_graph,
@@ -1104,6 +1149,10 @@ TEST_F(HipModuleLibraryExecutionTest,
                                                /*log_buffer_size=*/0));
   ASSERT_EQ(hipSuccess, api_.graph_exec_kernel_node_set_params(
                             exact_exec, exact_node, &captured_params));
+  hipKernelNodeParams changed_block = captured_params;
+  changed_block.blockDim.x = 32;
+  ASSERT_EQ(hipErrorInvalidValue, api_.graph_exec_kernel_node_set_params(
+                                      exact_exec, exact_node, &changed_block));
   ASSERT_EQ(hipSuccess, api_.memcpy(output, zeros.data(), sizeof(zeros),
                                     hipMemcpyHostToDevice));
   ASSERT_EQ(hipSuccess, api_.graph_launch(exact_exec, capture_stream));

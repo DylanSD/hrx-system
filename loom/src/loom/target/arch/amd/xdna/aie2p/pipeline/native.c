@@ -13,6 +13,7 @@
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/refill.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/semaphores.h"
 #include "loom/target/arch/amd/xdna/aie2p/pipeline/storage.h"
+#include "loom/target/arch/amd/xdna/array/invocation.h"
 #include "loom/target/arch/amd/xdna/error_catalog.h"
 #include "loom/target/function_version.h"
 #include "loom/util/fact_extensions.h"
@@ -20,14 +21,7 @@
 iree_status_t loom_aie2p_native_reject(
     const loom_aie2p_native_context_t* context, const loom_op_t* op,
     iree_string_view_t requirement) {
-  const loom_diagnostic_param_t params[] = {loom_param_string(requirement)};
-  const loom_diagnostic_emission_t emission = {
-      .op = op,
-      .error = LOOM_ERR_XDNA_051,
-      .params = params,
-      .param_count = IREE_ARRAYSIZE(params),
-  };
-  return iree_diagnostic_emit(context->pass->diagnostic_emitter, &emission);
+  return loom_xdna_worker_reject(context->pass, op, requirement);
 }
 
 static iree_status_t loom_aie2p_native_inventory(
@@ -41,17 +35,9 @@ static iree_status_t loom_aie2p_native_inventory(
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(arena, tile_count,
                                                  sizeof(*context->pool_tiles),
                                                  (void**)&context->pool_tiles));
-  loom_pipeline_resource_pool_t* pools = NULL;
-  loom_pipeline_resource_memory_t* memories = NULL;
-  uint64_t* coordinates = NULL;
-  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      arena, tile_count, sizeof(*pools), (void**)&pools));
-  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      arena, tile_count, sizeof(*memories), (void**)&memories));
-  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      arena, tile_count, 2 * sizeof(*coordinates), (void**)&coordinates));
-  context->inventory.pools = pools;
-  context->inventory.memories = memories;
+  IREE_RETURN_IF_ERROR(
+      loom_xdna_array_inventory(family, arena, &context->inventory));
+  uint32_t next_pool = 0;
   for (uint16_t column = 0; column < family->column_count; ++column) {
     for (uint16_t row = 0; row < family->row_count; ++row) {
       loom_aie2p_native_tile_t* tile =
@@ -60,26 +46,15 @@ static iree_status_t loom_aie2p_native_inventory(
       *tile = (loom_aie2p_native_tile_t){.coordinate = {column, row},
                                          .pool_index = UINT32_MAX};
       tile->facts = loom_xdna_array_tile_facts(family, tile->coordinate);
-      if (tile->facts->kind == LOOM_XDNA_TILE_KIND_SHIM_NOC) {
+      if (!tile->facts->memory.local_capacity) {
         continue;
       }
       tile->memory_layout = tile->facts->kind == LOOM_XDNA_TILE_KIND_MEMORY
                                 ? &loom_aie2p_sram_memory
                                 : &loom_aie2p_compute_memory;
-      const uint32_t pool = (uint32_t)context->inventory.pool_count++;
+      const uint32_t pool = next_pool++;
       tile->pool_index = pool;
       context->pool_tiles[pool] = tile;
-      pools[pool] = (loom_pipeline_resource_pool_t){
-          .memory_space = LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP,
-          .byte_capacity = tile->facts->memory.local_capacity};
-      IREE_RETURN_IF_ERROR(loom_source_storage_packing_allocate(
-          (loom_source_storage_packing_interference_callback_t){0}, NULL, 0,
-          arena, &pools[pool].packing));
-      coordinates[pool * 2] = column;
-      coordinates[pool * 2 + 1] = row;
-      memories[pool] = (loom_pipeline_resource_memory_t){
-          .coordinates = &coordinates[pool * 2], .rank = 2, .pool_index = pool};
-      ++context->inventory.memory_count;
     }
   }
   return iree_ok_status();
@@ -104,30 +79,18 @@ static iree_status_t loom_aie2p_native_select_channels(
           IREE_SV("invocation-owned on-chip channel storage"));
     }
     const loom_pipeline_channel_geometry_t* geometry = source->geometry;
-    int64_t offset = 0;
-    uint64_t extent = 0;
-    if (!geometry ||
-        !loom_value_facts_as_exact_i64(source->storage.base_byte_offset,
-                                       &offset) ||
-        offset < 0 || geometry->slot_bit_stride % 8 ||
-        geometry->record_bit_span % 8 ||
-        !iree_checked_mul_u64(source->capacity - 1,
-                              geometry->slot_bit_stride / 8, &extent) ||
-        !iree_checked_add_u64(extent, geometry->record_bit_span / 8, &extent) ||
-        (uint64_t)offset > allocation->source->byte_length ||
-        extent > allocation->source->byte_length - (uint64_t)offset ||
-        geometry->slot_bit_stride / 8 > UINT32_MAX ||
-        allocation->byte_offset > UINT32_MAX - (uint64_t)offset) {
+    loom_xdna_channel_storage_t storage;
+    if (!loom_xdna_channel_storage(occurrence, &storage)) {
       return loom_aie2p_native_reject(
           context, source->binding,
           IREE_SV("specialized byte-addressable channel slot geometry"));
     }
     context->channels[i] = (loom_aie2p_native_channel_t){
         .source = source,
-        .pool_index = allocation->source->pool_index,
-        .byte_offset = (uint32_t)(allocation->byte_offset + (uint64_t)offset),
-        .byte_stride = (uint32_t)(geometry->slot_bit_stride / 8),
-        .record_byte_length = (uint32_t)(geometry->record_bit_span / 8),
+        .pool_index = storage.pool,
+        .byte_offset = storage.offset,
+        .byte_stride = storage.stride,
+        .record_byte_length = storage.length,
         .record_dense = geometry->record_dense,
         .slots_may_alias = !geometry->slots_disjoint,
         .balance = {.worker = UINT32_MAX, .exact = true, .balanced = true},
@@ -472,40 +435,69 @@ static iree_status_t loom_aie2p_native_configure_channels(
   return iree_ok_status();
 }
 
-static bool loom_aie2p_native_can_repeat(
+// An independent external transfer can run entirely on a pair of DMA
+// engines. Their local FIFO exchange and external completion can occur at
+// different times in either direction.
+static bool loom_aie2p_native_select_autonomous_transfer(
     const loom_aie2p_native_context_t* context,
     const loom_pipeline_realization_t* realization,
-    const loom_pipeline_worker_t* source, loom_aie2p_native_worker_t* worker) {
+    iree_host_size_t worker_index) {
+  const loom_pipeline_worker_t* source = &realization->workers[worker_index];
+  loom_aie2p_native_worker_t* worker = &context->workers[worker_index];
   const loom_pipeline_transport_t* transport = &source->transport;
-  if (!transport->input || transport->input->phase_count != 1 ||
-      transport->input->phases[0].source_capture_count ||
-      transport->input->acquisition || !transport->sources_stable ||
-      transport->repetitions < 2) {
+  const loom_pipeline_transport_phase_t* phase =
+      loom_pipeline_transport_single_phase(transport);
+  if (!phase || phase->capture_count || !transport->repetitions) {
     return false;
   }
-  const loom_pipeline_transport_input_phase_t* input =
-      &transport->input->phases[0];
-  const loom_movement_request_t* request = &input->transfer->request;
-  if (request->source.memory_space != LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL ||
-      request->dest.memory_space != LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP) {
+  const bool ingress = transport->input != NULL;
+  const loom_movement_request_t* request = &phase->transfer->request;
+  const loom_movement_endpoint_t* external =
+      ingress ? &request->source : &request->dest;
+  const loom_movement_endpoint_t* local =
+      ingress ? &request->dest : &request->source;
+  if (external->memory_space != LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL ||
+      local->memory_space != LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP) {
     return false;
   }
   const loom_aie2p_native_channel_t* channel = loom_aie2p_native_channel(
-      context, realization, input->reservation->channel);
-  // Consumer completion observes every DMA publication, and therefore the last
-  // external read and local write, before the invocation can retire storage.
-  // Egress must instead observe global-write completion before releasing its
-  // source slot: a subsequent reservation can observe the external output.
-  if (channel->cursor.writer.shared ||
-      !loom_aie2p_native_cursor_has_exact_admissions(&channel->cursor.reader,
-                                                     transport->repetitions)) {
+      context, realization, phase->admission->channel);
+  const loom_aie2p_native_cursor_t* owner =
+      ingress ? &channel->cursor.writer : &channel->cursor.reader;
+  const loom_aie2p_native_cursor_t* peer =
+      ingress ? &channel->cursor.reader : &channel->cursor.writer;
+  if (owner->shared || !loom_aie2p_native_cursor_has_exact_admissions(
+                           peer, transport->repetitions)) {
     return false;
   }
-  const int64_t begin = input->source_byte_offset;
-  const int64_t stride = input->source_byte_stride;
-  const uint64_t period = input->period;
   const loom_xdna_dma_facts_t* local_dma =
       &context->pool_tiles[channel->pool_index]->facts->dma;
+  if (!ingress) {
+    // Returning a local slot can precede the external write only if no
+    // worker can observe that write. The root joins the last shim task.
+    // Stay within one local descriptor so replacing a core-issued transfer
+    // cannot consume another stream's descriptor budget.
+    if (!transport->destination_exclusive || !channel->balance.balanced ||
+        realization->invocations.workers[worker_index].invocation->ordinal ||
+        channel->replay.record_count ||
+        phase->transfers > (uint64_t)local_dma->maximum_task_repeat_count *
+                               local_dma->task_queue_depth) {
+      return false;
+    }
+  } else if (transport->repetitions == 1) {
+    // A sole root reservation starts with an empty FIFO. Balanced ownership
+    // puts the matching read in the same invocation. There is no earlier
+    // slot release or child activation for the shim read to overtake.
+    if (realization->invocations.workers[worker_index].invocation->ordinal ||
+        !channel->balance.balanced) {
+      return false;
+    }
+  } else if (!transport->sources_stable) {
+    // The shim can read a later record before its local slot is free.
+    return false;
+  }
+  const int64_t begin = phase->base_byte_offset;
+  const int64_t stride = phase->byte_stride;
   const loom_xdna_dma_facts_t* shim_dma =
       &context
            ->tiles[loom_xdna_array_physical_tile_index(
@@ -516,14 +508,14 @@ static bool loom_aie2p_native_can_repeat(
   if (channel->replay.record_count &&
       ((uint64_t)request->transferred_byte_count !=
            channel->record_byte_length ||
-       input->destination_byte_offset != 0 ||
+       phase->record_byte_offset != 0 ||
        stride != channel->record_byte_length ||
        transport->repetitions % channel->replay.record_count)) {
     return false;
   }
-  const uint32_t capacity =
-      channel->replay.record_count ? 1 : channel->source->capacity;
+  const uint32_t capacity = loom_aie2p_native_dma_slots(channel);
   const uint32_t byte_stride = capacity > 1 ? channel->byte_stride : 0;
+  loom_storage_geometry_t record;
   if (begin < 0 || begin > UINT32_MAX || stride < 0 || stride > UINT32_MAX ||
       transport->repetitions > UINT32_MAX ||
       capacity > (UINT64_C(1) << local_dma->iteration_bits) ||
@@ -531,9 +523,14 @@ static bool loom_aie2p_native_can_repeat(
       (stride % shim_dma->transfer_length_granularity) ||
       byte_stride / local_dma->transfer_length_granularity >
           (UINT64_C(1) << local_dma->step_size_bits) ||
-      !loom_aie2p_native_select_ingress_descriptor(
-          context, source, request, (uint32_t)stride,
-          (uint32_t)transport->repetitions, (uint32_t)period, worker)) {
+      !loom_storage_geometry_query(&source->facts.context, context->code.module,
+                                   external->type, &record) ||
+      !loom_aie2p_native_encode_shim_sequence(
+          context->family, &record, shim_dma,
+          (uint32_t)request->transferred_byte_count, (uint32_t)stride,
+          (uint32_t)transport->repetitions, (uint32_t)phase->period,
+          worker->repetition.shim_words,
+          &worker->repetition.shim_repetitions)) {
     return false;
   }
   worker->repetition.count = (uint32_t)transport->repetitions;
@@ -779,12 +776,12 @@ static iree_status_t loom_aie2p_native_select(
       continue;
     }
     bool configure = false;
-    bool repeat = false;
+    bool autonomous = false;
     if (source->transport.steps && !source->channel_repeat) {
       loom_local_value_domain_restore(&source->value_domain);
-      repeat =
-          loom_aie2p_native_can_repeat(context, realization, source, worker);
-      configure = !repeat && !configuration_used &&
+      autonomous =
+          loom_aie2p_native_select_autonomous_transfer(context, realization, i);
+      configure = !autonomous && !configuration_used &&
                   loom_aie2p_native_can_configure(context, realization, source);
       loom_local_value_domain_release(&source->value_domain);
     }
@@ -798,7 +795,7 @@ static iree_status_t loom_aie2p_native_select(
       IREE_RETURN_IF_ERROR(status);
       continue;
     }
-    if (repeat) {
+    if (autonomous) {
       worker->execution = LOOM_AIE2P_NATIVE_EXECUTION_DMA;
       continue;
     }
@@ -993,12 +990,11 @@ iree_status_t loom_aie2p_pipeline_realize(loom_pass_t* pass,
   const loom_aie2p_target_facts_t* target = loom_aie2p_target_facts_cast(
       loom_target_function_version_target_facts(pass->function_version));
   loom_aie2p_native_context_t context = {.pass = pass, .target = target};
-  if (!target || !target->device_profile) {
+  if (!target || !target->deployment) {
     return loom_aie2p_native_reject(&context, function.op,
                                     IREE_SV("an exact deployment profile"));
   }
-  context.family =
-      loom_xdna_device_profile_array_family(target->device_profile);
+  context.family = loom_aie2p_deployment_array(target->deployment);
   IREE_RETURN_IF_ERROR(loom_aie2p_native_inventory(&context));
   IREE_RETURN_IF_ERROR(
       loom_aie2p_worker_builder_initialize(module, pass->arena, &context.code));

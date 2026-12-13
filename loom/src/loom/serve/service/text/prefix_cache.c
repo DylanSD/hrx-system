@@ -415,9 +415,18 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
   return selected;
 }
 
+static uint64_t loom_serve_text_prefix_cache_next_serial(
+    loom_serve_text_prefix_cache_t* cache) {
+  ++cache->serial;
+  if (!cache->serial) {
+    ++cache->serial;
+  }
+  return cache->serial;
+}
+
 void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
                                         loom_serve_text_prefix_entry_t* entry) {
-  const uint64_t serial = ++cache->serial;
+  const uint64_t serial = loom_serve_text_prefix_cache_next_serial(cache);
   entry->serial = serial;
   ++cache->stats.hits;
   cache->stats.hit_tokens += entry->count;
@@ -443,6 +452,37 @@ static void loom_serve_text_prefix_detach(
     entry->pinned = false;
     --cache->pins.count;
   }
+}
+
+static loom_serve_text_prefix_reference_t loom_serve_text_prefix_reference(
+    const loom_serve_text_prefix_entry_t* entry) {
+  return entry ? (loom_serve_text_prefix_reference_t){
+                     .entry = entry,
+                     .incarnation = entry->incarnation,
+                     .serial = entry->serial,
+                 }
+               : (loom_serve_text_prefix_reference_t){0};
+}
+
+void loom_serve_text_prefix_request_initialize(
+    const loom_serve_text_prefix_entry_t* restored_entry,
+    loom_serve_text_prefix_request_t* out_request) {
+  *out_request = (loom_serve_text_prefix_request_t){
+      .restored = loom_serve_text_prefix_reference(restored_entry)};
+}
+
+static bool loom_serve_text_prefix_reference_matches(
+    const loom_serve_text_prefix_reference_t* reference,
+    const loom_serve_text_prefix_entry_t* entry) {
+  return reference->entry == entry && entry && entry->state &&
+         reference->incarnation == entry->incarnation;
+}
+
+static bool loom_serve_text_prefix_reference_unchanged(
+    const loom_serve_text_prefix_reference_t* reference,
+    const loom_serve_text_prefix_entry_t* entry) {
+  return loom_serve_text_prefix_reference_matches(reference, entry) &&
+         reference->serial == entry->serial;
 }
 
 void loom_serve_text_prefix_cache_release(
@@ -478,12 +518,14 @@ void loom_serve_text_prefix_cache_select_reclaimable(
 // eligible endpoint has descendants, the least recently used of those.
 static loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_oldest(
     loom_serve_text_prefix_cache_t* cache,
-    const loom_serve_text_prefix_entry_t* protected_entry) {
+    const loom_serve_text_prefix_entry_t* protected_entry,
+    const loom_serve_text_prefix_entry_t* preserved_entry) {
   loom_serve_text_prefix_entry_t* leaf = NULL;
   loom_serve_text_prefix_entry_t* inner = NULL;
   for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
-    if (!loom_serve_text_prefix_cache_eligible(entry, protected_entry)) {
+    if (entry == preserved_entry ||
+        !loom_serve_text_prefix_cache_eligible(entry, protected_entry)) {
       continue;
     }
     if (!entry->node || !entry->node->below) {
@@ -499,7 +541,7 @@ bool loom_serve_text_prefix_cache_evict(
     loom_serve_text_prefix_cache_t* cache,
     const loom_serve_text_prefix_entry_t* protected_entry) {
   loom_serve_text_prefix_entry_t* entry =
-      loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+      loom_serve_text_prefix_cache_oldest(cache, protected_entry, NULL);
   if (!entry) {
     return false;
   }
@@ -554,21 +596,38 @@ static void loom_serve_text_prefix_attach(
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start,
+    iree_host_size_t capture_start, iree_host_size_t extension_start,
+    loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool force,
     bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
+  // batching/: a requested shared-prefix boundary (force) is captured at its
+  // exact count regardless of the natural-frontier thresholds below.
+  if (!force && count < capture_start) {
+    return iree_ok_status();
+  }
+  // A successfully captured frontier keeps the request on the semantic late
+  // threshold even if ordinary cache pressure evicts that endpoint meanwhile.
+  // This avoids turning every smaller physical cut into a new LRU capture.
+  if (!force && request->created.entry && count < extension_start) {
+    return iree_ok_status();
+  }
   // Include equality when checking ancestors; admission itself is strict.
-  const loom_serve_text_prefix_entry_t* ancestor =
+  loom_serve_text_prefix_entry_t* ancestor =
       loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
+  // A restored descendant advances only while a shallower checkpoint remains.
+  const loom_serve_text_prefix_entry_t* predecessor = NULL;
+  if (ancestor && cache->count == cache->capacity) {
+    predecessor =
+        loom_serve_text_prefix_cache_find(cache, chat, ancestor->count, tokens);
+  }
   if (force) {
     if (ancestor && ancestor->count == count) {
       return iree_ok_status();
     }
   } else if (ancestor &&
-             (cache->count == cache->capacity || count < extension_start ||
-              ancestor->count >= extension_start)) {
+             (count < extension_start || ancestor->count >= extension_start)) {
     return iree_ok_status();
   }
   // Byte budget: evict least recently used leaves until the new endpoint (one
@@ -583,7 +642,7 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_measure(cache);
     while (cache->memory.used + added > cache->memory.budget) {
       loom_serve_text_prefix_entry_t* victim =
-          loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+          loom_serve_text_prefix_cache_oldest(cache, protected_entry, NULL);
       if (!victim) break;
       if (loom_serve_text_prefix_trace()) {
         fprintf(stderr, "PTRACE evict budget count=%zu\n",
@@ -605,8 +664,38 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     }
   }
   bool replaced = false;
-  if (!entry) {
-    entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+  if (!entry && force) {
+    // batching/: a requested shared-prefix boundary takes the least recently
+    // used eligible endpoint (leaves first) even when an ancestor exists.
+    entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry, NULL);
+    replaced = entry != NULL;
+  } else if (!entry) {
+    const bool created = ancestor && loom_serve_text_prefix_reference_unchanged(
+                                         &request->created, ancestor);
+    const bool restored = ancestor && loom_serve_text_prefix_reference_matches(
+                                          &request->restored, ancestor);
+    const bool unchanged_restored =
+        restored && loom_serve_text_prefix_reference_unchanged(
+                        &request->restored, ancestor);
+    if (created || (predecessor && unchanged_restored)) {
+      // Advance only the exact unchanged request-associated frontier. A
+      // restored descendant additionally leaves its predecessor in place.
+      if (!loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
+        return iree_ok_status();
+      }
+      entry = ancestor;
+    } else if (restored && !predecessor) {
+      // Preserve the shared root this request restored and let its late
+      // frontier replace the least recently used independent branch.
+      entry =
+          loom_serve_text_prefix_cache_oldest(cache, protected_entry, ancestor);
+    } else if (!ancestor) {
+      entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry, NULL);
+    } else {
+      // Matching tokens do not establish cache-entry ownership. The ancestor
+      // was shared, replaced, or appeared after this request was admitted.
+      return iree_ok_status();
+    }
     replaced = entry != NULL;
   }
   if (!entry) {
@@ -635,12 +724,14 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   }
   status = loom_serve_text_row_submit_pin(row, &entry->state, out_frontier);
   if (iree_status_is_ok(status) && entry->state) {
+    entry->incarnation = loom_serve_text_prefix_cache_next_serial(cache);
     entry->tokens = copy;
     entry->count = count;
     entry->media = media;
     entry->adapter = chat->adapter_key;
-    entry->serial = ++cache->serial;
+    entry->serial = entry->incarnation;
     ++cache->count;
+    request->created = loom_serve_text_prefix_reference(entry);
     ++cache->stats.captures;
     loom_serve_text_prefix_attach(cache, entry);
     if (loom_serve_text_prefix_trace()) {
@@ -666,7 +757,8 @@ iree_host_size_t loom_serve_text_prefix_cache_observe(
   ++cache->stats.lookups;
   node_t* leaf = NULL;
   if (!iree_status_is_ok(loom_serve_text_prefix_insert(
-          cache, adapter, count, tokens, ++cache->serial, &leaf))) {
+          cache, adapter, count, tokens,
+          loom_serve_text_prefix_cache_next_serial(cache), &leaf))) {
     return 0;
   }
   iree_host_size_t found = 0;

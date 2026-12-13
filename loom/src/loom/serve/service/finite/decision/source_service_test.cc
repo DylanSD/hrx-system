@@ -148,14 +148,12 @@ class SourceDecisionServiceTest : public ::testing::Test {
     }();
     return response;
   }
-  void Accept(int client,
-              loom_serve_http_connection_t** out_connection = nullptr) {
+  void Accept(int client, loom_serve_http_claim_t** out_connection = nullptr) {
     ASSERT_FALSE(HasFatalFailure());
     const loom_serve_http_request_t* request = nullptr;
-    loom_serve_http_connection_t* connection = nullptr;
+    loom_serve_http_claim_t* connection = nullptr;
     IREE_ASSERT_OK(http_.TakeRequest(client, &connection, &request));
-    IREE_ASSERT_OK(interfaces_[0].accept(interfaces_[0].runtime.self,
-                                         connection, request, 0));
+    interfaces_[0].http.accept(interfaces_[0].http.self, connection, 0);
     if (out_connection) {
       *out_connection = connection;
     }
@@ -253,6 +251,41 @@ class SourceDecisionServiceTest : public ::testing::Test {
 const char* const kNoul =
     R"({"model":"decisions","state":"a","questions":{"truth":{"type":"noul","instructions":"???","criteria":{"false":"","true":"x"}}}})";
 
+std::string SemanticResponse(iree_string_view_t response) {
+  const std::string text(response.data, response.size);
+  const auto timings = text.rfind(R"(,"timings":)");
+  EXPECT_NE(timings, std::string::npos) << text;
+  return timings == std::string::npos ? text : text.substr(0, timings) + "}";
+}
+
+uint64_t TimingInteger(iree_string_view_t response, const char* field) {
+  uint64_t result = 0;
+  [&] {
+    iree_string_view_t timings;
+    IREE_ASSERT_OK(
+        iree_json_lookup_object_value(response, IREE_SV("timings"), &timings));
+    iree_string_view_t value;
+    IREE_ASSERT_OK(iree_json_lookup_object_value(
+        timings, iree_make_cstring_view(field), &value));
+    IREE_ASSERT_OK(iree_json_parse_uint64(value, &result));
+  }();
+  return result;
+}
+
+double TimingDecimal(iree_string_view_t response, const char* field) {
+  double result = 0;
+  [&] {
+    iree_string_view_t timings;
+    IREE_ASSERT_OK(
+        iree_json_lookup_object_value(response, IREE_SV("timings"), &timings));
+    iree_string_view_t value;
+    IREE_ASSERT_OK(iree_json_lookup_object_value(
+        timings, iree_make_cstring_view(field), &value));
+    IREE_ASSERT_OK(iree_json_parse_double(value, &result));
+  }();
+  return result;
+}
+
 void CheckSingleNoulResponse(const std::string& response) {
   SCOPED_TRACE(response);
   ASSERT_EQ(response.find("HTTP/1.1 200"), 0u);
@@ -297,12 +330,14 @@ TEST_F(SourceDecisionServiceTest, PreflightRejectionsHaveOneRequestLifetime) {
   for (const auto& test : cases) {
     const int client = Send(kNoul, test.target, test.method, test.content_type);
     ASSERT_NO_FATAL_FAILURE(Accept(client));
+    const std::string body = std::string("{\"error\":{\"message\":\"") +
+                             test.message +
+                             "\",\"type\":\"finite_request_error\"}}";
     EXPECT_EQ(Read(client),
               std::string("HTTP/1.1 ") + test.status +
-                  "\r\nContent-Type: application/json\r\nConnection: close"
-                  "\r\n\r\n{\"error\":{\"type\":\"finite_request_error\","
-                  "\"message\":\"" +
-                  test.message + "\"}}");
+                  "\r\nContent-Type: application/json\r\nContent-Length: " +
+                  std::to_string(body.size()) +
+                  "\r\nConnection: close\r\n\r\n" + body);
   }
   const auto& counters = *interfaces_[0].telemetry.counters;
   EXPECT_EQ(counters.requests, IREE_ARRAYSIZE(cases));
@@ -325,7 +360,7 @@ TEST_F(SourceDecisionServiceTest, PreflightRejectionsHaveOneRequestLifetime) {
 TEST_F(SourceDecisionServiceTest, DisconnectedPreflightRejectionRetiresClaim) {
   const int client = Send(kNoul, "/v1/systemone", "POST", "text/plain");
   const loom_serve_http_request_t* request = nullptr;
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   IREE_ASSERT_OK(http_.TakeRequest(client, &connection, &request));
   const linger reset = {1, 0};
   ASSERT_EQ(setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)),
@@ -334,12 +369,11 @@ TEST_F(SourceDecisionServiceTest, DisconnectedPreflightRejectionRetiresClaim) {
   iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* value) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(value));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(value));
       },
       connection, iree_infinite_timeout());
-  IREE_ASSERT_OK(interfaces_[0].accept(interfaces_[0].runtime.self, connection,
-                                       request, 0));
+  interfaces_[0].http.accept(interfaces_[0].http.self, connection, 0);
   const auto& counters = *interfaces_[0].telemetry.counters;
   EXPECT_EQ(counters.requests, 1u);
   EXPECT_EQ(counters.cancelled, 1u);
@@ -368,9 +402,10 @@ TEST_F(SourceDecisionServiceTest, NativePressureRejectsHttpWithoutTakingAJob) {
   ASSERT_NO_FATAL_FAILURE(Accept(client));
   EXPECT_EQ(Read(client),
             "HTTP/1.1 503 Service Unavailable\r\n"
-            "Content-Type: application/json\r\nConnection: close\r\n\r\n"
-            "{\"error\":{\"type\":\"finite_request_error\",\"message\":"
-            "\"finite admission queue is full\"}}");
+            "Content-Type: application/json\r\nContent-Length: 84\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"error\":{\"message\":\"finite admission queue is full\","
+            "\"type\":\"finite_request_error\"}}");
   EXPECT_EQ(
       interfaces_[0].snapshot(interfaces_[0].runtime.self).queued_requests,
       16u);
@@ -388,7 +423,7 @@ TEST_F(SourceDecisionServiceTest, NativePressureRejectsHttpWithoutTakingAJob) {
   EXPECT_EQ(counters.completed, 1u);
 }
 
-TEST_F(SourceDecisionServiceTest, AdmissionAllocationFailureRetiresHttpClaim) {
+TEST_F(SourceDecisionServiceTest, AdmissionAllocationFailureIsRequestLocal) {
   bool fail_allocation = false;
   const iree_allocator_t allocator = {
       &fail_allocation, [](void* self, iree_allocator_command_t command,
@@ -412,10 +447,9 @@ TEST_F(SourceDecisionServiceTest, AdmissionAllocationFailureRetiresHttpClaim) {
   fail_allocation = true;
   const int client = Send(kNoul);
   const loom_serve_http_request_t* request = nullptr;
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   IREE_ASSERT_OK(http_.TakeRequest(client, &connection, &request));
-  IREE_EXPECT_STATUS_IS(IREE_STATUS_RESOURCE_EXHAUSTED,
-                        http.accept(http.runtime.self, connection, request, 0));
+  http.http.accept(http.http.self, connection, 0);
   std::string response;
   IREE_ASSERT_OK(http_.Read(client, /*allow_empty=*/true, &response));
   EXPECT_TRUE(response.empty());
@@ -423,6 +457,24 @@ TEST_F(SourceDecisionServiceTest, AdmissionAllocationFailureRetiresHttpClaim) {
   EXPECT_EQ(counters.requests, 1u);
   EXPECT_EQ(counters.failed, 1u);
   EXPECT_EQ(counters.rejected, 0u);
+  EXPECT_EQ(counters.cancelled, 0u);
+  EXPECT_FALSE(http.runtime.vtable->is_pending(http.runtime.self));
+
+  fail_allocation = false;
+  const int next = Send(kNoul, "/v1/systemone", "POST", "text/plain");
+  IREE_ASSERT_OK(http_.TakeRequest(next, &connection, &request));
+  http.http.accept(http.http.self, connection, 0);
+  const std::string body =
+      "{\"error\":{\"message\":\"Content-Type must be application/json\","
+      "\"type\":\"finite_request_error\"}}";
+  EXPECT_EQ(Read(next),
+            "HTTP/1.1 415 Unsupported Media Type\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
+                body);
+  EXPECT_EQ(counters.requests, 2u);
+  EXPECT_EQ(counters.failed, 1u);
+  EXPECT_EQ(counters.rejected, 1u);
   EXPECT_EQ(counters.cancelled, 0u);
   EXPECT_FALSE(http.runtime.vtable->is_pending(http.runtime.self));
 }
@@ -463,7 +515,7 @@ TEST_F(SourceDecisionServiceTest, NativeAndHttpShareOneCohort) {
       << response;
 }
 
-TEST_F(SourceDecisionServiceTest, NativeJsonMatchesHttpResponseBody) {
+TEST_F(SourceDecisionServiceTest, NativeAndHttpJsonShareResponseContract) {
   iree_string_builder_t body;
   iree_string_builder_initialize(host_allocator_, &body);
   IREE_EXPECT_OK(iree_string_builder_append_cstring(&body, kNoul));
@@ -486,9 +538,35 @@ TEST_F(SourceDecisionServiceTest, NativeJsonMatchesHttpResponseBody) {
   const auto separator = http_response.find("\r\n\r\n");
   ASSERT_NE(separator, std::string::npos);
   const auto native_response = loom_service_finite_call_response(native.get());
-  EXPECT_EQ(std::string(native_response.data, native_response.size),
-            http_response.substr(separator + 4));
+  const auto http_body =
+      iree_make_string_view(http_response.data() + separator + 4,
+                            http_response.size() - separator - 4);
+  EXPECT_EQ(SemanticResponse(native_response), SemanticResponse(http_body));
   EXPECT_NE(http_response.find(R"("noul":0.25)"), std::string::npos);
+  const auto* statistics = loom_service_finite_call_statistics(native.get());
+  ASSERT_NE(statistics, nullptr);
+  EXPECT_EQ(statistics->batch_count, 1u);
+  EXPECT_EQ(statistics->batch_size_sum, 2u);
+  EXPECT_EQ(statistics->batch_size_min, 2u);
+  EXPECT_EQ(statistics->batch_size_max, 2u);
+  EXPECT_EQ(statistics->input_tokens, 0u);
+  EXPECT_EQ(statistics->output_rows, 1u);
+  EXPECT_EQ(statistics->output_bytes, 8u);
+  for (const auto body : {native_response, http_body}) {
+    EXPECT_EQ(TimingInteger(body, "batch_n"), 1u);
+    EXPECT_EQ(TimingInteger(body, "batch_size_sum"), 2u);
+    EXPECT_EQ(TimingInteger(body, "batch_size_min"), 2u);
+    EXPECT_EQ(TimingInteger(body, "batch_size_max"), 2u);
+    EXPECT_EQ(TimingInteger(body, "input_tokens"), 0u);
+    EXPECT_EQ(TimingInteger(body, "output_rows"), 1u);
+    EXPECT_EQ(TimingInteger(body, "output_bytes"), 8u);
+    for (const char* phase :
+         {"queue_ms", "prepare_ms", "specialization_ms", "admission_ms",
+          "submission_ms", "completion_wait_ms", "collection_ms",
+          "response_encode_ms", "service_ms"}) {
+      EXPECT_GE(TimingDecimal(body, phase), 0.0) << phase;
+    }
+  }
 }
 
 TEST_F(SourceDecisionServiceTest, PacksQuestionsAndRetainsResultsAcrossReset) {
@@ -500,7 +578,7 @@ TEST_F(SourceDecisionServiceTest, PacksQuestionsAndRetainsResultsAcrossReset) {
   const int b = Send(kNoul);
   ASSERT_NO_FATAL_FAILURE(Accept(b));
   const int c = Send(kNoul);
-  loom_serve_http_connection_t* cancelled = nullptr;
+  loom_serve_http_claim_t* cancelled = nullptr;
   ASSERT_NO_FATAL_FAILURE(Accept(c, &cancelled));
   const int bad = Send(
       R"({"model":"decisions","state":"a","questions":{"bad":{"type":"score","instructions":"?","criteria":["one"]}}})");
@@ -515,8 +593,8 @@ TEST_F(SourceDecisionServiceTest, PacksQuestionsAndRetainsResultsAcrossReset) {
   iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* value) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(value));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(value));
       },
       cancelled, iree_infinite_timeout());
   Drain();
@@ -680,9 +758,13 @@ TEST_F(SourceDecisionServiceTest, SharesRouterWithEmbeddingsAndRawUtilities) {
         snapshot.substr(begin, end == std::string::npos ? end : end - begin);
     EXPECT_NE(model.find(R"("variants":{"selected":)"), std::string::npos)
         << model;
+    EXPECT_NE(model.find(R"(,"count":1})"), std::string::npos) << model;
+    EXPECT_NE(model.find(R"("counters":{"requests":"1","completed":"1",)"),
+              std::string::npos)
+        << model;
     EXPECT_NE(
         model.find(
-            R"(,"count":1},"status":{"phase":"idle","queued_requests":0,"active_requests":0,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":0.000000000,"admission":"open","held_requests":0,"tokenizer_requests":0}}})"),
+            R"("status":{"phase":"idle","queued_requests":0,"active_requests":0,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":0.000000000,"admission":"open","held_requests":0,"tokenizer_requests":0})"),
         std::string::npos)
         << model;
   }

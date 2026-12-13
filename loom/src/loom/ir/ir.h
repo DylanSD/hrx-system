@@ -697,6 +697,7 @@ typedef enum loom_dialect_id_e {
   LOOM_DIALECT_CHANNEL = 0x24,
   LOOM_DIALECT_TYPE = 0x25,
   LOOM_DIALECT_REF = 0x26,
+  LOOM_DIALECT_AIE4 = 0x27,
   LOOM_DIALECT_RESERVED = 0xFF,
 } loom_dialect_id_t;
 #define LOOM_OP_KIND_UNKNOWN ((loom_op_kind_t)0)
@@ -708,7 +709,7 @@ typedef enum loom_dialect_id_e {
 
 // Maximum number of built-in dialects. Dialect IDs must be less than
 // this value. Matches the size of the dialect vtable registry array.
-#define LOOM_DIALECT_BUILTIN_COUNT_ (LOOM_DIALECT_REF + 1)
+#define LOOM_DIALECT_BUILTIN_COUNT_ (LOOM_DIALECT_AIE4 + 1)
 
 // Extracts the dialect ID (high byte) from an op kind.
 static inline uint8_t loom_op_dialect_id(loom_op_kind_t kind) {
@@ -1360,8 +1361,8 @@ typedef struct loom_func_like_vtable_t {
   // Index of the predicate list attr. LOOM_ATTR_INDEX_NONE if absent.
   uint8_t predicates_attr_index;
 
-  // Index of the provider proof-requirement array attr. LOOM_ATTR_INDEX_NONE
-  // if absent.
+  // Index of the target-requirement array attr. LOOM_ATTR_INDEX_NONE if
+  // absent.
   uint8_t requires_attr_index;
 
   // Index of the optional i64 attr counting leading arguments that participate
@@ -1552,6 +1553,10 @@ typedef struct loom_region_branch_vtable_t {
   // Region entered when a Boolean selector is false, or LOOM_REGION_INDEX_NONE
   // for keyed or otherwise non-Boolean branch semantics.
   uint8_t false_region_index;
+
+  // Sorted unique integer keys of a region table, or LOOM_ATTR_INDEX_NONE.
+  // Region 0 handles a miss. Region i + 1 handles key i.
+  uint8_t case_keys_attr_index;
 } loom_region_branch_vtable_t;
 
 // Fat reference to a region-branch op. 16 bytes, passed by value.

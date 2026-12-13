@@ -304,7 +304,7 @@ enum loom_low_lower_attr_copy_kind_e {
   LOOM_LOW_LOWER_ATTR_COPY_SOURCE_MEMORY_DYNAMIC_BYTE_STRIDE = 14,
   // Emits a source enum attribute ordinal as an i64 packet attribute.
   LOOM_LOW_LOWER_ATTR_COPY_ENUM_ORDINAL = 15,
-  // Emits the source op instance flag bitmask as an i64 packet attribute.
+  // Emits the source instance flags selected by the mask in literal_i64.
   LOOM_LOW_LOWER_ATTR_COPY_SOURCE_OP_INSTANCE_FLAGS = 16,
   // Packs contiguous integer or enum source attributes into an i64 attribute,
   // with the first source attribute occupying the least-significant bitfield.
@@ -412,7 +412,7 @@ typedef struct loom_low_lower_attr_copy_t {
   // SOURCE_MEMORY quotient and remainder rows, divisor used by
   // I64_ARRAY_ELEMENT quotient and remainder rows, the width adjustment for
   // divisor magic projections, or the low 63 bits of a packed enum-remap
-  // table, or source instance flag selected by SOURCE_OP_INSTANCE_FLAG.
+  // table, or source instance flag mask for the instance-flag projections.
   int64_t literal_i64;
   // Rule-set string reference for the target low packet attribute name.
   loom_string_ref_t target_name_string_ref;
@@ -935,11 +935,10 @@ typedef enum loom_low_lower_guard_kind_e {
   // Every finite lane must be exactly representable in the float type
   // carried by the u64 payload. Nonfinite class permissions are separate.
   LOOM_LOW_LOWER_GUARD_VALUE_EXACT_FLOAT_TYPE = 52,
-  // Every static or SSA coordinate in an indexed operand list must lie in
-  // the inclusive payload range, using retained integer facts for SSA values.
-  LOOM_LOW_LOWER_GUARD_INDEX_LIST_ELEMENTS_RANGE = 53,
   // The repeated latch consumes a block argument of its uniform loop header.
-  LOOM_LOW_LOWER_GUARD_VALUE_LOOP_CARRIED = 54,
+  LOOM_LOW_LOWER_GUARD_VALUE_LOOP_CARRIED = 53,
+  // Requires a positive, normal, finite floating operand in every lane.
+  LOOM_LOW_LOWER_GUARD_VALUE_POSITIVE_NORMAL_FINITE = 54,
   // Maximum guard kind value plus one.
   LOOM_LOW_LOWER_GUARD_COUNT_,
 } loom_low_lower_guard_kind_t;
@@ -1014,13 +1013,6 @@ typedef struct loom_low_lower_guard_t {
       // Reserved storage available to future attribute guards.
       uint16_t reserved;
     } attribute;
-    // Fields comprising a mixed static/SSA index list.
-    struct {
-      // Source operand-segment ordinal for SSA coordinates.
-      uint16_t operand_index;
-      // Source i64-array attribute ordinal containing static coordinates.
-      uint16_t attr_index;
-    } index_list;
     // Rule-set-local descriptor ref used by DESCRIPTOR_AVAILABLE guards.
     struct {
       // Descriptor table reference.

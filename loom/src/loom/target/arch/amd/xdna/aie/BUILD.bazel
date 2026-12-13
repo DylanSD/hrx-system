@@ -1,0 +1,105 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+load("//loom/build_tools/bazel:build_defs.bzl", "loom_cc_library")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["layering_check"],
+    licenses = ["notice"],
+)
+
+loom_cc_library(
+    name = "branch",
+    srcs = ["branch.c"],
+    hdrs = ["branch.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        "//loom/src/loom/codegen/low:loop_execution",
+        "//loom/src/loom/codegen/low:packet",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops/low",
+    ],
+)
+
+loom_cc_library(
+    name = "bundle",
+    hdrs = ["bundle.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = ["//runtime/src/iree/base"],
+)
+
+loom_cc_library(
+    name = "instruction",
+    hdrs = ["instruction.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        "//loom/src/loom/codegen/low:descriptors",
+        "//runtime/src/iree/base/internal",
+    ],
+)
+
+loom_cc_library(
+    name = "interleave",
+    srcs = ["interleave.c"],
+    hdrs = ["interleave.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        ":register_op",
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/ops/vector",
+        "//runtime/src/iree/base/internal",
+    ],
+)
+
+loom_cc_library(
+    name = "loop_issue",
+    hdrs = ["loop_issue.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = ["//loom/src/loom/codegen/low/schedule:physical_issue"],
+)
+
+loom_cc_library(
+    name = "matrix",
+    srcs = ["matrix.c"],
+    hdrs = ["matrix.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        ":register_op",
+        "//loom/src/loom/analysis:contract_vector",
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops/low",
+        "//loom/src/loom/ops/vector",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_library(
+    name = "register_op",
+    srcs = ["register_op.c"],
+    hdrs = ["register_op.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops/low",
+    ],
+)
+
+loom_cc_library(
+    name = "vector_memory",
+    srcs = ["vector_memory.c"],
+    hdrs = ["vector_memory.h"],
+    visibility = ["//loom/src/loom/target/arch/amd/xdna:__subpackages__"],
+    deps = [
+        "//loom/src/loom/ops/vector",
+        "//loom/src/loom/target:legalization",
+        "//loom/src/loom/transforms/vector:packet_legalization",
+        "//loom/src/loom/transforms/vector:shape_legalization",
+        "//loom/src/loom/transforms/vector:to_scalar",
+    ],
+)

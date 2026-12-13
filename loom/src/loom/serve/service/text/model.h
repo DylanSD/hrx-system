@@ -128,12 +128,17 @@ typedef struct loom_serve_text_options_t {
   // geometry converts this byte bound to token positions without committing
   // backing. Nonzero is mutually exclusive with pool_capacity.
   uint64_t cache_limit_bytes;
+  // Maximum source-declared extent of any independently reserved cache root.
+  // This is an address-space bound, independent of cache_limit_bytes' shared
+  // physical backing budget. Zero leaves the source without a reservation
+  // bound; production elastic pools always supply their qualified geometry.
+  uint64_t cache_reservation_limit_bytes;
   // Maximum distinct rows in a submitted epoch. Zero reserves no epoch
   // storage for a model used exclusively through its isolated row entry points.
   iree_host_size_t span_capacity;
-  // Maximum proposals after an anchor, strictly less than
-  // LOOM_SERVICE_TEXT_MAX_EPOCH_OUTPUTS. Zero disables drafting. The model's
-  // preparation program validates the nonzero depths it supports.
+  // Maximum proposals after an anchor. The complete verifier must fit both
+  // prefill_capacity and LOOM_SERVICE_TEXT_MAX_EPOCH_OUTPUTS. Zero disables
+  // drafting. Source preparation validates which nonzero depths it supports.
   iree_host_size_t draft_depth;
   // Device assertion classes/reporting applied to every JIT kernel pipeline.
   // Initialize structure type and size even when no checks are enabled.
@@ -172,6 +177,21 @@ enum loom_serve_text_span_flag_bits_e {
   LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE = 1u << 1,
 };
 typedef uint32_t loom_serve_text_span_flags_t;
+
+// Number of distinct token IDs that a capable source can recognize as
+// speculative-verification boundaries for one span.
+enum { LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY = 4 };
+
+// Per-first-span speculative-verification boundaries. The selected stop token
+// remains the final pending output and is not consumed into retained model
+// state. Empty records preserve ordinary greedy acceptance. Token IDs are
+// distinct, nonnegative, and different from the source terminal token.
+typedef struct loom_serve_text_verification_stops_t {
+  // Number of active token IDs in token_ids.
+  uint32_t count;
+  // Fixed-capacity token IDs; entries at and beyond count are ignored.
+  int32_t token_ids[LOOM_SERVE_TEXT_VERIFICATION_STOP_CAPACITY];
+} loom_serve_text_verification_stops_t;
 
 // One ready input span. Decode is an ordinary length-one span containing the
 // row's previously selected token; model math does not distinguish its source.
@@ -587,6 +607,10 @@ iree_host_size_t loom_serve_text_model_context_capacity(
 // Prepared proposal count after each anchor; zero disables drafting.
 iree_host_size_t loom_serve_text_model_draft_depth(
     const loom_serve_text_model_t* model);
+// Maximum verification-stop IDs accepted for each speculative span. Zero
+// means the selected source package exposes only ordinary greedy acceptance.
+iree_host_size_t loom_serve_text_model_verification_stop_capacity(
+    const loom_serve_text_model_t* model);
 // Number of distinct native endpoints reserved at model creation. Several
 // logical owners may retain one endpoint without consuming additional slots.
 iree_host_size_t loom_serve_text_model_checkpoint_capacity(
@@ -661,10 +685,47 @@ iree_host_size_t loom_serve_text_model_span_capacity(
 // destruction; it never waits or releases pins from this call. Weights,
 // commands and VM state are reused. Elastic backing grows only when activating
 // new row/page ranges; ordinary resident text work allocates no physical
-// memory. A media epoch uses one exact transient workspace root.
+// memory. A media epoch uses one exact transient workspace root. try_submit
+// reports accepted-work capacity arbitration explicitly: ACQUIRED owns the
+// invocation described above, while CAPACITY and DEFERRED submit no work and
+// acquire no model or row ownership. Reusable planning payloads may be
+// overwritten and are safe to replace on retry. The ordinary submit entry maps
+// both refusals to a terminal capacity error for callers without a scheduler.
+iree_status_t loom_serve_text_model_try_submit_epoch(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier);
+
 iree_status_t loom_serve_text_model_submit_epoch(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+// Stop-aware speculative submission. verification_stops is indexed by the
+// first-plan spans; NULL or all-empty records are exactly submit_epoch. A
+// nonempty record requires speculative work owned by that first-plan span and
+// a capable source package. If the pending anchor is already a stop, submission
+// fails before mutation so the caller can enter its controlled path directly.
+// Continuations inherit the first span's record and do not run after a stop is
+// selected.
+iree_status_t loom_serve_text_model_try_submit_epoch_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
+    const loom_serve_text_continuation_t* continuation,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_serve_text_capture_t** out_capture,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+iree_status_t loom_serve_text_model_submit_epoch_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
     const loom_serve_text_continuation_t* continuation,
     loom_serve_text_capture_t** out_capture,
     loom_runtime_execution_frontier_t* out_frontier);
@@ -688,6 +749,12 @@ iree_status_t loom_serve_text_model_epoch(loom_serve_text_model_t* model,
 iree_status_t loom_serve_text_model_verify(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_continuation_t* continuation,
+    loom_serve_text_result_t* out_results);
+iree_status_t loom_serve_text_model_verify_with_verification_stops(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+    const loom_serve_text_verification_stops_t* verification_stops,
     const loom_serve_text_continuation_t* continuation,
     loom_serve_text_result_t* out_results);
 
@@ -810,8 +877,16 @@ iree_host_size_t loom_serve_text_row_suspended_bytes(
 // The owner excludes model mutation and prediction queries until completion.
 // Position and metrics remain at their last completed boundary. Failure
 // retains accepted ownership for outer model destruction, never worker waits.
+// try_submit reports capacity arbitration explicitly and changes no row
+// submission facts on refusal. The ordinary submit entry maps either refusal
+// to a terminal capacity error.
 // The selected token is not consumed into KV/recurrent state. A later prefill
 // may discard that prediction; decode consumes it.
+iree_status_t loom_serve_text_row_try_submit_prefill(
+    loom_serve_text_row_t* row, iree_host_size_t count,
+    const int32_t* token_ids, loom_runtime_residency_admission_t* out_admission,
+    loom_runtime_execution_frontier_t* out_frontier);
+
 iree_status_t loom_serve_text_row_submit_prefill(
     loom_serve_text_row_t* row, iree_host_size_t count,
     const int32_t* token_ids, loom_runtime_execution_frontier_t* out_frontier);
@@ -820,6 +895,11 @@ iree_status_t loom_serve_text_row_submit_prefill(
 // same ownership contract as submit_prefill. The caller has consumed successful
 // completion and chosen to continue; EOS policy belongs to it. Dense storage
 // uses the source's isolated decode command, not a one-token prefill.
+iree_status_t loom_serve_text_row_try_submit_decode(
+    loom_serve_text_row_t* row,
+    loom_runtime_residency_admission_t* out_admission,
+    loom_runtime_execution_frontier_t* out_frontier);
+
 iree_status_t loom_serve_text_row_submit_decode(
     loom_serve_text_row_t* row,
     loom_runtime_execution_frontier_t* out_frontier);

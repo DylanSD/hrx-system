@@ -52,22 +52,84 @@ TEST(MathPolicyTest, ExponentialFamily) {
             loom_target_math_policy_query(entry.policy, &query, &decision);
             if (element == LOOM_SCALAR_TYPE_F32 &&
                 operation == LOOM_TARGET_MATH_OP_EXP2F) {
-              EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
-            } else if (!(flags & LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)) {
-              EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+              if (flags & LOOM_TARGET_MATH_FASTMATH_FLAG_AFN) {
+                EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+              } else {
+                EXPECT_EQ(decision.action,
+                          LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+                EXPECT_EQ(decision.recipe,
+                          LOOM_TARGET_MATH_RECIPE_GRADUAL_EXP2_F32);
+                EXPECT_EQ(decision.recipe_fastmath_flags,
+                          LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+              }
+              continue;
             } else {
               EXPECT_EQ(decision.action,
                         LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
-              EXPECT_EQ(decision.recipe,
-                        element == LOOM_SCALAR_TYPE_F64 ||
-                                (element == LOOM_SCALAR_TYPE_F32 &&
-                                 operation == LOOM_TARGET_MATH_OP_EXPM1F)
-                            ? LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXPONENTIAL
-                        : element == LOOM_SCALAR_TYPE_F32
-                            ? LOOM_TARGET_MATH_RECIPE_EXP_EXP2_F32
-                            : LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
+              EXPECT_EQ(
+                  decision.recipe,
+                  loom_scalar_type_bitwidth(element) < 32
+                      ? LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND
+                  : element == LOOM_SCALAR_TYPE_F32 &&
+                          operation == LOOM_TARGET_MATH_OP_EXPF &&
+                          (flags & LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                      ? LOOM_TARGET_MATH_RECIPE_EXP_EXP2_F32
+                      : LOOM_TARGET_MATH_RECIPE_RANGE_REDUCED_EXPONENTIAL);
             }
             EXPECT_EQ(decision.recipe_fastmath_flags, 0);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(MathPolicyTest, FullRangeRadians) {
+  loom_target_math_policy_registry_t registry = {};
+  loom_amdgpu_math_policy_registry_initialize(&registry);
+  const loom_target_config_t config = {};
+  const loom_target_bundle_t bundle = {.config = &config};
+  ASSERT_GT(registry.entry_count, 0);
+  for (iree_host_size_t i = 0; i < registry.entry_count; ++i) {
+    const auto& entry = registry.entries[i];
+    SCOPED_TRACE(entry.contract_set_stable_id);
+    for (auto operation :
+         {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF}) {
+      for (loom_scalar_type_t element :
+           {LOOM_SCALAR_TYPE_F32, LOOM_SCALAR_TYPE_F64}) {
+        for (auto type :
+             {loom_type_scalar(element),
+              loom_type_shaped_1d(LOOM_TYPE_VECTOR, element, 4, 0)}) {
+          for (auto flags : {LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+                             LOOM_TARGET_MATH_FASTMATH_FLAG_AFN}) {
+            for (uint8_t required :
+                 {0, static_cast<int>(
+                         LOOM_TARGET_MATH_REQUIREMENT_FLAG_PRESERVE)}) {
+              const loom_target_math_query_t query = {
+                  .target_bundle = &bundle,
+                  .math_op = static_cast<loom_target_math_op_t>(operation),
+                  .lane_domain = loom_type_is_vector(type)
+                                     ? LOOM_TARGET_MATH_LANE_DOMAIN_VECTOR
+                                     : LOOM_TARGET_MATH_LANE_DOMAIN_SCALAR,
+                  .value_type = type,
+                  .element_type = element,
+                  .fastmath_flags =
+                      static_cast<loom_target_math_fastmath_flags_t>(flags),
+                  .requirement_flags = required,
+              };
+              loom_target_math_policy_decision_t decision = {};
+              loom_target_math_policy_query(entry.policy, &query, &decision);
+              const bool native_approximation =
+                  element == LOOM_SCALAR_TYPE_F32 &&
+                  (flags & LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+              const auto expected =
+                  !native_approximation
+                      ? LOOM_TARGET_MATH_RECIPE_REDUCED_RADIANS
+                  : operation == LOOM_TARGET_MATH_OP_SINF
+                      ? LOOM_TARGET_MATH_RECIPE_SIN_TURNS_F32
+                      : LOOM_TARGET_MATH_RECIPE_COS_TURNS_F32;
+              EXPECT_EQ(decision.recipe, expected);
+            }
           }
         }
       }

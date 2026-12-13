@@ -15,11 +15,9 @@ from loom.target.arch.amd.xdna.aie2p.contracts.structural import (
     _F32X32_ACCUMULATOR,
     _I1_VECTOR,
     _ORDINARY_1024_BITCAST_TYPES,
-    _PACKED_VECTOR_ELEMENT_TYPES,
     _PREDICATE_VECTOR,
     _WIDE_PREDICATE_VECTOR,
     _WIDE_VECTOR_BITCAST_TYPES,
-    _WIDE_VECTOR_CONCAT_SPECS,
     _WIDE_VECTOR_EXTRACT_SPECS,
     AIE2P_STRUCTURAL_RULES,
 )
@@ -54,7 +52,7 @@ def _wide_extract_rule(
 
 
 def test_wide_static_extracts_select_and_normalize_each_half() -> None:
-    for source_type, result_type, half_lanes, storage, _ in _WIDE_VECTOR_EXTRACT_SPECS:
+    for source_type, result_type, half_lanes, storage in _WIDE_VECTOR_EXTRACT_SPECS:
         low_rule = _wide_extract_rule(
             source_type,
             result_type,
@@ -93,7 +91,7 @@ def test_wide_static_extracts_select_and_normalize_each_half() -> None:
 
 
 def test_wide_dynamic_extract_selects_one_physical_half() -> None:
-    source_type, result_type, half_lanes, storage, _ = next(
+    source_type, result_type, half_lanes, storage = next(
         spec for spec in _WIDE_VECTOR_EXTRACT_SPECS if spec[1].element == "i32"
     )
     rule = _wide_extract_rule(
@@ -118,7 +116,7 @@ def test_wide_dynamic_extract_selects_one_physical_half() -> None:
 
 
 def test_wide_pair_extract_selects_each_scalar_word() -> None:
-    source_type, result_type, _, _, _ = next(
+    source_type, result_type, _, _ = next(
         spec for spec in _WIDE_VECTOR_EXTRACT_SPECS if spec[1].element == "i64"
     )
     rule = _wide_extract_rule(
@@ -300,7 +298,7 @@ def _concat_rule(
 
 
 def test_partial_concat_projects_one_verified_byte_cut_per_element_width() -> None:
-    for element_types, element_byte_count in _PACKED_VECTOR_ELEMENT_TYPES:
+    for element_types, element_byte_count, maximum in VECTOR_CARRIER_SPECS:
         carrier_lane_count = 64 // element_byte_count
         left = ValueRef.operand("inputs", element=0)
         shift_rule = _concat_rule(
@@ -353,8 +351,14 @@ def test_partial_concat_projects_one_verified_byte_cut_per_element_width() -> No
         assert [emit.source.element for emit in half_rule.emit[:2]] == [0, 1]
         assert all(emit.unit_count == 1 for emit in half_rule.emit[:2])
 
-    for input_type, result_type in _WIDE_VECTOR_CONCAT_SPECS:
-        wide_rule = _concat_rule(input_type, result_type)
+        wide_rule = _concat_rule(
+            Vector(element_types, lanes=carrier_lane_count),
+            Vector(
+                element_types,
+                minimum_lanes=carrier_lane_count + 1,
+                maximum_lanes=maximum,
+            ),
+        )
         assert len(wide_rule.emit) == 1
         assert isinstance(wide_rule.emit[0], EmitRegisterConcat)
         assert [source.element for source in wide_rule.emit[0].sources] == [0, 1]

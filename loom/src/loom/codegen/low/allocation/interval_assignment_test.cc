@@ -67,6 +67,7 @@ class LowAllocationIntervalAssignmentTest : public ::testing::Test {
         /*arg_types=*/nullptr, /*arg_types_count=*/0,
         /*result_types=*/nullptr, /*result_count=*/0,
         /*tied_results=*/nullptr, /*tied_result_count=*/0,
+        loom_parameterized_attr_array_empty(),
         /*predicates=*/nullptr, /*predicates_count=*/0, LOOM_LOCATION_UNKNOWN,
         &function_op_));
     loom_builder_enter_region(&builder, function_op_,
@@ -111,7 +112,7 @@ class LowAllocationIntervalAssignmentTest : public ::testing::Test {
       const loom_low_placement_table_t& placement) {
     loom_low_allocation_interval_plan_t plan = {};
     IREE_CHECK_OK(loom_low_allocation_interval_plan_build(
-        target.descriptor_set, &liveness, &unit_liveness, &placement,
+        target.descriptor_set, &liveness, &unit_liveness, &placement, nullptr,
         &decision_arena_, &plan));
     return plan;
   }

@@ -24,6 +24,7 @@ from loom.target.arch.amdgpu.contracts.bfloat import bfloat_narrow_rules
 from loom.target.arch.amdgpu.contracts.exponent import (
     EXPONENT_DESCRIPTOR_KEYS,
     exponent_rules,
+    scaled_log2_f32_rule,
 )
 from loom.target.arch.amdgpu.contracts.materializers import (
     ADDRESS_SGPR_MATERIALIZER,
@@ -39,7 +40,7 @@ from loom.target.arch.amdgpu.contracts.packed_i8 import (
 )
 from loom.target.arch.amdgpu.contracts.packed_i8 import (
     packed_i8_add_rules,
-    packed_i8_logical_shift_rules,
+    packed_i8_shift_rules,
     packed_i8_sub_rules,
 )
 from loom.target.arch.amdgpu.contracts.roots import root_rules
@@ -4788,7 +4789,17 @@ def _rules() -> tuple[ContractCase, ...]:
             _vector_transform_recipe_rule(),
             *_f32_fma_rules(vector.vector_fmaf, _VEC_F32_STATIC),
             _unary_rule(vector.vector_exp2f, _VEC_F32_STATIC, "amdgpu.v_exp_f32"),
-            _unary_rule(vector.vector_log2f, _VEC_F32_STATIC, "amdgpu.v_log_f32"),
+            _unary_rule(
+                vector.vector_log2f,
+                _VEC_F32_STATIC,
+                "amdgpu.v_log_f32",
+                extra_guards=(Guard.value_not_subnormal("input"),),
+            ),
+            scaled_log2_f32_rule(
+                _DESCRIPTOR_SET,
+                vector.vector_log2f,
+                _VEC_F32_STATIC,
+            ),
             _unary_rule(vector.vector_sinturnsf, _VEC_F32_STATIC, "amdgpu.v_sin_f32"),
             _unary_rule(vector.vector_costurnsf, _VEC_F32_STATIC, "amdgpu.v_cos_f32"),
             _unary_rule(vector.vector_floorf, _VEC_F32_STATIC, "amdgpu.v_floor_f32"),
@@ -4977,7 +4988,7 @@ def _rules() -> tuple[ContractCase, ...]:
                 _i64_vector_shift_rule(source_op, descriptor_key),
             )
         )
-    rules.extend(packed_i8_logical_shift_rules(_DESCRIPTOR_SET))
+    rules.extend(packed_i8_shift_rules(_DESCRIPTOR_SET))
     rules.extend(_vector_bitfield_rules())
     rules.extend(_vector_packed_integer_recipe_rules())
     for source_op, descriptor_key in (
@@ -5106,7 +5117,17 @@ def _rules() -> tuple[ContractCase, ...]:
             *_f32_fma_rules(scalar_math.scalar_fmaf, _F32),
             _fma_rule(scalar_math.scalar_fmaf, _F64, "amdgpu.v_fma_f64"),
             _unary_rule(scalar_math.scalar_exp2f, _F32, "amdgpu.v_exp_f32"),
-            _unary_rule(scalar_math.scalar_log2f, _F32, "amdgpu.v_log_f32"),
+            _unary_rule(
+                scalar_math.scalar_log2f,
+                _F32,
+                "amdgpu.v_log_f32",
+                extra_guards=(Guard.value_not_subnormal("input"),),
+            ),
+            scaled_log2_f32_rule(
+                _DESCRIPTOR_SET,
+                scalar_math.scalar_log2f,
+                _F32,
+            ),
             _unary_rule(scalar_math.scalar_sinturnsf, _F32, "amdgpu.v_sin_f32"),
             _unary_rule(scalar_math.scalar_costurnsf, _F32, "amdgpu.v_cos_f32"),
             _unary_rule(scalar_math.scalar_floorf, _F32, "amdgpu.v_floor_f32"),

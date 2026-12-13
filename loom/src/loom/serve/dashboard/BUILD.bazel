@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 load("//build_tools/embed_data:build_defs.bzl", "iree_c_embed_data")
-load("//loom/build_tools/bazel:build_defs.bzl", "loom_cc_library", "loom_config_compatible_with", "loom_generated_source")
-load("//loom/build_tools/bazel:python.bzl", "loom_py_binary", "loom_py_test")
+load("//loom/build_tools/bazel:build_defs.bzl", "loom_cc_library", "loom_config_compatible_with", "loom_generated_source_family")
+load("//loom/build_tools/bazel:python.bzl", "loom_py_test")
 
 package(
     default_visibility = ["//loom/src/loom/serve:implementation"],
@@ -11,49 +11,106 @@ package(
     licenses = ["notice"],
 )
 
-_ASSETS = [
+# Entry points have stable URLs for pages, workers, and the audio worklet.
+_ENTRIES = [
     "app.js",
-    "index.html",
-    "style.css",
+    "capture.js",
+    "mcp-worker.js",
 ]
 
-loom_py_binary(
-    name = "gzip_file",
-    srcs = ["gzip_file.py"],
-    main = "gzip_file.py",
-    visibility = ["//visibility:private"],
+_PAGES = [
+    "code.html",
+    "index.html",
+    "preview.html",
+]
+
+_SCOPED = [
+    "conversation.css",
+    "management.css",
+    "telemetry.css",
+]
+
+_ASSETS = _ENTRIES + _PAGES + ["events.js"]
+
+_WIRE = [
+    "content.js",
+    "events.js",
+    "timings.js",
+    "wire.js",
+]
+
+filegroup(
+    name = "chart_sources",
+    srcs = [
+        "charts.js",
+        "model-work.js",
+    ],
 )
 
-[
-    loom_generated_source(
-        name = "gzip_" + asset.replace(".", "_"),
-        args = ["--input=$(location " + asset + ")"],
-        generator = ":gzip_file",
-        inputs = [asset],
-        output = "gzip/" + asset,
-        output_flag = "--output",
-    )
-    for asset in _ASSETS
-]
+filegroup(
+    name = "session_sources",
+    srcs = _WIRE + [
+        "agents.js",
+        "history.js",
+        "storage.js",
+    ],
+)
+
+filegroup(
+    name = "wire_sources",
+    srcs = _WIRE + [
+        "audio.js",
+        "mcp-worker.js",
+    ],
+)
+
+filegroup(
+    name = "replay_sources",
+    srcs = _WIRE + ["replay.mjs"],
+)
+
+loom_generated_source_family(
+    name = "bundle",
+    args = ["--entry=$(location " + file + ")" for file in _ENTRIES] +
+           ["--page=$(location " + file + ")" for file in _PAGES] +
+           ["--scoped=$(location " + file + ")" for file in _SCOPED] + [
+        "--style=$(location topbar.css)",
+        "--templates=$(location templates.html)",
+    ],
+    generator = "//build_tools/serve_web:pack",
+    inputs = _ENTRIES + _PAGES + _SCOPED + _WIRE + [
+        "agent-view.js",
+        "agents.js",
+        "audio.js",
+        "charts.js",
+        "chat.js",
+        "code.js",
+        "dialog.js",
+        "export.js",
+        "history.js",
+        "management.js",
+        "mcp.js",
+        "model-work.js",
+        "registration.js",
+        "reply-stats.js",
+        "settings.js",
+        "storage.js",
+        "telemetry.js",
+        "templates.html",
+        "topbar.css",
+        "topbar.js",
+        "view.js",
+    ],
+    output_flags = ["--output=" for asset in _ASSETS] + ["--etags="],
+    outputs = ["gzip/" + asset for asset in _ASSETS] + ["etags.h"],
+)
 
 loom_py_test(
-    name = "gzip_file_test",
-    srcs = [
-        "gzip_file.py",
-        "gzip_file_test.py",
-    ],
-    args = [
-        argument
-        for asset in _ASSETS
-        for argument in [
-            "--asset",
-            "$(location " + asset + ")",
-            "$(location :gzip/" + asset + ")",
-        ]
-    ],
-    data = _ASSETS + [":gzip/" + asset for asset in _ASSETS],
-    imports = ["."],
-    main = "gzip_file_test.py",
+    name = "bundle_test",
+    srcs = ["bundle_test.py"],
+    args = ["$(location :etags.h)"] + ["$(location :gzip/" + asset + ")" for asset in _ASSETS],
+    data = [":etags.h"] + [":gzip/" + asset for asset in _ASSETS],
+    main = "bundle_test.py",
 )
 
 iree_c_embed_data(
@@ -71,7 +128,10 @@ iree_c_embed_data(
 
 loom_cc_library(
     name = "assets",
-    srcs = ["assets.c"],
+    srcs = [
+        "assets.c",
+        ":etags.h",
+    ],
     hdrs = ["assets.h"],
     deps = [
         ":files",

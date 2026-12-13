@@ -118,6 +118,46 @@ class GreedyRewriteTest : public ::testing::Test {
   loom_builder_t builder_;
 };
 
+TEST_F(GreedyRewriteTest, SubstitutionCanForwardAnotherRootInTheSameBlock) {
+  const auto type = loom_type_scalar(LOOM_SCALAR_TYPE_I32);
+  loom_op_t *input, *zero, *first, *second, *consumer;
+  IREE_ASSERT_OK(loom_test_constant_build(&builder_, loom_attr_i64(7), type,
+                                          LOOM_LOCATION_UNKNOWN, &input));
+  IREE_ASSERT_OK(loom_test_constant_build(&builder_, loom_attr_i64(0), type,
+                                          LOOM_LOCATION_UNKNOWN, &zero));
+  auto zero_id = loom_test_constant_result(zero);
+  IREE_ASSERT_OK(loom_test_addi_build(&builder_,
+                                      loom_test_constant_result(input), zero_id,
+                                      type, LOOM_LOCATION_UNKNOWN, &first));
+  IREE_ASSERT_OK(loom_test_addi_build(&builder_, loom_test_addi_result(first),
+                                      zero_id, type, LOOM_LOCATION_UNKNOWN,
+                                      &second));
+  const auto value = loom_test_addi_result(second);
+  IREE_ASSERT_OK(loom_test_yield_build(&builder_, &value, 1,
+                                       LOOM_LOCATION_UNKNOWN, &consumer));
+  iree_arena_allocator_t arena;
+  iree_arena_initialize(&block_pool_, &arena);
+  loom_rewriter_t rewriter;
+  loom_rewriter_initialize(&rewriter, module_, &arena);
+  loom_greedy_rewrite_result_t result = {};
+  IREE_ASSERT_OK(loom_greedy_rewrite_values(
+      &rewriter, loom_func_like_body(function_),
+      [](void* data, loom_rewriter_t*, loom_op_t* op, loom_value_id_t* out) {
+        if (loom_test_addi_isa(op) &&
+            loom_test_addi_rhs(op) ==
+                *static_cast<const loom_value_id_t*>(data)) {
+          *out = loom_test_addi_lhs(op);
+        }
+        return iree_ok_status();
+      },
+      &zero_id, &result));
+  EXPECT_EQ(result.ops_modified, 2);
+  EXPECT_EQ(loom_op_const_operands(consumer)[0],
+            loom_test_constant_result(input));
+  loom_rewriter_deinitialize(&rewriter);
+  iree_arena_deinitialize(&arena);
+}
+
 static iree_status_t pattern_one_to_two(const loom_rewrite_pattern_t*, void*,
                                         loom_op_t* op,
                                         loom_rewriter_t* rewriter,
@@ -267,8 +307,7 @@ TEST_P(PreparedRewriteTest, CollectsBeforeMutatingAndPublishesBeforeObserving) {
       State* state;
     };
     static iree_status_t Prepare(const loom_rewrite_pattern_t* pattern,
-                                 const loom_module_t*,
-                                 const loom_value_fact_table_t* facts,
+                                 const loom_rewriter_t* rewriter,
                                  const loom_op_t* op,
                                  iree_arena_allocator_t* arena,
                                  loom_rewrite_action_t** out_action) {
@@ -281,8 +320,8 @@ TEST_P(PreparedRewriteTest, CollectsBeforeMutatingAndPublishesBeforeObserving) {
           state->prepared * iree_host_align(sizeof(Action), iree_max_align_t));
       int64_t rhs = 0;
       if (!loom_value_facts_as_exact_i64(
-              loom_value_fact_table_lookup(facts,
-                                           loom_op_const_operands(op)[1]),
+              loom_rewriter_value_facts(rewriter,
+                                        loom_op_const_operands(op)[1]),
               &rhs) ||
           rhs != 0) {
         return iree_ok_status();
@@ -320,7 +359,6 @@ TEST_P(PreparedRewriteTest, CollectsBeforeMutatingAndPublishesBeforeObserving) {
   } state = {GetParam()};
   const loom_rewrite_pattern_t patterns[] = {{
       .root_kind = LOOM_OP_TEST_ADDI,
-      .match_and_rewrite = pattern_two_no_match,
       .user_data = &state,
       .prepare = State::Prepare,
   }};

@@ -853,13 +853,14 @@ TEST_F(FactTableTest, UniformElementPreservesFloatPredicateFacts) {
   loom_value_fact_table_t table = {0};
   IREE_ASSERT_OK(loom_value_fact_table_initialize(&table, &arena_, 0));
 
-  loom_value_facts_t element = loom_value_facts_unknown();
-  element.flags |= LOOM_VALUE_FACT_FLOAT_PREDICATE_MASK;
+  const loom_value_facts_t element =
+      loom_value_facts_exact_float(LOOM_SCALAR_TYPE_F32, +0.0);
 
   loom_value_facts_t facts = loom_value_facts_unknown();
   IREE_ASSERT_OK(
       loom_value_facts_make_uniform_element(&table.context, element, &facts));
 
+  EXPECT_TRUE(loom_value_facts_float_sign_clear(facts));
   EXPECT_TRUE(loom_value_facts_is_float(facts));
   EXPECT_TRUE(loom_value_facts_is_not_nan(facts));
   EXPECT_TRUE(loom_value_facts_is_not_inf(facts));
@@ -1064,20 +1065,25 @@ TEST_F(FactTableTest, SmallStaticLanesPreserveCommonFloatPredicates) {
       loom_value_facts_exact_float(LOOM_SCALAR_TYPE_F32, 1.0),
       loom_value_facts_exact_float(LOOM_SCALAR_TYPE_F32, INFINITY),
   };
+  const loom_value_fact_small_static_lanes_t lane_slice = {
+      .lanes = lanes,
+      .count = IREE_ARRAYSIZE(lanes),
+  };
   loom_value_facts_t facts = loom_value_facts_unknown();
-  IREE_ASSERT_OK(loom_value_facts_make_small_static_lanes(
-      &table.context,
-      loom_value_fact_small_static_lanes_t{
-          .lanes = lanes,
-          .count = IREE_ARRAYSIZE(lanes),
-      },
-      &facts));
+  IREE_ASSERT_OK(loom_value_facts_make_small_static_lanes(&table.context,
+                                                          lane_slice, &facts));
 
+  EXPECT_TRUE(loom_value_facts_float_sign_clear(facts));
   EXPECT_TRUE(loom_value_facts_is_float(facts));
   EXPECT_TRUE(loom_value_facts_is_not_nan(facts));
   EXPECT_TRUE(loom_value_facts_is_not_subnormal(facts));
   EXPECT_FALSE(loom_value_facts_is_not_inf(facts));
   EXPECT_FALSE(loom_value_facts_is_finite(facts));
+
+  lanes[0] = loom_value_facts_exact_float(LOOM_SCALAR_TYPE_F32, -0.0);
+  IREE_ASSERT_OK(loom_value_facts_make_small_static_lanes(&table.context,
+                                                          lane_slice, &facts));
+  EXPECT_FALSE(loom_value_facts_float_sign_clear(facts));
 }
 
 TEST_F(FactTableTest, OversizedSmallStaticLanesDegradesToUnknown) {
@@ -1235,6 +1241,25 @@ TEST_F(FactTableTest, MaximumElementCountUsesExtentFacts) {
       &table, 1, loom_value_facts_make(0, INT64_MAX - 1, 1)));
   EXPECT_EQ(loom_value_fact_table_maximum_element_count(&table, type),
             UINT64_MAX);
+}
+
+TEST_F(FactTableTest, VectorIntegerBoundsUseSharedNumericRange) {
+  loom_value_fact_table_t table = {0};
+  IREE_ASSERT_OK(loom_value_fact_table_initialize(&table, &arena_, 0));
+
+  int64_t lower = 0;
+  int64_t upper = 0;
+  EXPECT_TRUE(loom_value_facts_query_vector_integer_bounds(
+      &table.context, loom_value_facts_make(0, 127, 1), 32, &lower, &upper));
+  EXPECT_EQ(lower, 0);
+  EXPECT_EQ(upper, 127);
+
+  for (const auto facts :
+       {loom_value_facts_unknown(), loom_value_facts_make(0, INT64_MAX, 1),
+        loom_value_facts_exact_float(LOOM_SCALAR_TYPE_F32, 1.0)}) {
+    EXPECT_FALSE(loom_value_facts_query_vector_integer_bounds(
+        &table.context, facts, 32, &lower, &upper));
+  }
 }
 
 TEST_F(FactTableTest, VectorIntegerBoundsSummarizeExplicitLanes) {

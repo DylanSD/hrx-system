@@ -85,9 +85,12 @@ static double loom_float_type_minimum_normal(loom_scalar_type_t scalar_type) {
 
 static bool loom_float_is_subnormal(loom_scalar_type_t scalar_type,
                                     double value) {
-  const double magnitude = fabs(value);
-  return magnitude != 0.0 &&
-         magnitude < loom_float_type_minimum_normal(scalar_type);
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  // A host that flushes binary64 operands can compare a subnormal equal to
+  // zero.
+  return (bits & INT64_MAX) != 0 &&
+         fabs(value) < loom_float_type_minimum_normal(scalar_type);
 }
 
 static double loom_float_round_to_type(loom_scalar_type_t scalar_type,
@@ -119,31 +122,34 @@ typedef struct loom_float_exact_format_t {
   double maximum_finite_value;
 } loom_float_exact_format_t;
 
-static bool loom_float_exact_format(loom_scalar_type_t scalar_type,
-                                    loom_float_exact_format_t* out_format) {
-  switch (scalar_type) {
-    case LOOM_SCALAR_TYPE_F8E4M3:
-      *out_format = (loom_float_exact_format_t){4, -6, 0x1.Cp8};
-      return true;
-    case LOOM_SCALAR_TYPE_F8E5M2:
-      *out_format = (loom_float_exact_format_t){3, -14, 0x1.Cp15};
-      return true;
-    case LOOM_SCALAR_TYPE_F16:
-      *out_format = (loom_float_exact_format_t){11, -14, 0x1.FFCp15};
-      return true;
-    case LOOM_SCALAR_TYPE_BF16:
-      *out_format = (loom_float_exact_format_t){8, -126, 0x1.FEp127};
-      return true;
-    case LOOM_SCALAR_TYPE_F32:
-      *out_format = (loom_float_exact_format_t){24, -126, 0x1.FFFFFEp127};
-      return true;
-    case LOOM_SCALAR_TYPE_F64:
-      *out_format =
-          (loom_float_exact_format_t){53, -1022, 0x1.FFFFFFFFFFFFFp1023};
-      return true;
-    default:
-      return false;
+// Floating type ordinals are in increasing order of maximum finite magnitude.
+static const loom_float_exact_format_t* loom_float_exact_format(
+    loom_scalar_type_t scalar_type) {
+  static const loom_float_exact_format_t formats[] = {
+      /*f8E4M3=*/{4, -6, 0x1.Cp8},
+      /*f8E5M2=*/{3, -14, 0x1.Cp15},
+      /*f16=*/{11, -14, 0x1.FFCp15},
+      /*bf16=*/{8, -126, 0x1.FEp127},
+      /*f32=*/{24, -126, 0x1.FFFFFEp127},
+      /*f64=*/{53, -1022, 0x1.FFFFFFFFFFFFFp1023},
+  };
+  static_assert(IREE_ARRAYSIZE(formats) ==
+                    LOOM_SCALAR_TYPE_F64 - LOOM_SCALAR_TYPE_F8E4M3 + 1,
+                "each floating type needs a format");
+  return &formats[scalar_type - LOOM_SCALAR_TYPE_F8E4M3];
+}
+
+uint8_t loom_value_facts_float_precision(loom_scalar_type_t type,
+                                         loom_value_facts_t facts) {
+  uint8_t precision = loom_float_exact_format(type)->precision;
+  uint32_t formats = loom_value_facts_exact_float_types(facts);
+  while (formats) {
+    const loom_scalar_type_t exact =
+        (loom_scalar_type_t)iree_math_count_trailing_zeros_u32(formats);
+    precision = iree_min(precision, loom_float_exact_format(exact)->precision);
+    formats &= formats - 1;
   }
+  return precision;
 }
 
 // Returns whether the finite binary64 |value| is exactly representable in
@@ -201,9 +207,8 @@ static loom_scalar_type_set_t loom_float_exact_value_destinations(
     if (loom_scalar_type_set_contains(result, type)) {
       continue;
     }
-    loom_float_exact_format_t format;
-    if (loom_float_exact_format(type, &format) &&
-        loom_float_value_is_exact_in_format(value, &format)) {
+    if (loom_float_value_is_exact_in_format(value,
+                                            loom_float_exact_format(type))) {
       result |= (loom_scalar_type_set_t)(1u << type);
     }
   }
@@ -264,6 +269,9 @@ static loom_value_facts_t loom_value_facts_exact_rounded_float(double value) {
     facts.flags |= LOOM_VALUE_FACT_NAN | LOOM_VALUE_FACT_NOT_INF;
   } else {
     facts.flags |= LOOM_VALUE_FACT_NOT_NAN;
+    if (!signbit(value)) {
+      facts.flags |= LOOM_VALUE_FACT_FLOAT_SIGN_CLEAR;
+    }
     if (isinf(value)) {
       facts.flags |= LOOM_VALUE_FACT_INF;
     } else {
@@ -319,8 +327,12 @@ loom_value_facts_t loom_value_facts_make_float_range(
     facts.range_hi = rounded_hi_bits;
     facts.flags |= LOOM_VALUE_FACT_NOT_INF | LOOM_VALUE_FACT_FINITE;
     const double minimum_normal = loom_float_type_minimum_normal(scalar_type);
-    if ((rounded_lo == 0.0 && rounded_hi == 0.0) ||
-        rounded_hi <= -minimum_normal || rounded_lo >= minimum_normal) {
+    if (((rounded_lo_bits | rounded_hi_bits) & INT64_MAX) == 0) {
+      // Distinct zero encodings span both signs in either argument order.
+      facts.range_lo = INT64_MIN;  // -0.0
+      facts.range_hi = 0;          // +0.0
+      facts.flags |= LOOM_VALUE_FACT_NOT_SUBNORMAL;
+    } else if (rounded_hi <= -minimum_normal || rounded_lo >= minimum_normal) {
       facts.flags |= LOOM_VALUE_FACT_NOT_SUBNORMAL;
     }
   }
@@ -351,7 +363,7 @@ static void loom_value_facts_add_signed_zero_alternative(
 
   double range_lo = 0.0;
   double range_hi = 0.0;
-  if (loom_value_facts_as_float_range(source_type, *source_facts, &range_lo,
+  if (loom_value_facts_as_float_range(source_type, source_facts, &range_lo,
                                       &range_hi)) {
     if (range_lo > 0.0) {
       const loom_value_facts_t positive_zero =
@@ -389,7 +401,7 @@ void loom_value_facts_eval_float_conversion(
   } else {
     double range_lo = 0.0;
     double range_hi = 0.0;
-    if (loom_value_facts_as_float_range(source_type, *input_facts, &range_lo,
+    if (loom_value_facts_as_float_range(source_type, input_facts, &range_lo,
                                         &range_hi)) {
       *out_result_facts =
           loom_value_facts_make_float_range(result_type, range_lo, range_hi);
@@ -412,10 +424,12 @@ void loom_value_facts_eval_float_conversion(
         result_type, result_type, out_result_facts, out_result_facts);
   }
 
-  loom_float_exact_format_t source_format;
-  loom_float_exact_format_t result_format;
-  if (loom_float_exact_format(source_type, &source_format) &&
-      loom_float_exact_format(result_type, &result_format)) {
+  if (loom_float_type_is_supported(source_type) &&
+      loom_float_type_is_supported(result_type)) {
+    const loom_float_exact_format_t* source_format =
+        loom_float_exact_format(source_type);
+    const loom_float_exact_format_t* result_format =
+        loom_float_exact_format(result_type);
     // Rounding cannot create a NaN. Finite values can overflow only when the
     // destination has a smaller range and does not saturate to a finite value.
     const bool finite_destination = result_type == LOOM_SCALAR_TYPE_F8E4M3;
@@ -423,11 +437,17 @@ void loom_value_facts_eval_float_conversion(
                                 loom_value_facts_is_not_inf(*input_facts);
     const bool result_not_inf =
         finite_destination ||
-        (source_not_inf && source_format.maximum_finite_value <=
-                               result_format.maximum_finite_value);
+        (source_not_inf && source_format->maximum_finite_value <=
+                               result_format->maximum_finite_value);
     loom_value_facts_assume_float_class(
         out_result_facts, loom_value_facts_is_not_nan(*input_facts),
         result_not_inf);
+    // Rounding and either flush permission preserve the sign of a non-NaN,
+    // including when a positive input rounds to zero.
+    if (loom_value_facts_float_sign_clear(*input_facts) &&
+        loom_value_facts_is_not_nan(*input_facts)) {
+      out_result_facts->flags |= LOOM_VALUE_FACT_FLOAT_SIGN_CLEAR;
+    }
     if (loom_value_facts_is_inf(*input_facts)) {
       out_result_facts->flags |=
           LOOM_VALUE_FACT_FLOAT | LOOM_VALUE_FACT_NOT_NAN |
@@ -441,11 +461,11 @@ void loom_value_facts_eval_float_conversion(
     // its normal threshold instead. Flushing only adds signed zero; permission
     // to flush never removes the unflushed alternative from this bound.
     const int32_t minimum_source_exponent =
-        source_format.minimum_normal_exponent -
+        source_format->minimum_normal_exponent -
         (loom_value_facts_is_not_subnormal(*input_facts)
              ? 0
-             : source_format.precision - 1);
-    if (minimum_source_exponent >= result_format.minimum_normal_exponent) {
+             : source_format->precision - 1);
+    if (minimum_source_exponent >= result_format->minimum_normal_exponent) {
       out_result_facts->flags |= LOOM_VALUE_FACT_NOT_SUBNORMAL;
     }
   }
@@ -494,17 +514,51 @@ bool loom_value_facts_as_exact_power_of_two_float(
   return true;
 }
 
-bool loom_value_facts_as_float_range(loom_scalar_type_t scalar_type,
-                                     loom_value_facts_t facts, double* out_lo,
-                                     double* out_hi) {
+IREE_ATTRIBUTE_NOINLINE bool loom_value_facts_as_float_range(
+    loom_scalar_type_t scalar_type, const loom_value_facts_t* facts,
+    double* out_lo, double* out_hi) {
   if (!loom_float_type_is_supported(scalar_type) ||
-      !loom_value_facts_is_float(facts) || !loom_value_facts_is_finite(facts) ||
-      (facts.range_lo == INT64_MIN && facts.range_hi == INT64_MAX)) {
+      !loom_value_facts_is_float(*facts) ||
+      !(loom_value_facts_is_finite(*facts) ||
+        (scalar_type == LOOM_SCALAR_TYPE_F8E4M3 &&
+         loom_value_facts_is_not_nan(*facts)))) {
     return false;
   }
-  memcpy(out_lo, &facts.range_lo, sizeof(*out_lo));
-  memcpy(out_hi, &facts.range_hi, sizeof(*out_hi));
+  if (loom_value_facts_has_float_endpoints(*facts)) {
+    memcpy(out_lo, &facts->range_lo, sizeof(*out_lo));
+    memcpy(out_hi, &facts->range_hi, sizeof(*out_hi));
+  } else {
+    // Every finite value fits its declared type and every format proven exact.
+    // The lowest set ordinal gives the tightest of those magnitude bounds.
+    const uint32_t formats =
+        (1u << scalar_type) | loom_value_facts_exact_float_types(*facts);
+    const loom_scalar_type_t tightest =
+        (loom_scalar_type_t)iree_math_count_trailing_zeros_u32(formats);
+    const double maximum =
+        loom_float_exact_format(tightest)->maximum_finite_value;
+    *out_lo = loom_value_facts_float_sign_clear(*facts) ? 0.0 : -maximum;
+    *out_hi = maximum;
+  }
   return true;
+}
+
+bool loom_value_facts_prove_positive_normal_finite(
+    loom_scalar_type_t element_type, loom_value_facts_t facts) {
+  if (loom_value_facts_is_positive(facts) &&
+      loom_value_facts_is_finite(facts) &&
+      loom_value_facts_is_not_subnormal(facts)) {
+    return true;
+  }
+  switch (element_type) {
+    case LOOM_SCALAR_TYPE_F32:
+      return loom_value_facts_float_range_within(element_type, facts, 0x1p-126,
+                                                 0x1.fffffep+127);
+    case LOOM_SCALAR_TYPE_F64:
+      return loom_value_facts_float_range_within(element_type, facts, 0x1p-1022,
+                                                 0x1.fffffffffffffp+1023);
+    default:
+      return false;
+  }
 }
 
 bool loom_value_facts_float_range_within(loom_scalar_type_t scalar_type,
@@ -514,7 +568,7 @@ bool loom_value_facts_float_range_within(loom_scalar_type_t scalar_type,
   double lo = 0.0;
   double hi = 0.0;
   return minimum_value <= maximum_value &&
-         loom_value_facts_as_float_range(scalar_type, facts, &lo, &hi) &&
+         loom_value_facts_as_float_range(scalar_type, &facts, &lo, &hi) &&
          lo >= minimum_value && hi <= maximum_value;
 }
 
@@ -669,25 +723,25 @@ void loom_value_facts_eval_float_fma(loom_scalar_type_t scalar_type,
   loom_value_facts_propagate_ternary_distribution(*a, *b, *c, out_facts);
 }
 
-static float loom_float_eval_turns_f32(float input, const void* user_data) {
-  const loom_float_turns_kind_t kind =
-      *(const loom_float_turns_kind_t*)user_data;
-  return kind == LOOM_FLOAT_TURNS_SIN ? iree_math_sin_turns_f32_approx(input)
-                                      : iree_math_cos_turns_f32_approx(input);
-}
-
-static double loom_float_eval_turns_f64(double input, const void* user_data) {
-  const loom_float_turns_kind_t kind =
-      *(const loom_float_turns_kind_t*)user_data;
-  return kind == LOOM_FLOAT_TURNS_SIN ? iree_math_sin_turns_f64(input)
-                                      : iree_math_cos_turns_f64(input);
-}
+static const struct {
+  // Binary32 mapping used for native and narrow float inputs.
+  loom_float_unary_f32_fn_t f32;
+  // Binary64 mapping used at native precision.
+  loom_float_unary_f64_fn_t f64;
+} kTurnsFunctions[] = {
+    [LOOM_FLOAT_TURNS_SIN] = {iree_math_sin_turns_f32_approx,
+                              iree_math_sin_turns_f64},
+    [LOOM_FLOAT_TURNS_COS] = {iree_math_cos_turns_f32_approx,
+                              iree_math_cos_turns_f64},
+    [LOOM_FLOAT_HALF_TURNS_SIN] = {iree_math_sinpi_f32, iree_math_sinpi_f64},
+    [LOOM_FLOAT_HALF_TURNS_COS] = {iree_math_cospi_f32, iree_math_cospi_f64},
+};
 
 void loom_value_facts_eval_float_turns(loom_scalar_type_t scalar_type,
                                        loom_float_turns_kind_t kind,
                                        const loom_value_facts_t* input,
                                        loom_value_facts_t* out_facts) {
-  if (kind != LOOM_FLOAT_TURNS_SIN && kind != LOOM_FLOAT_TURNS_COS) {
+  if ((unsigned)kind >= IREE_ARRAYSIZE(kTurnsFunctions)) {
     *out_facts = loom_value_facts_unknown();
     loom_value_facts_propagate_unary_distribution(*input, out_facts);
     return;
@@ -697,31 +751,13 @@ void loom_value_facts_eval_float_turns(loom_scalar_type_t scalar_type,
     loom_value_facts_propagate_unary_distribution(*input, out_facts);
     return;
   }
-  loom_value_facts_eval_float_unary_data(
-      scalar_type, input, loom_float_eval_turns_f32, loom_float_eval_turns_f64,
-      &kind, out_facts);
+  loom_value_facts_eval_float_unary(scalar_type, input,
+                                    kTurnsFunctions[kind].f32,
+                                    kTurnsFunctions[kind].f64, out_facts);
 }
 
-static float loom_float_negate_f32(float value) { return -value; }
-static double loom_float_negate_f64(double value) { return -value; }
-static float loom_float_abs_f32(float value) { return fabsf(value); }
-static double loom_float_abs_f64(double value) { return fabs(value); }
-static float loom_float_copysign_f32(float magnitude, float sign) {
-  return copysignf(magnitude, sign);
-}
-static double loom_float_copysign_f64(double magnitude, double sign) {
-  return copysign(magnitude, sign);
-}
-
-static void loom_value_facts_make_unmaterializable_nan(
-    loom_value_facts_t input, loom_value_facts_t* out_facts) {
-  *out_facts = loom_value_facts_known_nan();
-  loom_value_facts_propagate_unary_distribution(input, out_facts);
-}
-
-// Negation, absolute value, and sign replacement preserve the magnitude's
-// floating-point class and exact destination formats. Their generic evaluators
-// may otherwise discard these properties when the payload is not exact.
+// Sign operations preserve the magnitude's class and exact destination
+// formats even when the input has no known numeric interval.
 static void loom_value_facts_preserve_float_magnitude_properties(
     loom_value_facts_t magnitude, loom_value_facts_t* out_facts) {
   out_facts->flags |= magnitude.flags & LOOM_VALUE_FACT_FLOAT_PREDICATE_MASK;
@@ -732,44 +768,92 @@ static void loom_value_facts_preserve_float_magnitude_properties(
 void loom_value_facts_eval_float_negate(loom_scalar_type_t scalar_type,
                                         const loom_value_facts_t* input,
                                         loom_value_facts_t* out_facts) {
+  double lo = 0.0, hi = 0.0;
   if (loom_value_facts_is_nan(*input)) {
-    loom_value_facts_make_unmaterializable_nan(*input, out_facts);
-    loom_value_facts_preserve_float_magnitude_properties(*input, out_facts);
-    return;
+    *out_facts = loom_value_facts_known_nan();
+  } else if (loom_value_facts_as_exact_float(scalar_type, *input, &lo)) {
+    *out_facts = loom_value_facts_exact_float(scalar_type, -lo);
+  } else if (loom_value_facts_as_float_range(scalar_type, input, &lo, &hi)) {
+    *out_facts = loom_value_facts_make_float_range(scalar_type, -hi, -lo);
+  } else {
+    *out_facts = loom_value_facts_unknown();
   }
-  loom_value_facts_eval_float_unary(scalar_type, input, loom_float_negate_f32,
-                                    loom_float_negate_f64, out_facts);
   loom_value_facts_preserve_float_magnitude_properties(*input, out_facts);
+  loom_value_facts_propagate_unary_distribution(*input, out_facts);
+}
+
+typedef enum loom_float_sign_e {
+  LOOM_FLOAT_SIGN_POSITIVE,
+  LOOM_FLOAT_SIGN_NEGATIVE,
+  LOOM_FLOAT_SIGN_EITHER,
+} loom_float_sign_t;
+
+// An interval ending at zero admits either zero sign. Exact signed zeros and
+// sign-clear payloads (including abs(NaN)) carry independent sign evidence.
+static loom_float_sign_t loom_float_sign_from_facts(
+    loom_scalar_type_t type, const loom_value_facts_t* input) {
+  if (loom_value_facts_float_sign_clear(*input)) {
+    return LOOM_FLOAT_SIGN_POSITIVE;
+  }
+  double lo = 0.0, hi = 0.0;
+  if (!loom_value_facts_is_nan(*input) &&
+      loom_value_facts_as_exact_float(type, *input, &lo)) {
+    return signbit(lo) ? LOOM_FLOAT_SIGN_NEGATIVE : LOOM_FLOAT_SIGN_POSITIVE;
+  }
+  if (loom_value_facts_as_float_range(type, input, &lo, &hi)) {
+    if (hi < 0.0) {
+      return LOOM_FLOAT_SIGN_NEGATIVE;
+    }
+    if (lo > 0.0) {
+      return LOOM_FLOAT_SIGN_POSITIVE;
+    }
+  }
+  return LOOM_FLOAT_SIGN_EITHER;
+}
+
+static loom_value_facts_t loom_float_magnitude_with_sign(
+    loom_scalar_type_t type, const loom_value_facts_t* magnitude,
+    loom_float_sign_t sign) {
+  loom_value_facts_t result = loom_value_facts_unknown();
+  double lo = 0.0, hi = 0.0;
+  if (loom_value_facts_is_nan(*magnitude)) {
+    result = loom_value_facts_known_nan();
+  } else if (loom_value_facts_is_inf(*magnitude)) {
+    if (sign != LOOM_FLOAT_SIGN_EITHER) {
+      result = loom_value_facts_exact_float(
+          type, sign == LOOM_FLOAT_SIGN_NEGATIVE ? -INFINITY : INFINITY);
+    }
+  } else if (loom_value_facts_as_float_range(type, magnitude, &lo, &hi)) {
+    // An interval crossing zero includes a zero magnitude. With either sign
+    // possible the result spans both extremes, including both zero encodings.
+    const double lower = lo > 0.0 ? lo : (hi < 0.0 ? -hi : 0.0);
+    const double upper = iree_max(fabs(lo), fabs(hi));
+    result = loom_value_facts_make_float_range(
+        type, sign == LOOM_FLOAT_SIGN_POSITIVE ? lower : -upper,
+        sign == LOOM_FLOAT_SIGN_NEGATIVE ? -lower : upper);
+  }
+  loom_value_facts_preserve_float_magnitude_properties(*magnitude, &result);
+  if (sign == LOOM_FLOAT_SIGN_POSITIVE) {
+    result.flags |= LOOM_VALUE_FACT_FLOAT | LOOM_VALUE_FACT_FLOAT_SIGN_CLEAR;
+  }
+  return result;
 }
 
 void loom_value_facts_eval_float_abs(loom_scalar_type_t scalar_type,
                                      const loom_value_facts_t* input,
                                      loom_value_facts_t* out_facts) {
-  if (loom_value_facts_is_nan(*input)) {
-    loom_value_facts_make_unmaterializable_nan(*input, out_facts);
-    loom_value_facts_preserve_float_magnitude_properties(*input, out_facts);
-    return;
-  }
-  loom_value_facts_eval_float_unary(scalar_type, input, loom_float_abs_f32,
-                                    loom_float_abs_f64, out_facts);
-  loom_value_facts_preserve_float_magnitude_properties(*input, out_facts);
+  *out_facts = loom_float_magnitude_with_sign(scalar_type, input,
+                                              LOOM_FLOAT_SIGN_POSITIVE);
+  loom_value_facts_propagate_unary_distribution(*input, out_facts);
 }
 
 void loom_value_facts_eval_float_copysign(loom_scalar_type_t scalar_type,
                                           const loom_value_facts_t* magnitude,
                                           const loom_value_facts_t* sign,
                                           loom_value_facts_t* out_facts) {
-  if (loom_value_facts_is_nan(*magnitude)) {
-    *out_facts = loom_value_facts_known_nan();
-    loom_value_facts_preserve_float_magnitude_properties(*magnitude, out_facts);
-    loom_value_facts_propagate_binary_distribution(*magnitude, *sign,
-                                                   out_facts);
-    return;
-  }
-  loom_value_facts_eval_float_binary(scalar_type, magnitude, sign,
-                                     loom_float_copysign_f32,
-                                     loom_float_copysign_f64, out_facts);
-  loom_value_facts_preserve_float_magnitude_properties(*magnitude, out_facts);
+  *out_facts = loom_float_magnitude_with_sign(
+      scalar_type, magnitude, loom_float_sign_from_facts(scalar_type, sign));
+  loom_value_facts_propagate_binary_distribution(*magnitude, *sign, out_facts);
 }
 
 static double loom_float_minimum(double lhs, double rhs) {
@@ -784,6 +868,18 @@ static double loom_float_maximum(double lhs, double rhs) {
     return lhs == 0.0 && !(signbit(lhs) && signbit(rhs)) ? 0.0 : lhs;
   }
   return lhs > rhs ? lhs : rhs;
+}
+
+// An interval orders the two zeros equally. Only an exact operand can prove
+// the sign of a zero selected on a tie.
+static loom_value_facts_t loom_float_selection_range(
+    loom_scalar_type_t scalar_type, double lo, double hi, uint32_t shared_flags,
+    loom_scalar_type_set_t shared_types) {
+  loom_value_facts_t range = loom_value_facts_make_float_range(
+      scalar_type, lo == 0.0 ? -0.0 : lo, hi == 0.0 ? 0.0 : hi);
+  range.flags |= shared_flags & LOOM_VALUE_FACT_NOT_SUBNORMAL;
+  loom_value_facts_add_exact_float_types(&range, shared_types);
+  return range;
 }
 
 void loom_value_facts_eval_float_minmax(loom_scalar_type_t scalar_type,
@@ -801,9 +897,11 @@ void loom_value_facts_eval_float_minmax(loom_scalar_type_t scalar_type,
       *out_facts = loom_value_facts_unknown();
       return;
   }
+  const bool number =
+      kind == LOOM_FLOAT_MINMAX_MINNUM || kind == LOOM_FLOAT_MINMAX_MAXNUM;
   const bool lhs_is_nan = loom_value_facts_is_nan(*lhs);
   const bool rhs_is_nan = loom_value_facts_is_nan(*rhs);
-  if (kind == LOOM_FLOAT_MINMAX_MINNUM || kind == LOOM_FLOAT_MINMAX_MAXNUM) {
+  if (number) {
     if (lhs_is_nan && !rhs_is_nan) {
       *out_facts = *rhs;
       loom_value_facts_propagate_binary_distribution(*lhs, *rhs, out_facts);
@@ -821,20 +919,36 @@ void loom_value_facts_eval_float_minmax(loom_scalar_type_t scalar_type,
     return;
   }
 
-  double lhs_value = 0.0;
-  double rhs_value = 0.0;
-  if (!loom_value_facts_as_exact_float(scalar_type, *lhs, &lhs_value) ||
-      !loom_value_facts_as_exact_float(scalar_type, *rhs, &rhs_value)) {
-    // Every min/max result is selected from its operands. Their meet retains
-    // exactly the properties and interval that hold for either selection.
-    loom_value_facts_meet_float(lhs, rhs, out_facts);
-    return;
-  }
   const bool is_minimum =
       kind == LOOM_FLOAT_MINMAX_MINIMUM || kind == LOOM_FLOAT_MINMAX_MINNUM;
-  *out_facts = loom_value_facts_exact_float(
-      scalar_type, is_minimum ? loom_float_minimum(lhs_value, rhs_value)
-                              : loom_float_maximum(lhs_value, rhs_value));
+  double lhs_lo = 0.0, lhs_hi = 0.0, rhs_lo = 0.0, rhs_hi = 0.0;
+  if (loom_value_facts_as_exact_float(scalar_type, *lhs, &lhs_lo) &&
+      loom_value_facts_as_exact_float(scalar_type, *rhs, &rhs_lo)) {
+    *out_facts = loom_value_facts_exact_float(
+        scalar_type, is_minimum ? loom_float_minimum(lhs_lo, rhs_lo)
+                                : loom_float_maximum(lhs_lo, rhs_lo));
+  } else if (loom_value_facts_as_float_range(scalar_type, lhs, &lhs_lo,
+                                             &lhs_hi) &&
+             loom_value_facts_as_float_range(scalar_type, rhs, &rhs_lo,
+                                             &rhs_hi)) {
+    // Both extrema are monotone in both operands.
+    *out_facts = loom_float_selection_range(
+        scalar_type,
+        is_minimum ? iree_min(lhs_lo, rhs_lo) : iree_max(lhs_lo, rhs_lo),
+        is_minimum ? iree_min(lhs_hi, rhs_hi) : iree_max(lhs_hi, rhs_hi),
+        lhs->flags & rhs->flags,
+        loom_value_facts_exact_float_types(*lhs) &
+            loom_value_facts_exact_float_types(*rhs));
+  } else {
+    loom_value_facts_meet_float(lhs, rhs, out_facts);
+    if (number) {
+      loom_value_facts_assume_float_class(out_facts,
+                                          loom_value_facts_is_not_nan(*lhs) ||
+                                              loom_value_facts_is_not_nan(*rhs),
+                                          false);
+    }
+    return;
+  }
   loom_value_facts_propagate_binary_distribution(*lhs, *rhs, out_facts);
 }
 
@@ -885,6 +999,38 @@ void loom_value_facts_eval_float_clamp(loom_scalar_type_t scalar_type,
                                        const loom_value_facts_t* lower,
                                        const loom_value_facts_t* upper,
                                        loom_value_facts_t* out_facts) {
+  if (kind != LOOM_FLOAT_CLAMP_ORDERED && kind != LOOM_FLOAT_CLAMP_NUMBER &&
+      kind != LOOM_FLOAT_CLAMP_IEEE) {
+    *out_facts = loom_value_facts_unknown();
+    return;
+  }
+  // Compute both endpoints together. With an unrestricted input the first
+  // extremum may still be infinite even when the final clamp is bounded.
+  const bool bounded_domain = kind == LOOM_FLOAT_CLAMP_NUMBER
+                                  ? !loom_value_facts_is_nan(*value)
+                                  : loom_value_facts_is_not_nan(*value);
+  const bool all_exact = loom_value_facts_is_exact(*value) &&
+                         loom_value_facts_is_exact(*lower) &&
+                         loom_value_facts_is_exact(*upper);
+  double lower_lo = 0.0, lower_hi = 0.0, upper_lo = 0.0, upper_hi = 0.0;
+  if (!all_exact && bounded_domain &&
+      loom_value_facts_as_float_range(scalar_type, lower, &lower_lo,
+                                      &lower_hi) &&
+      loom_value_facts_as_float_range(scalar_type, upper, &upper_lo,
+                                      &upper_hi)) {
+    double value_lo = -INFINITY, value_hi = INFINITY;
+    loom_value_facts_as_float_range(scalar_type, value, &value_lo, &value_hi);
+    *out_facts = loom_float_selection_range(
+        scalar_type, iree_min(iree_max(value_lo, lower_lo), upper_lo),
+        iree_min(iree_max(value_hi, lower_hi), upper_hi),
+        value->flags & lower->flags & upper->flags,
+        loom_value_facts_exact_float_types(*value) &
+            loom_value_facts_exact_float_types(*lower) &
+            loom_value_facts_exact_float_types(*upper));
+    loom_value_facts_propagate_ternary_distribution(*value, *lower, *upper,
+                                                    out_facts);
+    return;
+  }
   if (kind == LOOM_FLOAT_CLAMP_ORDERED) {
     loom_value_facts_eval_float_clamp_ordered(scalar_type, value, lower, upper,
                                               out_facts);
@@ -896,10 +1042,6 @@ void loom_value_facts_eval_float_clamp(loom_scalar_type_t scalar_type,
                                        value, lower, &intermediate);
     loom_value_facts_eval_float_minmax(scalar_type, LOOM_FLOAT_MINMAX_MINNUM,
                                        &intermediate, upper, out_facts);
-    return;
-  }
-  if (kind != LOOM_FLOAT_CLAMP_IEEE) {
-    *out_facts = loom_value_facts_unknown();
     return;
   }
   loom_value_facts_eval_float_minmax(scalar_type, LOOM_FLOAT_MINMAX_MAXIMUM,
@@ -1190,6 +1332,9 @@ void loom_value_facts_eval_integer_to_float(
     result_exact_types |= integer_exact_types;
   }
   loom_value_facts_add_exact_float_types(out_result_facts, result_exact_types);
+  if (kind == LOOM_FLOAT_INTEGER_CONVERSION_UNSIGNED || bounded.range_lo >= 0) {
+    out_result_facts->flags |= LOOM_VALUE_FACT_FLOAT_SIGN_CLEAR;
+  }
   // Integer values are zero or have magnitude at least one, so their rounded
   // floating-point conversions cannot be subnormal.
   out_result_facts->flags |= LOOM_VALUE_FACT_NOT_SUBNORMAL;
@@ -1305,6 +1450,36 @@ bool loom_value_facts_from_float_bits(loom_scalar_type_t scalar_type,
   }
 }
 
+// Within either signed half, successive IEEE encodings visit floating values
+// monotonically. A finite endpoint at each end excludes infinities and NaNs
+// throughout the interval. Crossing the sign bit breaks that ordering.
+static bool loom_float_range_from_integer_encodings(
+    loom_scalar_type_t result_type, int32_t bit_count,
+    const loom_value_facts_t* source_facts, loom_value_facts_t* out_facts) {
+  const int64_t lo = source_facts->range_lo;
+  const int64_t hi = source_facts->range_hi;
+  if ((lo < 0) != (hi < 0)) {
+    return false;
+  }
+  const int64_t maximum = INT64_MAX >> (64 - bit_count);
+  if (lo < -maximum - 1 || hi > maximum) {
+    return false;
+  }
+  loom_value_facts_t first, last;
+  double first_value, last_value;
+  if (!loom_value_facts_from_float_bits(result_type, (uint64_t)lo, &first) ||
+      !loom_value_facts_from_float_bits(result_type, (uint64_t)hi, &last) ||
+      !loom_value_facts_as_exact_float(result_type, first, &first_value) ||
+      !loom_value_facts_as_exact_float(result_type, last, &last_value) ||
+      !isfinite(first_value) || !isfinite(last_value)) {
+    return false;
+  }
+  *out_facts = loom_value_facts_make_float_range(
+      result_type, lo < 0 ? last_value : first_value,
+      lo < 0 ? first_value : last_value);
+  return true;
+}
+
 void loom_value_facts_eval_scalar_bitcast(
     loom_scalar_type_t source_type, loom_scalar_type_t result_type,
     const loom_value_facts_t* source_facts,
@@ -1321,7 +1496,15 @@ void loom_value_facts_eval_scalar_bitcast(
                                                   source_bit_count, &bits);
   }
   if (!has_bits) {
-    *out_result_facts = loom_value_facts_unknown();
+    loom_value_facts_t result = loom_value_facts_unknown();
+    if (source_bit_count == result_bit_count &&
+        loom_scalar_type_is_integer(source_type) &&
+        loom_scalar_type_is_float(result_type) &&
+        loom_float_range_from_integer_encodings(result_type, result_bit_count,
+                                                source_facts, &result)) {
+      loom_value_facts_propagate_unary_distribution(*source_facts, &result);
+    }
+    *out_result_facts = result;
     return;
   }
 

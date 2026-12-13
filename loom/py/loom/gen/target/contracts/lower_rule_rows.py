@@ -71,6 +71,7 @@ _GUARD_VALUE_REF_KINDS = frozenset(
         GuardKind.VALUE_FLOAT_EXACTLY_REPRESENTABLE_AS,
         GuardKind.VALUE_EXACT_POWER_OF_TWO_FLOAT,
         GuardKind.VALUE_NOT_NAN,
+        GuardKind.VALUE_POSITIVE_NORMAL_FINITE,
         GuardKind.VALUE_NOT_SUBNORMAL_OR_INSTANCE_FLAGS_HAS_ALL,
         GuardKind.VALUE_I64_RANGE,
         GuardKind.VALUE_I64_RANGE_LE,
@@ -124,6 +125,7 @@ _GUARD_NO_PAYLOAD_KINDS = frozenset(
         GuardKind.VALUE_EXACT_FLOAT,
         GuardKind.VALUE_FLOAT_EXACTLY_REPRESENTABLE_AS,
         GuardKind.VALUE_NOT_NAN,
+        GuardKind.VALUE_POSITIVE_NORMAL_FINITE,
         GuardKind.VALUE_I64_RANGE_LE,
         GuardKind.VALUE_I64_RANGE_GE,
         GuardKind.VALUE_I64_EQUALS_TARGET_SUBGROUP_SIZE,
@@ -682,10 +684,6 @@ def guard_row(
             always=True,
         )
 
-    if row.kind == GuardKind.INDEX_LIST_ELEMENTS_RANGE:
-        _append_field(fields, "selector.index_list.operand_index", row.attr_index, always=True)
-        _append_field(fields, "selector.index_list.attr_index", row.other_attr_index, always=True)
-
     if row.kind == GuardKind.VALUE_TYPE:
         _append_field(
             fields,
@@ -793,7 +791,6 @@ def guard_payload_row(row: LowerGuard) -> list[str]:
         GuardKind.I64_RANGE,
         GuardKind.I64_ARRAY_ELEMENT_RANGE,
         GuardKind.I64_ARRAY_ELEMENTS_RANGE,
-        GuardKind.INDEX_LIST_ELEMENTS_RANGE,
         GuardKind.VALUE_I64_RANGE,
         GuardKind.VALUE_EXACT_POWER_OF_TWO_FLOAT,
         GuardKind.TARGET_SUBGROUP_SIZE_RANGE,
@@ -981,6 +978,7 @@ def attr_copy_row(
         LowerAttrCopyKind.SOURCE_MEMORY_STATIC_BYTE_OFFSET_PLUS_LITERAL,
         LowerAttrCopyKind.SOURCE_MEMORY_STATIC_BYTE_OFFSET_QUOTIENT,
         LowerAttrCopyKind.SOURCE_MEMORY_STATIC_BYTE_OFFSET_REMAINDER,
+        LowerAttrCopyKind.SOURCE_OP_INSTANCE_FLAGS,
         LowerAttrCopyKind.SOURCE_OP_INSTANCE_FLAG,
         LowerAttrCopyKind.VALUE_U32_DIVISOR_MAGIC_SHIFT,
         LowerAttrCopyKind.VALUE_U32_DIVISOR_MAGIC_MULTIPLIER,
@@ -1463,6 +1461,8 @@ def diagnostic_value_row(
     if row.kind == DiagnosticParamKind.U32_LITERAL:
         return [f".u32_value = {row.u32_value}"]
     if row.kind == DiagnosticParamKind.U64_LITERAL:
+        if isinstance(row.u64_value, str):
+            return [f".u64_value = {lower_rule_spelling.c_expression(row.u64_value)}"]
         return [f".u64_value = {lower_rule_spelling.u64_c_literal(row.u64_value)}"]
     if row.kind == DiagnosticParamKind.BOOL_LITERAL:
         return [f".bool_value = {str(row.bool_value).lower()}"]
@@ -1476,19 +1476,6 @@ def diagnostic_value_row(
     ):
         return []
     raise ValueError(f"unsupported diagnostic parameter kind: {row.kind}")
-
-
-def type_pattern_range(
-    type_pattern: TypePattern,
-) -> tuple[int | str, int | str] | None:
-    if type_pattern.minimum_lanes is not None and type_pattern.maximum_lanes is not None:
-        return type_pattern.minimum_lanes, type_pattern.maximum_lanes
-    if type_pattern.minimum_static_elements is not None and type_pattern.maximum_static_elements is not None:
-        return (
-            type_pattern.minimum_static_elements,
-            type_pattern.maximum_static_elements,
-        )
-    return None
 
 
 def type_pattern_range_row(

@@ -1088,6 +1088,13 @@ loom_region_t* loom_func_like_body(loom_func_like_t func);
 const loom_region_descriptor_t* loom_func_like_body_region_descriptor(
     const loom_module_t* module, loom_func_like_t func);
 
+// Within one callable, returns true for its body and for regions declared to
+// exit that callable when taken. Each such region returns the callable's
+// result tuple. Other nested regions return results to their owning operation.
+bool loom_func_like_is_return_region(const loom_module_t* module,
+                                     const loom_region_t* body,
+                                     const loom_region_t* region);
+
 // Returns true when |op| is the declared terminator kind in a block directly
 // owned by |func|'s body. A callable exit's complete operand list is the
 // function result tuple. A same-kind terminator in a nested region is not a
@@ -1232,10 +1239,14 @@ loom_value_slice_t loom_kernel_workload_arg_ids(const loom_module_t* module,
 const loom_predicate_t* loom_func_like_predicates(loom_func_like_t func,
                                                   uint16_t* out_count);
 
-// Returns the authored proof requirements for a provider function. Returns an
-// empty slice for non-provider function kinds and providers without
-// requirements.
+// Returns the authored target requirements for a function-like operation.
+// Returns an empty slice when the operation exposes no requirements field or
+// when that field is absent or explicitly empty.
 loom_parameterized_attr_array_t loom_func_like_requires(loom_func_like_t func);
+
+// Returns true when |func| has one or more authored target requirements.
+// Absent and explicitly empty requirement arrays are equivalent.
+bool loom_func_like_has_requires(loom_func_like_t func);
 
 // Returns the number of leading function arguments consumed while
 // materializing the function-like artifact. Returns zero when the function
@@ -1427,7 +1438,7 @@ loom_region_branch_t loom_region_branch_cast(const loom_module_t* module,
 loom_value_id_t loom_region_branch_selector(loom_region_branch_t branch);
 
 // Returns the Boolean selector truth established by entering |region_index|.
-// Selector-only branches such as keyed switch tables return UNKNOWN.
+// Keyed and selector-only branches return UNKNOWN.
 loom_region_branch_truth_t loom_region_branch_region_truth(
     loom_region_branch_t branch, uint8_t region_index);
 

@@ -89,6 +89,8 @@ class HrxLoader {
   decltype(&hrx_mem_pool_retain) mem_pool_retain;
   decltype(&hrx_mem_pool_release) mem_pool_release;
   decltype(&hrx_mem_pool_get_device_group) mem_pool_get_device_group;
+  decltype(&hrx_mem_pool_allocate_buffer) mem_pool_allocate_buffer;
+  decltype(&hrx_mem_pool_import_buffer) mem_pool_import_buffer;
   decltype(&hrx_mem_pool_trim) mem_pool_trim;
   decltype(&hrx_mem_pool_query_capabilities) mem_pool_query_capabilities;
   decltype(&hrx_mem_pool_query_host_access) mem_pool_query_host_access;
@@ -105,6 +107,7 @@ class HrxLoader {
   decltype(&hrx_memory_transition_prepare_pair) memory_transition_prepare_pair;
   decltype(&hrx_memory_transition_recipe) memory_transition_recipe;
   decltype(&hrx_buffer_mapping_memory_barrier) buffer_mapping_memory_barrier;
+  decltype(&hrx_external_storage_release) external_storage_release;
   decltype(&hrx_device_group_topology_node_count)
       device_group_topology_node_count;
   decltype(&hrx_device_group_query_topology_node)
@@ -140,6 +143,7 @@ class HrxLoader {
   decltype(&hrx_semaphore_query) semaphore_query;
   decltype(&hrx_semaphore_wait) semaphore_wait;
   decltype(&hrx_semaphore_signal) semaphore_signal;
+  decltype(&hrx_slab_pool_signal_releases) slab_pool_signal_releases;
 
   // Streams.
   decltype(&hrx_stream_create) stream_create;
@@ -169,13 +173,6 @@ class HrxLoader {
   decltype(&hrx_event_elapsed_time) event_elapsed_time;
   decltype(&hrx_stream_wait_event) stream_wait_event;
 
-  // Allocator.
-  decltype(&hrx_device_allocator) device_allocator;
-  decltype(&hrx_allocator_retain) allocator_retain;
-  decltype(&hrx_allocator_release) allocator_release;
-  decltype(&hrx_allocator_allocate_buffer) allocator_allocate_buffer;
-  decltype(&hrx_allocator_import_buffer) allocator_import_buffer;
-
   // Buffers.
   decltype(&hrx_buffer_allocate) buffer_allocate;
   decltype(&hrx_buffer_retain) buffer_retain;
@@ -204,14 +201,15 @@ class HrxLoader {
   decltype(&hrx_stream_update_buffer_linear) stream_update_buffer_linear;
 
   // Direct executables.
+  decltype(&hrx_queue_select_executable_target) queue_select_executable_target;
   decltype(&hrx_executable_load_data) executable_load_data;
-  decltype(&hrx_executable_load_file) executable_load_file;
   decltype(&hrx_executable_retain) executable_retain;
   decltype(&hrx_executable_release) executable_release;
   decltype(&hrx_executable_export_count) executable_export_count;
   decltype(&hrx_executable_export_info) executable_export_info;
   decltype(&hrx_executable_lookup_export_by_name)
       executable_lookup_export_by_name;
+  decltype(&hrx_executable_try_lookup_global) executable_try_lookup_global;
 
   // Queue ops.
   decltype(&hrx_queue_fill) queue_fill;

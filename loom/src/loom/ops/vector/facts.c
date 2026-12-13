@@ -1416,8 +1416,7 @@ static bool loom_vector_bitcast_element_facts(
     loom_scalar_type_t result_element_type, loom_value_facts_t* out_facts) {
   loom_value_facts_eval_scalar_bitcast(source_element_type, result_element_type,
                                        &source_facts, out_facts);
-  return loom_value_facts_is_exact(*out_facts) ||
-         loom_value_facts_is_nan(*out_facts);
+  return !loom_value_facts_is_unknown(*out_facts);
 }
 
 // Reinterprets exact small integer vectors whose bitcast changes lane width.
@@ -3445,7 +3444,10 @@ static iree_status_t loom_vector_float_unary_summary_facts(
   loom_value_fact_small_static_lanes_t input_lanes = {0};
   if (!loom_vector_facts_query_small_lanes(context, operand_facts[0],
                                            &input_lanes)) {
-    result_facts[0] = loom_value_facts_unknown();
+    // The operation can establish facts even on arbitrary lanes, such as
+    // the sign of abs or the range of an integer-to-float conversion.
+    const loom_value_facts_t unknown = loom_value_facts_unknown();
+    transfer_fn(scalar_type, &unknown, user_data, &result_facts[0]);
     loom_vector_assume_fast_math_facts(fast_math_flags, &result_facts[0]);
     return iree_ok_status();
   }
@@ -3748,12 +3750,16 @@ static iree_status_t loom_vector_float_ternary_summary_facts(
     return iree_ok_status();
   }
 
-  loom_value_facts_t a = {0};
-  loom_value_facts_t b = {0};
-  loom_value_facts_t c = {0};
-  if (loom_vector_facts_query_uniform_element(context, operand_facts[0], &a) &&
-      loom_vector_facts_query_uniform_element(context, operand_facts[1], &b) &&
-      loom_vector_facts_query_uniform_element(context, operand_facts[2], &c)) {
+  loom_value_facts_t a = loom_vector_numeric_element_facts(operand_facts[0]);
+  loom_value_facts_t b = loom_vector_numeric_element_facts(operand_facts[1]);
+  loom_value_facts_t c = loom_vector_numeric_element_facts(operand_facts[2]);
+  const bool uniform_a =
+      loom_vector_facts_query_uniform_element(context, operand_facts[0], &a);
+  const bool uniform_b =
+      loom_vector_facts_query_uniform_element(context, operand_facts[1], &b);
+  const bool uniform_c =
+      loom_vector_facts_query_uniform_element(context, operand_facts[2], &c);
+  if (uniform_a && uniform_b && uniform_c) {
     loom_value_facts_t element = loom_value_facts_unknown();
     transfer_fn(scalar_type, &a, &b, &c, user_data, &element);
     loom_vector_assume_fast_math_facts(fast_math_flags, &element);
@@ -3765,7 +3771,9 @@ static iree_status_t loom_vector_float_ternary_summary_facts(
   if (!loom_vector_facts_query_ternary_lane_count(
           context, operand_facts[0], operand_facts[1], operand_facts[2],
           &lane_count)) {
-    result_facts[0] = loom_value_facts_unknown();
+    // Even an unrestricted vector lies within uniform number-clamp bounds.
+    // Transfer its common lane properties without claiming all lanes are equal.
+    transfer_fn(scalar_type, &a, &b, &c, user_data, &result_facts[0]);
     loom_vector_assume_fast_math_facts(fast_math_flags, &result_facts[0]);
     return iree_ok_status();
   }
@@ -4295,21 +4303,19 @@ static iree_status_t loom_vector_turnsf_facts(
       op->instance_flags);
 }
 
-iree_status_t loom_vector_sinturnsf_facts(
-    loom_fact_context_t* context, const loom_module_t* module,
-    const loom_op_t* op, const loom_value_facts_t* operand_facts,
-    loom_value_facts_t* result_facts) {
-  return loom_vector_turnsf_facts(context, module, op, operand_facts,
-                                  result_facts, LOOM_FLOAT_TURNS_SIN);
-}
-
-iree_status_t loom_vector_costurnsf_facts(
-    loom_fact_context_t* context, const loom_module_t* module,
-    const loom_op_t* op, const loom_value_facts_t* operand_facts,
-    loom_value_facts_t* result_facts) {
-  return loom_vector_turnsf_facts(context, module, op, operand_facts,
-                                  result_facts, LOOM_FLOAT_TURNS_COS);
-}
+#define LOOM_VECTOR_PHASE_FACTS(name, kind)                             \
+  iree_status_t name(loom_fact_context_t* context,                      \
+                     const loom_module_t* module, const loom_op_t* op,  \
+                     const loom_value_facts_t* operand_facts,           \
+                     loom_value_facts_t* result_facts) {                \
+    return loom_vector_turnsf_facts(context, module, op, operand_facts, \
+                                    result_facts, kind);                \
+  }
+LOOM_VECTOR_PHASE_FACTS(loom_vector_sinturnsf_facts, LOOM_FLOAT_TURNS_SIN)
+LOOM_VECTOR_PHASE_FACTS(loom_vector_costurnsf_facts, LOOM_FLOAT_TURNS_COS)
+LOOM_VECTOR_PHASE_FACTS(loom_vector_sinpif_facts, LOOM_FLOAT_HALF_TURNS_SIN)
+LOOM_VECTOR_PHASE_FACTS(loom_vector_cospif_facts, LOOM_FLOAT_HALF_TURNS_COS)
+#undef LOOM_VECTOR_PHASE_FACTS
 
 LOOM_VECTOR_FLOAT_UNARY_FACTS(loom_vector_tanf_facts, iree_math_tan_f32,
                               iree_math_tan_f64)
@@ -4416,6 +4422,10 @@ static iree_status_t loom_vector_conversion_summary_facts(
   IREE_RETURN_IF_ERROR(loom_vector_float_unary_summary_facts(
       context, result_type, operand_facts, result_facts, transfer_fn, user_data,
       /*fast_math_flags=*/0));
+  if (operand_facts[0].extension_id == LOOM_VALUE_FACT_EXTENSION_ID_NONE &&
+      result_facts[0].extension_id == LOOM_VALUE_FACT_EXTENSION_ID_NONE) {
+    return iree_ok_status();
+  }
   loom_value_facts_t source = operand_facts[0];
   (void)loom_vector_facts_query_uniform_element(context, source, &source);
   source = loom_vector_numeric_element_facts(source);
@@ -4868,6 +4878,15 @@ iree_status_t loom_vector_cmpi_facts(loom_fact_context_t* context,
                                                   &result_facts[0]);
 }
 
+static loom_value_facts_t loom_vector_cmpf_element_facts(
+    loom_scalar_type_t type, uint8_t predicate, const loom_value_facts_t* lhs,
+    const loom_value_facts_t* rhs) {
+  bool result = false;
+  return loom_scalar_cmpf_result_from_facts(type, predicate, lhs, rhs, &result)
+             ? loom_value_facts_exact_i64(result ? 1 : 0)
+             : loom_vector_boolean_range_facts();
+}
+
 iree_status_t loom_vector_cmpf_facts(loom_fact_context_t* context,
                                      const loom_module_t* module,
                                      const loom_op_t* op,
@@ -4893,24 +4912,8 @@ iree_status_t loom_vector_cmpf_facts(loom_fact_context_t* context,
                                               &lhs) &&
       loom_vector_facts_query_uniform_element(context, operand_facts[1],
                                               &rhs)) {
-    double lhs_value = 0.0;
-    double rhs_value = 0.0;
-    loom_value_facts_t element = loom_vector_boolean_range_facts();
-    const bool has_known_nan =
-        loom_value_facts_is_nan(lhs) || loom_value_facts_is_nan(rhs);
-    bool has_values = has_known_nan;
-    if (has_known_nan) {
-      lhs_value = NAN;
-      rhs_value = NAN;
-    } else {
-      has_values =
-          loom_vector_facts_query_exact_float(scalar_type, lhs, &lhs_value) &&
-          loom_vector_facts_query_exact_float(scalar_type, rhs, &rhs_value);
-    }
-    if (has_values && loom_scalar_cmpf_exact_result(predicate, lhs_value,
-                                                    rhs_value, &result)) {
-      element = loom_value_facts_exact_i64(result ? 1 : 0);
-    }
+    const loom_value_facts_t element =
+        loom_vector_cmpf_element_facts(scalar_type, predicate, &lhs, &rhs);
     return loom_value_facts_make_uniform_element(context, element,
                                                  &result_facts[0]);
   }
@@ -4928,24 +4931,8 @@ iree_status_t loom_vector_cmpf_facts(loom_fact_context_t* context,
       return loom_value_facts_make_uniform_element(
           context, loom_vector_boolean_range_facts(), &result_facts[0]);
     }
-    double lhs_value = 0.0;
-    double rhs_value = 0.0;
-    lanes[i] = loom_vector_boolean_range_facts();
-    const bool has_known_nan =
-        loom_value_facts_is_nan(lhs) || loom_value_facts_is_nan(rhs);
-    bool has_values = has_known_nan;
-    if (has_known_nan) {
-      lhs_value = NAN;
-      rhs_value = NAN;
-    } else {
-      has_values =
-          loom_vector_facts_query_exact_float(scalar_type, lhs, &lhs_value) &&
-          loom_vector_facts_query_exact_float(scalar_type, rhs, &rhs_value);
-    }
-    if (has_values && loom_scalar_cmpf_exact_result(predicate, lhs_value,
-                                                    rhs_value, &result)) {
-      lanes[i] = loom_value_facts_exact_i64(result ? 1 : 0);
-    }
+    lanes[i] =
+        loom_vector_cmpf_element_facts(scalar_type, predicate, &lhs, &rhs);
   }
   return loom_vector_make_small_static_lane_facts(context, lanes, lane_count,
                                                   &result_facts[0]);

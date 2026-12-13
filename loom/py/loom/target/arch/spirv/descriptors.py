@@ -127,11 +127,12 @@ from loom.target.arch.spirv.scalar_conversion import (
     ScalarConversion,
 )
 from loom.target.arch.spirv.scalar_memory import (
-    PACKED_STORAGE_BUFFER_VECTORS,
-    RAW_STORAGE_BUFFER_BYTE,
     STORAGE_BUFFER_SCALARS,
+    STORAGE_BUFFER_TRANSFERS,
     StorageBufferScalar,
+    StorageBufferType,
     StorageBufferVector,
+    storage_payload_conversions,
 )
 from loom.target.arch.spirv.subgroup import (
     SPIRV_SUBGROUP_BALLOT_PACKING_INSTRUCTIONS,
@@ -205,12 +206,12 @@ _OFFSET64_VALUE_IMMEDIATE = Immediate(
     unsigned_max=(2**63) - 1,
 )
 
-_ALLOW_CONTRACTION_IMMEDIATE = Immediate(
-    "allow_contraction",
+_FASTMATH_IMMEDIATE = Immediate(
+    "fastmath",
     ImmediateKind.UNSIGNED,
     flags=(ImmediateFlag.DEFAULT_VALUE,),
-    bit_width=1,
-    unsigned_max=1,
+    bit_width=7,
+    unsigned_max=0x7F,
 )
 
 
@@ -678,7 +679,7 @@ def _ordinary_vector_descriptor(
         else ()
     )
     if controls_contraction:
-        immediates += (_ALLOW_CONTRACTION_IMMEDIATE,)
+        immediates += (_FASTMATH_IMMEDIATE,)
     return Descriptor(
         key=row.key,
         mnemonic=row.mnemonic,
@@ -1241,7 +1242,9 @@ def _ptr_access_chain_storage_buffer_descriptor(
             _ptr_storage_buffer_operand("base"),
             _offset64_operand("byte_offset"),
         ),
-        feature_mask_words=(scalar.feature_bits,) if scalar.feature_bits else (),
+        feature_mask_words=(scalar.storage_feature_bits,)
+        if scalar.storage_feature_bits
+        else (),
         asm_forms=_asm(results=("ptr",), operands=("base", "byte_offset")),
         schedule_class=_SCHEDULE_VARIABLE,
         flags=(DescriptorFlag.DEAD_REMOVABLE,),
@@ -1263,7 +1266,9 @@ def _load_storage_buffer_descriptor(
         semantic_tag=f"spirv.op_load.storage_buffer.{scalar.suffix}",
         operands=(_id_result(), _ptr_storage_buffer_operand("ptr")),
         effects=(_storage_buffer_effect(EffectKind.READ, scalar),),
-        feature_mask_words=(scalar.feature_bits,) if scalar.feature_bits else (),
+        feature_mask_words=(scalar.storage_feature_bits,)
+        if scalar.storage_feature_bits
+        else (),
         asm_forms=_asm(
             results=("dst",),
             operands=("ptr",),
@@ -1283,7 +1288,9 @@ def _store_storage_buffer_descriptor(
         semantic_tag=f"spirv.op_store.storage_buffer.{scalar.suffix}",
         operands=(_ptr_storage_buffer_operand("ptr"), _id_operand("value")),
         effects=(_storage_buffer_effect(EffectKind.WRITE, scalar),),
-        feature_mask_words=(scalar.feature_bits,) if scalar.feature_bits else (),
+        feature_mask_words=(scalar.storage_feature_bits,)
+        if scalar.storage_feature_bits
+        else (),
         asm_forms=_asm(operands=("ptr", "value")),
         schedule_class=_SCHEDULE_STORE,
         flags=(DescriptorFlag.SIDE_EFFECTING,),
@@ -1292,37 +1299,24 @@ def _store_storage_buffer_descriptor(
 
 def _storage_buffer_descriptors() -> tuple[Descriptor, ...]:
     descriptors: list[Descriptor] = []
-    for scalar in (*STORAGE_BUFFER_SCALARS, *PACKED_STORAGE_BUFFER_VECTORS):
+    for scalar in STORAGE_BUFFER_TRANSFERS:
         descriptors.append(_ptr_access_chain_storage_buffer_descriptor(scalar))
         descriptors.append(_load_storage_buffer_descriptor(scalar))
         descriptors.append(_store_storage_buffer_descriptor(scalar))
     return tuple(descriptors)
 
 
-def _raw_storage_buffer_byte_descriptors() -> tuple[Descriptor, ...]:
-    scalar = RAW_STORAGE_BUFFER_BYTE
-    convert_from_byte_key = f"spirv.op_uconvert.{scalar.suffix}.u32"
-    convert_to_byte_key = f"spirv.op_uconvert.u32.{scalar.suffix}"
-    return (
-        _ptr_access_chain_storage_buffer_descriptor(scalar),
-        _load_storage_buffer_descriptor(scalar),
-        _store_storage_buffer_descriptor(scalar),
-        _unary_typed_descriptor(
-            key=convert_from_byte_key,
-            mnemonic=f"OpUConvert.{scalar.suffix}.u32",
-            semantic_tag=convert_from_byte_key,
-            operands=(_id_result(), _id_operand("input")),
-            result_value_type=None,
-            feature_bits=scalar.feature_bits,
-        ),
-        _unary_typed_descriptor(
-            key=convert_to_byte_key,
-            mnemonic=f"OpUConvert.u32.{scalar.suffix}",
-            semantic_tag=convert_to_byte_key,
-            operands=(_id_result(), _id_operand("input")),
-            result_value_type=None,
-            feature_bits=scalar.feature_bits,
-        ),
+def _storage_payload_conversion(
+    source: StorageBufferType, target: StorageBufferType
+) -> Descriptor:
+    key = f"spirv.op_u_convert.storage_buffer.{source.suffix}.{target.suffix}"
+    return _unary_typed_descriptor(
+        key=key,
+        mnemonic=f"OpUConvert.storage_buffer.{source.suffix}.{target.suffix}",
+        semantic_tag=key,
+        operands=(_id_result(), _id_operand("input")),
+        result_value_type=None,
+        feature_bits=source.storage_feature_bits | target.storage_feature_bits,
     )
 
 
@@ -1553,9 +1547,7 @@ def _cooperative_matrix_arithmetic_descriptor(
 ) -> Descriptor:
     key = matrix_type.arithmetic_key(operation)
     names = ("lhs", "rhs") if operation.operand_count == 2 else ("value",)
-    immediates = (
-        (_ALLOW_CONTRACTION_IMMEDIATE,) if operation.controls_contraction else ()
-    )
+    immediates = (_FASTMATH_IMMEDIATE,) if operation.controls_contraction else ()
     return Descriptor(
         key=key,
         mnemonic=key.replace(f"spirv.op_{operation.suffix}", operation.mnemonic),
@@ -1653,7 +1645,7 @@ def _scalar_binary_descriptor(
         operands=(_id_result(), _id_operand("lhs"), _id_operand("rhs")),
         result_value_type=_scalar_alu_result_value_type(scalar),
         feature_bits=scalar.feature_bits,
-        immediates=((_ALLOW_CONTRACTION_IMMEDIATE,) if controls_contraction else ()),
+        immediates=((_FASTMATH_IMMEDIATE,) if controls_contraction else ()),
     )
 
 
@@ -2176,7 +2168,10 @@ SPIRV_LOGICAL_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_compare_descriptors(),
         *_select_descriptors(),
         *_storage_buffer_descriptors(),
-        *_raw_storage_buffer_byte_descriptors(),
+        *(
+            _storage_payload_conversion(source, target)
+            for source, target in storage_payload_conversions()
+        ),
         *_logical_storage_descriptors("workgroup"),
         *_logical_storage_descriptors("function"),
         *_atomic_descriptors(),

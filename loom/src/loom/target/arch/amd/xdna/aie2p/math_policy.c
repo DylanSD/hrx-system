@@ -53,6 +53,7 @@
   _(RECIPE_SILU_LOGISTIC_GROUPED_PRODUCT,                                     \
     recipe_silu_logistic_grouped_product,                                     \
     "math.recipe.silu_logistic_grouped_product")                              \
+  _(RECIPE_REMAINDER_U32, recipe_remainder_u32, "math.recipe.remainder_u32")  \
   _(RECIPE_WIDEN_F32_ROUND, recipe_widen_f32_round,                           \
     "math.recipe.widen_f32_round")                                            \
   _(DIV_ARCP, div_arcp, "math.div.arcp")                                      \
@@ -144,11 +145,17 @@ static const loom_target_math_evaluation_t kAie2pMathEvaluations[] = {
         },
 };
 
-#define LOOM_AIE2P_APPROXIMATE_ACTIVATION_OTHER_ELEMENT_TYPES  \
-  (LOOM_SCALAR_TYPE_SET_F8E4M3 | LOOM_SCALAR_TYPE_SET_F8E5M2 | \
-   LOOM_SCALAR_TYPE_SET_F16 | LOOM_SCALAR_TYPE_SET_F32)
+#define LOOM_AIE2P_APPROXIMATE_ACTIVATION_OTHER_ELEMENT_TYPES   \
+  (LOOM_SCALAR_TYPE_SET_8BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F16 | \
+   LOOM_SCALAR_TYPE_SET_F32)
 
 #define LOOM_AIE2P_MATH_RULES(_)                                               \
+  _(REMAINDER_U32, LOOM_SCALAR_TYPE_SET_8BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F16, \
+    ALL, STATIC_ELEMENTS, 1, 4, NONE, REMAINDER_U32, NONE,                     \
+    RECIPE_REMAINDER_U32, NONE, NONE, NONE)                                    \
+  _(NARROW_VECTOR_REMAINDER,                                                   \
+    LOOM_SCALAR_TYPE_SET_8BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F16, VECTOR, ANY,   \
+    0, 0, NONE, UNKNOWN, NONE, OP_SUPPORTED, NONE, NONE, NONE)                 \
   _(EXP2, LOOM_SCALAR_TYPE_SET_F32, ALL, STATIC_ELEMENTS, 1, 0, AFN, UNKNOWN,  \
     NONE, OP_NATIVE_BF16_EXP2, ELEMENT_F32, SHAPE_STATIC_F32_EXP2,             \
     EXP2_EXACT_F32)                                                            \
@@ -199,16 +206,15 @@ static const loom_target_math_evaluation_t kAie2pMathEvaluations[] = {
     SILU_LOGISTIC_F32, GROUPED_PRODUCT_BF16,                                   \
     RECIPE_SILU_LOGISTIC_GROUPED_PRODUCT, ELEMENT_APPROXIMATE_ACTIVATION,      \
     SHAPE_APPROXIMATE_ACTIVATION_PACKET, SILU_EXACT)                           \
-  _(SIN, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN, UNKNOWN, NONE, \
-    OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG, SHAPE_F32_TRIG, TRIG_EXACT_F32)   \
-  _(COS, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN, UNKNOWN, NONE, \
-    OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG, SHAPE_F32_TRIG, TRIG_EXACT_F32)   \
-  _(SINTURNS, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN, UNKNOWN,  \
+  _(TRIG, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN, UNKNOWN,      \
     NONE, OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG, SHAPE_F32_TRIG,             \
     TRIG_EXACT_F32)                                                            \
-  _(COSTURNS, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN, UNKNOWN,  \
-    NONE, OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG, SHAPE_F32_TRIG,             \
-    TRIG_EXACT_F32)                                                            \
+  _(SINPI, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN,              \
+    SIN_TURNS_F32, NONE, OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG,              \
+    SHAPE_F32_TRIG, TRIG_EXACT_F32)                                            \
+  _(COSPI, LOOM_SCALAR_TYPE_SET_F32, SCALAR, RANK_ONE, 1, 1, AFN,              \
+    COS_TURNS_F32, NONE, OP_NATIVE_BF16_MAC_TRIG, SHAPE_F32_TRIG,              \
+    SHAPE_F32_TRIG, TRIG_EXACT_F32)                                            \
   _(EXP, LOOM_SCALAR_TYPE_SET_F32, ALL, RANK_ONE, 1, 16, AFN, UNKNOWN, NONE,   \
     OP_NATIVE_BF16_EXP, SHAPE_F32_EXP, SHAPE_F32_EXP, EXP_EXACT_F32)           \
   _(TANH, LOOM_SCALAR_TYPE_SET_F32, ALL, STATIC_ELEMENTS, 1, 0, AFN, UNKNOWN,  \
@@ -294,6 +300,7 @@ static const loom_target_math_policy_rule_t
 
 static const loom_target_math_policy_rule_span_t
     kAie2pMathOperationSpans[LOOM_TARGET_MATH_OP_COUNT] = {
+        [LOOM_TARGET_MATH_OP_REMF] = LOOM_AIE2P_MATH_SPAN(REMAINDER_U32, 2),
         [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_AIE2P_MATH_SPAN(EXP2, 1),
         [LOOM_TARGET_MATH_OP_SQRTF] = LOOM_AIE2P_MATH_SPAN(SQRT, 1),
         [LOOM_TARGET_MATH_OP_RSQRTF] = LOOM_AIE2P_MATH_SPAN(RSQRT, 1),
@@ -306,10 +313,12 @@ static const loom_target_math_policy_rule_span_t
         [LOOM_TARGET_MATH_OP_LOGISTICF] =
             LOOM_AIE2P_MATH_SPAN(LOGISTIC_OTHER, 2),
         [LOOM_TARGET_MATH_OP_SILUF] = LOOM_AIE2P_MATH_SPAN(SILU_OTHER, 2),
-        [LOOM_TARGET_MATH_OP_SINF] = LOOM_AIE2P_MATH_SPAN(SIN, 1),
-        [LOOM_TARGET_MATH_OP_COSF] = LOOM_AIE2P_MATH_SPAN(COS, 1),
-        [LOOM_TARGET_MATH_OP_SINTURNSF] = LOOM_AIE2P_MATH_SPAN(SINTURNS, 1),
-        [LOOM_TARGET_MATH_OP_COSTURNSF] = LOOM_AIE2P_MATH_SPAN(COSTURNS, 1),
+        [LOOM_TARGET_MATH_OP_SINF] = LOOM_AIE2P_MATH_SPAN(TRIG, 1),
+        [LOOM_TARGET_MATH_OP_COSF] = LOOM_AIE2P_MATH_SPAN(TRIG, 1),
+        [LOOM_TARGET_MATH_OP_SINTURNSF] = LOOM_AIE2P_MATH_SPAN(TRIG, 1),
+        [LOOM_TARGET_MATH_OP_COSTURNSF] = LOOM_AIE2P_MATH_SPAN(TRIG, 1),
+        [LOOM_TARGET_MATH_OP_SINPIF] = LOOM_AIE2P_MATH_SPAN(SINPI, 1),
+        [LOOM_TARGET_MATH_OP_COSPIF] = LOOM_AIE2P_MATH_SPAN(COSPI, 1),
         [LOOM_TARGET_MATH_OP_EXPF] = LOOM_AIE2P_MATH_SPAN(EXP, 1),
         [LOOM_TARGET_MATH_OP_TANHF] = LOOM_AIE2P_MATH_SPAN(TANH, 1),
         [LOOM_TARGET_MATH_OP_MULF] = LOOM_AIE2P_MATH_SPAN(MUL_F16, 2),

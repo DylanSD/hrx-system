@@ -151,9 +151,17 @@ class HrxRuntime {
              " bytes=" + std::to_string(words_per_node_ * sizeof(uint32_t));
     const auto image = hrx_cts::FindAmdgpuExecutableTestImage(architecture);
     Require(image.file != nullptr, "no configured HSACO for selected GPU");
-    Check(api_.executable_load_data(device_, image.file->data, image.file->size,
-                                    "amdgpu", image.target_key.c_str(),
-                                    &module_));
+    hrx_executable_target_info_t target_info = {};
+    Check(api_.queue_select_executable_target(
+        dispatch_queue_, {.data = "amdgpu", .size = sizeof("amdgpu") - 1},
+        HRX_EXECUTABLE_TARGET_KIND_FLAG_EXACT, &target_info));
+    const hrx_executable_load_options_t load_options = {
+        .flags = HRX_EXECUTABLE_LOAD_FLAG_ALLOW_OPTIMIZATION,
+    };
+    Check(api_.executable_load_data(
+        dispatch_queue_, target_info.target,
+        {.data = image.file->data, .data_length = image.file->size},
+        &load_options, &module_));
     Check(api_.executable_lookup_export_by_name(module_, "hrx_store_output",
                                                 &ordinal_));
     Check(api_.executable_export_info(module_, ordinal_, &info_));
@@ -173,17 +181,15 @@ class HrxRuntime {
     const auto initial_values =
         InitialValues(count, operation_, words_per_node_);
     const size_t allocation_size = initial_values.size() * sizeof(uint32_t);
-    hrx_buffer_params_t params = {
-        .type = host ? HRX_MEMORY_TYPE_HOST_LOCAL |
-                           HRX_MEMORY_TYPE_HOST_COHERENT |
-                           HRX_MEMORY_TYPE_DEVICE_VISIBLE
-                     : HRX_MEMORY_TYPE_DEVICE_LOCAL,
-        .access = HRX_MEMORY_ACCESS_ALL,
-        .usage = HRX_BUFFER_USAGE_DEFAULT |
-                 (host ? HRX_BUFFER_USAGE_MAPPING_PERSISTENT : 0u),
-    };
-    Check(api_.allocator_allocate_buffer(api_.device_allocator(device_), params,
-                                         allocation_size, &buffer_));
+    Check(api_.buffer_allocate(
+        stream_, allocation_size,
+        host ? HRX_MEMORY_TYPE_HOST_LOCAL | HRX_MEMORY_TYPE_HOST_COHERENT |
+                   HRX_MEMORY_TYPE_DEVICE_VISIBLE
+             : HRX_MEMORY_TYPE_DEVICE_LOCAL,
+        HRX_BUFFER_USAGE_DEFAULT |
+            (host ? HRX_BUFFER_USAGE_MAPPING_PERSISTENT : 0u),
+        &buffer_));
+    Check(api_.stream_synchronize(stream_, HRX_WAIT_FLAG_NONE));
     if (host) {
       void* mapped = nullptr;
       Check(api_.buffer_map(buffer_, HRX_MAP_READ | HRX_MAP_WRITE, 0,
@@ -314,10 +320,15 @@ class HrxRuntime {
         const hrx_graph_kernel_node_attrs_t attrs = {
             module_,
             ordinal_,
-            {{1, 1, 1},
-             {info_.workgroup_size[0], info_.workgroup_size[1],
-              info_.workgroup_size[2]},
-             0},
+            {
+                .workgroup_count = {1, 1, 1},
+                .workgroup_size =
+                    {
+                        info_->workgroup_size[0],
+                        info_->workgroup_size[1],
+                        info_->workgroup_size[2],
+                    },
+            },
             &value,
             sizeof(value),
             &binding,
@@ -361,7 +372,7 @@ class HrxRuntime {
   // Reflected store export index.
   uint32_t ordinal_ = 0;
   // Reflected dimensions used by every dispatch.
-  hrx_executable_export_info_t info_ = {};
+  const hrx_executable_export_info_t* info_ = nullptr;
   // Row-local graph retained through its last completion.
   hrx_graph_t graph_ = nullptr;
   // Second template with changed constants for alternating updates.

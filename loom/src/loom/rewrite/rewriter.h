@@ -144,6 +144,9 @@ struct loom_rewriter_t {
   // Number of successful vector-to-scalar rewrites.
   uint64_t scalarized_op_count;
 
+  // Semantic invalidation queue entries consumed by completed publications.
+  uint64_t published_fact_op_count;
+
   // Creation provenance active during a rewrite callback.
   struct {
     // Optional observer for creations with an explicit rewrite source.
@@ -288,6 +291,10 @@ iree_status_t loom_rewriter_build_constant(loom_rewriter_t* rewriter,
                                            loom_type_t result_type,
                                            loom_location_id_t location,
                                            loom_value_id_t* out_value_id);
+
+// Whether every result can be folded by the active constant materializer.
+bool loom_rewriter_can_fold(const loom_rewriter_t* rewriter,
+                            const loom_op_t* op);
 
 // Publishes pending fact equations, then attempts to fold a side-effect-free op
 // with vtable fact inference to constants using the maintained result facts.
@@ -460,6 +467,21 @@ iree_status_t loom_rewriter_remove_block_args(loom_rewriter_t* rewriter,
 // no-op.
 iree_status_t loom_rewriter_move_before(loom_rewriter_t* rewriter,
                                         loom_op_t* op, loom_op_t* before_op);
+
+// Moves the prefix of |end|'s block to another block immediately ahead of
+// |before|, preserving order. |end| stays in its original block.
+iree_status_t loom_rewriter_move_block_prefix_before(loom_rewriter_t* rewriter,
+                                                     loom_op_t* end,
+                                                     loom_op_t* before);
+
+// Inlines one single-block region, forwards its terminator operands to the
+// results of |op|, and erases |op|. Block arguments must already have been
+// substituted. A selected optional arm can be absent on a resultless op.
+// |before| is |op| or an enclosing owner that will itself be inlined.
+iree_status_t loom_rewriter_inline_region_before(loom_rewriter_t* rewriter,
+                                                 loom_op_t* op,
+                                                 uint8_t selected,
+                                                 loom_op_t* before);
 
 // Moves |op| to the end of |target_block| while preserving its subtree.
 //

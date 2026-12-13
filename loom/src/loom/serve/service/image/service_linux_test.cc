@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <string>
@@ -14,12 +15,14 @@
 #include <utility>
 
 #include "iree/async/proactor.h"
+#include "iree/base/threading/notification.h"
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
 #include "iree/vm/buffer.h"
 #include "loom/runtime/device/device.h"
 #include "loom/runtime/testing/device.h"
 #include "loom/serve/server/router.h"
+#include "loom/serve/service/image/http.h"
 #include "loom/serve/service/image/service.h"
 #include "loom/serve/telemetry/record.h"
 #include "loom/serve/testing/http_harness.h"
@@ -62,6 +65,8 @@ struct loom_serve_test_image_gate_t {
   bool admission_available = true;
   // Unsubmitted payloads discarded on denied admission, read after join.
   uint32_t discarded = 0;
+  // One-shot terminal status injected from the serialized owner.
+  bool fail_query = false;
 
   static iree_status_t Admit(
       void* self, loom_runtime_residency_admission_t* out_admission) {
@@ -86,7 +91,9 @@ struct loom_serve_test_image_gate_t {
   }
   static iree_status_t Prepare(void* self,
                                const loom_serve_image_request_t* request,
-                               loom_service_prepared_request_t* out_prepared) {
+                               loom_service_prepared_request_t* out_prepared,
+                               iree_status_t* out_rejection) {
+    *out_rejection = iree_ok_status();
     *out_prepared = {.units = 1, .tag = 17};
     IREE_RETURN_IF_ERROR(iree_vm_buffer_create(16, 8, iree_allocator_system(),
                                                &out_prepared->bytes));
@@ -97,7 +104,9 @@ struct loom_serve_test_image_gate_t {
   static iree_status_t PrepareBatch(
       void* self, iree_host_size_t count,
       const loom_service_prepared_request_t* requests, const iree_host_size_t*,
-      loom_service_image_prepared_t* out_prepared) {
+      loom_service_image_prepared_t* out_prepared,
+      iree_status_t* out_rejection) {
+    *out_rejection = iree_ok_status();
     EXPECT_EQ(count, 1u);
     static_cast<loom_serve_test_image_gate_t*>(self)->admission_available =
         static_cast<const uint8_t*>(
@@ -127,6 +136,61 @@ struct loom_serve_test_image_gate_t {
     }
     return iree_make_const_byte_span(gate->pixel, sizeof(gate->pixel));
   }
+  static iree_status_t QueryStatus(void* self) {
+    auto* gate = static_cast<loom_serve_test_image_gate_t*>(self);
+    if (!std::exchange(gate->fail_query, false)) {
+      return iree_ok_status();
+    }
+    return iree_make_status(IREE_STATUS_ABORTED, "image query witness");
+  }
+};
+
+// Native delivery receipt used to prove move-on-accept and independent
+// delivery/semantic retirement without involving HTTP carrier storage.
+struct ImageConsumerProbe {
+  static bool IsOpen(void* self) {
+    return static_cast<ImageConsumerProbe*>(self)->open;
+  }
+  static iree_status_t Encode(const loom_serve_image_request_t*,
+                              iree_const_byte_span_t, iree_host_size_t,
+                              uint64_t, iree_time_t, loom_service_image_work_t*,
+                              iree_string_builder_t* output) {
+    return iree_string_builder_append_cstring(output, "probe");
+  }
+  static iree_status_t End(void* self, loom_serve_image_result_t result,
+                           const iree_status_t status, iree_string_builder_t*,
+                           bool* out_delivered) {
+    auto* probe = static_cast<ImageConsumerProbe*>(self);
+    ++probe->ends;
+    probe->result = result;
+    probe->status_code = iree_status_code(status);
+    *out_delivered = result != LOOM_SERVE_IMAGE_RESULT_CANCELLED;
+    return iree_ok_status();
+  }
+  static void Discard(void* self) {
+    ++static_cast<ImageConsumerProbe*>(self)->discards;
+  }
+
+  loom_serve_image_consumer_t consumer() {
+    static const loom_serve_image_consumer_vtable_t vtable = {
+        .is_open = IsOpen,
+        .encode = Encode,
+        .end = End,
+        .discard = Discard,
+    };
+    return {.self = this, .vtable = &vtable};
+  }
+
+  // Owner-visible interest state.
+  bool open = true;
+  // Exact discard calls observed by this receipt.
+  uint32_t discards = 0;
+  // Exact terminal delivery calls observed by this receipt.
+  uint32_t ends = 0;
+  // Last terminal semantic result.
+  loom_serve_image_result_t result = LOOM_SERVE_IMAGE_RESULT_COMPLETED;
+  // Last borrowed status code observed by end.
+  iree_status_code_t status_code = IREE_STATUS_OK;
 };
 
 // Owns every dependency of the router. Fatal assertions leave the outer
@@ -169,6 +233,7 @@ class ImageServiceFixture : public ::testing::Test {
   void Initialize(loom_runtime_device_group_t* group) {
     group_ = group;
     host_ = loom_runtime_device_host(loom_runtime_device_group_at(group_, 0));
+    service_allocator_ = {this, ServiceAllocatorControl};
     for (iree_host_size_t i = 0; i < loom_runtime_device_group_count(group_);
          ++i) {
       IREE_ASSERT_OK(loom_runtime_device_create_execution(
@@ -252,14 +317,19 @@ class ImageServiceFixture : public ::testing::Test {
         .prepare_batch = loom_serve_test_image_gate_t::PrepareBatch,
         .set_observer = [](void*, loom_runtime_wake_callback_t) {},
         .advance_batch =
-            [](void*, bool, bool* out_complete) {
-              *out_complete = true;
+            [](void*, loom_service_specialization_flags_t,
+               loom_service_specialization_result_t* out_result) {
+              *out_result = {
+                  .complete = true,
+                  .rejection = iree_ok_status(),
+              };
               return iree_ok_status();
             },
         .discard_batch = loom_serve_test_image_gate_t::DiscardPreparedRequest,
         .try_admit = loom_serve_test_image_gate_t::Admit,
         .submit = loom_serve_test_image_gate_t::Submit,
         .complete = loom_serve_test_image_gate_t::Complete,
+        .query_status = loom_serve_test_image_gate_t::QueryStatus,
     };
     const loom_serve_image_service_options_t options = {
         .name = name,
@@ -268,9 +338,10 @@ class ImageServiceFixture : public ::testing::Test {
         .pending_capacity = 1,
         .heartbeat_interval = heartbeat_interval,
     };
-    IREE_ASSERT_OK(loom_serve_image_service_allocate(
-        host_, generator, &options, nullptr, host_allocator_, &images_[index]));
-    services_[index] = loom_serve_image_service_interface(images_[index]);
+    IREE_ASSERT_OK(
+        loom_serve_image_service_allocate(host_, generator, &options, nullptr,
+                                          service_allocator_, &images_[index]));
+    services_[index] = loom_serve_image_http_interface(images_[index]);
   }
 
   void Start(size_t count, iree_host_size_t request_quota) {
@@ -376,8 +447,24 @@ class ImageServiceFixture : public ::testing::Test {
                                         parameters, inout_pointer);
   }
 
+  static iree_status_t ServiceAllocatorControl(void* self,
+                                               iree_allocator_command_t command,
+                                               const void* parameters,
+                                               void** inout_pointer) {
+    auto* fixture = static_cast<ImageServiceFixture*>(self);
+    if (command != IREE_ALLOCATOR_COMMAND_FREE &&
+        fixture->fail_next_service_allocation_.exchange(false)) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "image response allocation witness");
+    }
+    return fixture->host_allocator_.ctl(fixture->host_allocator_.self, command,
+                                        parameters, inout_pointer);
+  }
+
   // Allocator shared by every fixture-owned production object.
   const iree_allocator_t host_allocator_ = iree_allocator_system();
+  // Service allocator with one explicitly armed response-allocation failure.
+  iree_allocator_t service_allocator_ = {};
   // Borrowed suite CPU executor and asynchronous I/O infrastructure.
   loom_runtime_host_t* host_ = nullptr;
   // Borrowed suite group, optionally with a second independent placement.
@@ -398,6 +485,8 @@ class ImageServiceFixture : public ::testing::Test {
   HttpHarness http_;
   // Rejects new receives after listener startup; freeing remains available.
   std::atomic<bool> fail_listener_allocations_{false};
+  // The next non-free image service allocation fails exactly once.
+  std::atomic<bool> fail_next_service_allocation_{false};
   // Admission capacity mutated only by the serialized router owner.
   bool occupied_ = false;
   // Model dependencies, alive until the services and executor retire.
@@ -477,8 +566,14 @@ class ImageServiceTestBase : public SharedImageServiceFixture<WorkerCount, 1> {
       if (target == "/v1/status") {
         EXPECT_NE(
             response.find(
-                R"("input_modalities":["text"],"output_modalities":["image"],"loom":{"kind":"image","endpoint":"/v1/images/generations","tokenize":false,"status":{"phase":"generating","queued_requests":0,"active_requests":1,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":)"),
-            std::string::npos);
+                R"("input_modalities":["text"],"output_modalities":["image"],"loom":{"kind":"image","endpoint":"/v1/images/generations","tokenize":false)"),
+            std::string::npos)
+            << response;
+        EXPECT_NE(
+            response.find(
+                R"("status":{"phase":"generating","queued_requests":0,"active_requests":1,"oldest_queued_age_seconds":0.000000000,"oldest_active_age_seconds":)"),
+            std::string::npos)
+            << response;
         const std::string key = "\"oldest_active_age_seconds\":";
         const auto offset = response.find(key);
         ASSERT_NE(offset, std::string::npos);
@@ -568,6 +663,47 @@ TEST_F(ImageServiceTest, DeviceFailureAndHeartbeatStayLiveDuringDeviceWait) {
   ExerciseCompletion(CompletionMode::kDeviceFailure);
 }
 
+TEST_F(ImageServiceTest,
+       ResponseAllocationFailureDoesNotStopQueuedOrSubsequentRequests) {
+  HttpClient failed;
+  IREE_ASSERT_OK(SendImage("image-witness", 0, &failed));
+  IREE_ASSERT_OK(
+      gates_[0].Await(failed.get(), loom_serve_test_image_gate_t::kSubmitted));
+
+  HttpClient queued;
+  IREE_ASSERT_OK(SendImage("image-witness", 0, &queued));
+  std::string response;
+  IREE_ASSERT_OK(Get("/v1/status", &response));
+  EXPECT_NE(response.find("\"queued_requests\":1"), std::string::npos)
+      << response;
+
+  fail_next_service_allocation_.store(true);
+  ReleaseDependency();
+  IREE_ASSERT_OK(http_.Read(failed.release(), false, &response));
+  EXPECT_EQ(response.find("HTTP/1.1 503"), 0u) << response;
+  EXPECT_NE(response.find("image response allocation witness"),
+            std::string::npos)
+      << response;
+  IREE_ASSERT_OK(http_.Read(queued.release(), false, &response));
+  EXPECT_NE(response.find("\"b64_json\":\"iVBOR"), std::string::npos)
+      << response;
+
+  HttpClient subsequent;
+  IREE_ASSERT_OK(SendImage("image-witness", 0, &subsequent));
+  IREE_ASSERT_OK(http_.Read(subsequent.release(), false, &response));
+  EXPECT_NE(response.find("\"b64_json\":\"iVBOR"), std::string::npos)
+      << response;
+
+  loom_serve_http_server_request_stop(server_);
+  IREE_ASSERT_OK(http_.Join());
+  const auto counters = *services_[0].telemetry.counters;
+  EXPECT_EQ(counters.requests, 3u);
+  EXPECT_EQ(counters.completed, 2u);
+  EXPECT_EQ(counters.failed, 1u);
+  EXPECT_EQ(counters.batches, 3u);
+  EXPECT_EQ(gates_[0].completed, 3u);
+}
+
 TEST_F(ImageServiceTest, TransportFailureReleasesHeldDeviceDependency) {
   fail_listener_allocations_.store(true);
   ::testing::TestPartResultArray failures;
@@ -615,6 +751,183 @@ TEST_F(ImageServiceTest, TransportFailureTerminatesHeartbeatWait) {
 
 TEST_F(ImageParallelServiceTest, ResponseCompletesWithFourWorkers) {
   ExerciseCompletion(CompletionMode::kResponse);
+}
+
+class ImageNativeOwnershipTest : public SharedImageServiceFixture<1, 1> {
+ protected:
+  void SetUp() override {
+    iree_notification_initialize(&notification_);
+    ASSERT_NO_FATAL_FAILURE(InitializeSharedGroup());
+    gates_[0].execution = executions_[0];
+    ASSERT_NO_FATAL_FAILURE(AddImage(0, IREE_SV("image-native"), 0));
+    const loom_runtime_wake_callback_t observer = {
+        [](void* self) {
+          iree_notification_post(static_cast<iree_notification_t*>(self),
+                                 IREE_ALL_WAITERS);
+        },
+        &notification_};
+    loom_runtime_device_group_set_observer(group_, observer);
+    services_[0].runtime.vtable->set_observer(services_[0].runtime.self,
+                                              observer);
+  }
+
+  void TearDown() override {
+    ReleaseDependency();
+    while (
+        services_[0].runtime.vtable->has_requests(services_[0].runtime.self) ||
+        services_[0].runtime.vtable->is_pending(services_[0].runtime.self)) {
+      const auto ticket = iree_notification_prepare_wait(&notification_);
+      iree_status_t status = loom_runtime_device_group_advance(group_);
+      bool progress = false;
+      if (iree_status_is_ok(status)) {
+        status = services_[0].runtime.vtable->advance(
+            services_[0].runtime.self, LOOM_RUNTIME_SERVICE_FLAG_STOPPING,
+            &progress);
+      }
+      const bool pending =
+          services_[0].runtime.vtable->has_requests(
+              services_[0].runtime.self) ||
+          services_[0].runtime.vtable->is_pending(services_[0].runtime.self);
+      if (!iree_status_is_ok(status) || !pending || progress) {
+        iree_notification_cancel_wait(&notification_);
+      } else {
+        iree_notification_commit_wait(&notification_, ticket,
+                                      IREE_DURATION_ZERO,
+                                      IREE_TIME_INFINITE_FUTURE);
+      }
+      if (!iree_status_is_ok(status)) {
+        IREE_EXPECT_STATUS_IS(IREE_STATUS_ABORTED, status);
+      }
+    }
+    services_[0].runtime.vtable->set_observer(services_[0].runtime.self, {});
+    loom_runtime_device_group_set_observer(group_, {});
+    ImageServiceFixture::TearDown();
+    iree_notification_deinitialize(&notification_);
+  }
+
+  iree_status_t Advance(loom_runtime_service_flags_t flags = 0) {
+    IREE_RETURN_IF_ERROR(loom_runtime_device_group_advance(group_));
+    bool progress = false;
+    return services_[0].runtime.vtable->advance(services_[0].runtime.self,
+                                                flags, &progress);
+  }
+
+  template <typename Predicate>
+  void AdvanceUntil(Predicate ready) {
+    while (!ready()) {
+      const auto ticket = iree_notification_prepare_wait(&notification_);
+      iree_status_t status = Advance();
+      if (!iree_status_is_ok(status) || ready()) {
+        iree_notification_cancel_wait(&notification_);
+      } else {
+        iree_notification_commit_wait(&notification_, ticket,
+                                      IREE_DURATION_ZERO,
+                                      IREE_TIME_INFINITE_FUTURE);
+      }
+      IREE_ASSERT_OK(status);
+    }
+  }
+
+  void ParseRequest(loom_serve_image_request_t* out_request) {
+    const auto options = loom_serve_image_service_request_options(images_[0]);
+    IREE_ASSERT_OK(loom_serve_image_http_parse(
+        IREE_SV(R"({"model":"image-native","prompt":"ownership"})"), &options,
+        out_request));
+  }
+
+  // Native owner wake joined before fixture resources retire.
+  iree_notification_t notification_;
+};
+
+TEST_F(ImageNativeOwnershipTest,
+       NativeProjectionAndPressurePreserveCallerOwnership) {
+  const auto native = loom_serve_image_service_interface(images_[0]);
+  EXPECT_EQ(native.http.accept, nullptr);
+  EXPECT_EQ(native.http.endpoint, nullptr);
+  EXPECT_EQ(native.runtime.self, services_[0].runtime.self);
+  EXPECT_NE(services_[0].http.accept, nullptr);
+  EXPECT_NE(services_[0].http.endpoint, nullptr);
+
+  std::array<loom_serve_image_request_t, 2> accepted_requests = {};
+  std::array<ImageConsumerProbe, 2> accepted_probes;
+  for (size_t i = 0; i < accepted_requests.size(); ++i) {
+    ASSERT_NO_FATAL_FAILURE(ParseRequest(&accepted_requests[i]));
+    auto consumer = accepted_probes[i].consumer();
+    bool accepted = false;
+    IREE_ASSERT_OK(loom_serve_image_service_try_accept(
+        images_[0], &accepted_requests[i], iree_time_now(), &consumer,
+        &accepted));
+    EXPECT_TRUE(accepted);
+    EXPECT_EQ(accepted_requests[i].prompt.buffer, nullptr);
+    EXPECT_EQ(consumer.vtable, nullptr);
+  }
+
+  loom_serve_image_request_t pressure_request = {};
+  ASSERT_NO_FATAL_FAILURE(ParseRequest(&pressure_request));
+  const auto prompt = iree_string_builder_view(&pressure_request.prompt);
+  const std::string expected_prompt(prompt.data, prompt.size);
+  ImageConsumerProbe pressure_probe;
+  auto pressure_consumer = pressure_probe.consumer();
+  bool accepted = true;
+  IREE_ASSERT_OK(loom_serve_image_service_try_accept(
+      images_[0], &pressure_request, iree_time_now(), &pressure_consumer,
+      &accepted));
+  EXPECT_FALSE(accepted);
+  EXPECT_EQ(
+      std::string(iree_string_builder_view(&pressure_request.prompt).data,
+                  iree_string_builder_view(&pressure_request.prompt).size),
+      expected_prompt);
+  EXPECT_NE(pressure_consumer.vtable, nullptr);
+  pressure_consumer.vtable->discard(pressure_consumer.self);
+  pressure_consumer = {};
+  loom_serve_image_request_deinitialize(&pressure_request);
+  EXPECT_EQ(pressure_probe.discards, 1u);
+
+  IREE_ASSERT_OK(Advance(LOOM_RUNTIME_SERVICE_FLAG_STOPPING));
+  EXPECT_FALSE(native.runtime.vtable->has_requests(native.runtime.self));
+  EXPECT_FALSE(native.runtime.vtable->is_pending(native.runtime.self));
+  EXPECT_EQ(native.telemetry.counters->requests, 2u);
+  EXPECT_EQ(native.telemetry.counters->cancelled, 2u);
+  for (const auto& probe : accepted_probes) {
+    EXPECT_EQ(probe.ends, 1u);
+    EXPECT_EQ(probe.result, LOOM_SERVE_IMAGE_RESULT_CANCELLED);
+    EXPECT_EQ(probe.status_code, IREE_STATUS_OK);
+  }
+}
+
+TEST_F(ImageNativeOwnershipTest, WorkFailureSurvivesEarlierDeliveryRetirement) {
+  loom_serve_image_request_t request = {};
+  ASSERT_NO_FATAL_FAILURE(ParseRequest(&request));
+  ImageConsumerProbe probe;
+  auto consumer = probe.consumer();
+  bool accepted = false;
+  IREE_ASSERT_OK(loom_serve_image_service_try_accept(
+      images_[0], &request, iree_time_now(), &consumer, &accepted));
+  ASSERT_TRUE(accepted);
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil([&] {
+    return (gates_[0].events.load(std::memory_order_acquire) &
+            loom_serve_test_image_gate_t::kSubmitted) != 0;
+  }));
+  EXPECT_STREQ(services_[0].snapshot(services_[0].runtime.self).phase,
+               "generating");
+
+  probe.open = false;
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil([&] { return probe.discards == 1; }));
+  EXPECT_EQ(probe.ends, 0u);
+  EXPECT_EQ(services_[0].snapshot(services_[0].runtime.self).active_requests,
+            1u);
+
+  gates_[0].fail_query = true;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_ABORTED, Advance());
+  ReleaseDependency();
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil([&] {
+    return services_[0].telemetry.counters->failed == 1 &&
+           !services_[0].runtime.vtable->is_pending(services_[0].runtime.self);
+  }));
+  EXPECT_EQ(services_[0].telemetry.counters->cancelled, 0u);
+  EXPECT_EQ(probe.discards, 1u);
+  EXPECT_EQ(probe.ends, 0u);
+  EXPECT_EQ(gates_[0].completed, 1u);
 }
 
 enum class AdmissionMode { kResponse, kCancel, kShutdown, kIndependent };

@@ -348,8 +348,8 @@ typedef struct iree_hal_dispatch_config_t {
   // Static workgroup count, used when one of the _INDIRECT_PARAMETERS flags is
   // not specified and otherwise ignored.
   uint32_t workgroup_count[3];
-  // Indirect workgroup count fetched from a buffer when the appropriate flag is
-  // specified:
+  // Device-authored workgroup geometry fetched from a buffer when the
+  // appropriate flag is specified:
   // - IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_PARAMETERS:
   //   Device will fetch the workgroup count immediately before issuing the
   //   dispatch. An execution barrier must have been inserted between any
@@ -362,7 +362,13 @@ typedef struct iree_hal_dispatch_config_t {
   //   the command buffer.
   // The workgroup count buffer must have been allocated with
   // IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS and be of
-  // IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE.
+  // IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE. Without
+  // IREE_HAL_DISPATCH_FLAG_COOPERATIVE the reference contains an
+  // iree_hal_dispatch_indirect_parameters_t. Cooperative dispatches use an
+  // iree_hal_dispatch_cooperative_indirect_parameters_t. Required range and
+  // alignment are returned by
+  // iree_hal_dispatch_indirect_parameters_required_byte_length() and
+  // iree_hal_dispatch_indirect_parameters_required_alignment().
   iree_hal_buffer_ref_t workgroup_count_ref;
   // Size, in bytes, of any dynamically-sized workgroup local memory required.
   // This is added on top of the static workgroup local memory declared by the
@@ -803,19 +809,18 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_copy_buffer_linear(
 // destroyed and otherwise substituted with binding table values provided during
 // submission.
 //
-// By default the IREE HAL ABI is used to pass |constants| and |bindings| to the
-// target function. If IREE_HAL_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS is set
-// then the |bindings| are ignored and |constants| are passed directly to the
-// dispatch function without modification. When
-// IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_ARGUMENTS or
-// IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_ARGUMENTS are specified |constants|
-// are ignored and |bindings| must be a single binding referencing the argument
-// data that is fetched from device visible memory. Targets may have specific
-// requirements on alignment and padding. Only the argument buffer will be
-// retained and any buffer references inside the arguments are not tracked. The
-// argument buffer must have been allocated with
-// IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS and be of
-// IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE.
+// By default |constants| and |bindings| use the dense HAL argument layout.
+// With IREE_HAL_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS, pack the explicit
+// arguments in |constants| using the target ABI and pass empty |bindings|.
+// The target may supply additional implicit arguments.
+//
+// With IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_ARGUMENTS or
+// IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_ARGUMENTS, pass empty |constants|
+// and a single binding containing the native argument block. This buffer
+// requires IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS and
+// IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE. In both direct and indirect native
+// layouts, allocations addressed by embedded pointers are not retained and
+// must remain live through completion of every execution.
 //
 // Fails if the queue does not support dispatch operations or
 // IREE_HAL_COMMAND_CATEGORY_DISPATCH was not set.

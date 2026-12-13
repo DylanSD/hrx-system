@@ -6,20 +6,40 @@
 
 load("//loom/build_tools/bazel:defs.bzl", "loom_corpus_test")
 load("//loom/src/loom/test/corpus:catalog.bzl", "LOOM_CORPUS")
-load("//loom/target/amd/xdna:execution_profiles.bzl", "XDNA_HARDWARE_PROFILE")
+load("//loom/target/amd/xdna:execution_profiles.bzl", "XDNA_HARDWARE_PROFILE", "xdna_hardware_profile")
 
 package(default_visibility = ["//visibility:public"])
 
+_PORTABLE_PROFILE = xdna_hardware_profile(
+    "xdna_portable",
+    portable = True,
+)
+
 loom_corpus_test(
     name = "execution",
+    allowed_failures = {
+        _PORTABLE_PROFILE.name: {
+            # AIE2P executes the F64 case. AIE4 lacks scalar i64 loads.
+            "numeric/float/classification.loom:@float_classification_f64_values": "TARGET/002",
+        },
+    },
     args = ["--execution-progress"],
     catalog = LOOM_CORPUS,
     excludes = {
         "numeric/vector/integer_widening.loom": "Quarantined after an NPU firmware context timeout during partial-width widening execution.",
         "numeric/vector/interleave.loom": "Quarantined after an NPU firmware context timeout and failed context restart during interleave execution.",
     },
-    execution_profiles = [XDNA_HARDWARE_PROFILE],
+    execution_profiles = [
+        XDNA_HARDWARE_PROFILE,
+        _PORTABLE_PROFILE,
+    ],
     profile_sources = {
+        _PORTABLE_PROFILE.name: [
+            "numeric/float/classification.loom",
+            "numeric/float/remainder_f16.loom",
+            "numeric/float/remainder_fp8.loom",
+            "numeric/vector/integer_selection.loom",
+        ],
         XDNA_HARDWARE_PROFILE.name: [
             "control/branch/convergence.loom",
             "control/loop/invariant_reads.loom",
@@ -37,6 +57,8 @@ loom_corpus_test(
             "numeric/conversion/float8_dequantization.loom",
             "numeric/float/clamp.loom",
             "numeric/float/extrema.loom",
+            "numeric/float/trigonometry_f32.loom",
+            "numeric/float/trigonometry_f64.loom",
             "numeric/integer/arithmetic.loom",
             "numeric/integer/bit_count.loom",
             "numeric/integer/division.loom",
@@ -85,6 +107,12 @@ loom_corpus_test(
             "numeric/conversion/bfloat_rounding.loom:@finite_bfloat_product_rounding": "XDNA/051",
             "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp8_grouped_values": "XDNA/058",
             "numeric/conversion/float8_dequantization.loom:@float8_dequantization_values": "XDNA/051",
+            "numeric/float/trigonometry_f32.loom:@radian_pair_f32_values": "LOWERING/036",
+            "numeric/float/trigonometry_f32.loom:@trigonometry_f32_cardinals": "LOWERING/036",
+            "numeric/float/trigonometry_f32.loom:@trigonometry_f32_special": "LOWERING/036",
+            "numeric/float/trigonometry_f32.loom:@trigonometry_f32_values": "LOWERING/036",
+            "numeric/float/trigonometry_f64.loom:@radian_pair_f64_values": "LOWERING/036",
+            "numeric/float/trigonometry_f64.loom:@radian_pair_f64_vector_values": "LOWERING/036",
             "numeric/integer/division.loom:@dynamic_wide_remainder_values": "XDNA/051",
             "numeric/integer/division.loom:@guarded_narrow_lookup_values": "XDNA/051",
             "numeric/integer/division.loom:@integer_division_i32_values": "XDNA/051",
@@ -115,7 +143,6 @@ loom_corpus_test(
             "numeric/vector/floating.loom:@vector_scale_f64_values": "XDNA/051",
             "numeric/vector/lanes.loom:@byte_lanes_all_bits": "XDNA/051",
             "numeric/vector/lanes.loom:@constructed_packet_boundaries": "XDNA/051",
-            "numeric/vector/lanes.loom:@wide_lane_transpose_bits": "XDNA/058",
             "numeric/vector/lanes.loom:@word_lanes_all_bits": "XDNA/051",
             "numeric/vector/packed/arithmetic.loom:@packed_halfword_add_values": "XDNA/051",
             "numeric/vector/packed/narrowing.loom:@converted_byte_publication": "LOWERING/036",

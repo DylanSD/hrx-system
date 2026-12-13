@@ -10,6 +10,7 @@
 #define LOOM_TRANSFORMS_MATH_PATTERNS_H_
 
 #include "iree/base/api.h"
+#include "loom/ops/power.h"
 #include "loom/pass/types.h"
 #include "loom/rewrite/rewriter.h"
 #include "loom/target/math_policy.h"
@@ -27,21 +28,15 @@ typedef struct loom_math_legalize_recipe_context_t {
   loom_target_math_query_t query;
   // Target-policy decision that selected this recipe.
   loom_target_math_policy_decision_t decision;
+  // Reduced constant exponent selected for the fixed-power recipe.
+  loom_power_degree_t power_degree;
 } loom_math_legalize_recipe_context_t;
 
-// Attempts to rewrite |op| using the recipe selected in |context|. Returns
-// |out_rewritten| false when no linked recipe shard owns the recipe.
-iree_status_t loom_math_legalize_rewrite_recipe(
+// Builds the selected elementwise recipe immediately before its source.
+// Returns LOOM_VALUE_ID_INVALID when the recipe has no implementation.
+iree_status_t loom_math_legalize_build_elementwise_recipe(
     const loom_math_legalize_recipe_context_t* context, loom_op_t* op,
-    loom_rewriter_t* rewriter, bool* out_rewritten);
-
-// Attempts elementwise scalar/vector recipes such as exp, erf, logistic, SiLU,
-// GELU, and softplus. This shard is intentionally separate from the pass
-// wrapper so the recipe set can grow by math family without creating a
-// monolithic pass file.
-iree_status_t loom_math_legalize_rewrite_elementwise_recipe(
-    const loom_math_legalize_recipe_context_t* context, loom_op_t* op,
-    loom_rewriter_t* rewriter, bool* out_rewritten);
+    loom_rewriter_t* rewriter, loom_value_id_t* out_value);
 
 #ifdef __cplusplus
 }

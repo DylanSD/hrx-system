@@ -88,6 +88,17 @@ class SourceSequencePreparationTest : public SourceSequenceServiceTest {
   }
 };
 
+TEST_F(SourceSequenceServiceTest, RejectsGenerativeSchedulingQuantum) {
+  auto options = ServiceOptions();
+  options.scheduling_quantum = 1;
+  loom_serve_text_service_t* service = nullptr;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_serve_text_service_allocate(model_, &options, nullptr,
+                                       host_allocator_, &service));
+  EXPECT_EQ(service, nullptr);
+}
+
 TEST_F(SourceSequencePreparationTest, OwnsActualInputAcrossCapacityRetries) {
   for (const size_t count : {1u, 64u, 65u, 4096u}) {
     SCOPED_TRACE(count);
@@ -280,7 +291,7 @@ TEST_F(SourceSequenceServiceTest,
            !interface.runtime.vtable->is_active(interface.runtime.self) &&
            !interface.snapshot(interface.runtime.self).queued_requests;
   };
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   const int first =
       Send(R"({"position":0,"token_ids":[0,1]})", "", "/v1/sequences");
   ASSERT_NO_FATAL_FAILURE(Accept(first, interface, &connection));
@@ -402,7 +413,7 @@ TEST_F(SourceSequenceServiceTest,
            !interface.runtime.vtable->is_active(interface.runtime.self) &&
            !interface.snapshot(interface.runtime.self).queued_requests;
   };
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   const int first =
       Send(R"({"position":0,"token_ids":[0,1]})", "", "/v1/sequences");
   ASSERT_NO_FATAL_FAILURE(Accept(first, interface, &connection));
@@ -422,8 +433,8 @@ TEST_F(SourceSequenceServiceTest,
   ASSERT_TRUE(iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* self) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(self));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(self));
       },
       connection, iree_infinite_timeout()));
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, idle));
@@ -445,8 +456,8 @@ TEST_F(SourceSequenceServiceTest,
   ASSERT_TRUE(iree_notification_await(
       loom_serve_http_server_notification(server_),
       [](void* self) {
-        return loom_serve_http_connection_failed(
-            static_cast<loom_serve_http_connection_t*>(self));
+        return !loom_serve_http_claim_is_open(
+            static_cast<loom_serve_http_claim_t*>(self));
       },
       connection, iree_infinite_timeout()));
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, idle));
@@ -498,7 +509,7 @@ TEST_F(CachedSequenceCohortTest, FittingCachedCohortNeedsNoMaintenance) {
            !interface.runtime.vtable->is_active(interface.runtime.self) &&
            !interface.snapshot(interface.runtime.self).queued_requests;
   };
-  loom_serve_http_connection_t* connection = nullptr;
+  loom_serve_http_claim_t* connection = nullptr;
   std::vector<std::string> handles;
   std::vector<std::vector<int32_t>> histories;
   for (int32_t i = 0; i < 8; ++i) {
