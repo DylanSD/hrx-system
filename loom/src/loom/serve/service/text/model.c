@@ -1761,6 +1761,21 @@ static int32_t loom_serve_text_loop_redraw(loom_serve_text_model_t* model,
   return cand[n - 1].id;
 }
 
+// True when `x` holds real logits. The package writes a span's row only for
+// requests whose options ask for logits (logprobs, grammar); for any other
+// request the downloaded row is all zeros, and a redraw from it would pick a
+// token uniformly from the whole vocabulary (seen 2026-12-12: a stray escape
+// inside a tool call's JSON, Loom 500). Without real logits the guard only
+// reports a loop: it never steers or ends the reply.
+static bool loom_serve_text_loop_has_logits(loom_serve_text_model_t* model, const float* x) {
+  if (!x) return false;
+  const int32_t vocab = (int32_t)model->logprobs.vocab;
+  for (int32_t v = 0; v < vocab; ++v) {
+    if (x[v] != 0.0f) return true;
+  }
+  return false;
+}
+
 // After the thinking budget, before the grammar: steers the selected token out
 // of a loop (logits is the span's exported row, or NULL), then records it.
 static void loom_serve_text_loop_apply(loom_serve_text_model_t* model,
@@ -1777,7 +1792,11 @@ static void loom_serve_text_loop_apply(loom_serve_text_model_t* model,
     fprintf(stderr, "[ks-loop] loop %d: the last %d tokens repeat an earlier stretch of this reply; steering out\n",
             row->loop.episodes, row->loop.run);
   }
-  if (row->loop.episodes > LOOP_MAX_EPISODES || row->loop.run >= LOOP_HARD) {
+  const bool can_steer = looping && loom_serve_text_loop_has_logits(model, logits);
+  if (looping && !can_steer && row->loop.run == LOOP_ACT) {
+    fprintf(stderr, "[ks-loop] no logits for this request: reporting only, not steering\n");
+  }
+  if (can_steer && (row->loop.episodes > LOOP_MAX_EPISODES || row->loop.run >= LOOP_HARD)) {
     fprintf(stderr, "[ks-loop] gave up: %d loops, %d tokens steered; ending the reply\n",
             row->loop.episodes, row->loop.steered);
     result->tokens[0] = model->source.eos_token;
@@ -1786,7 +1805,7 @@ static void loom_serve_text_loop_apply(loom_serve_text_model_t* model,
     row->loop.wants = false;
     return;
   }
-  if (looping && token == row->loop.next && logits) {
+  if (can_steer && token == row->loop.next) {
     const int32_t chosen = loom_serve_text_loop_redraw(model, row, logits, row->loop.next);
     if (chosen >= 0 && chosen != token) {
       token = chosen;
