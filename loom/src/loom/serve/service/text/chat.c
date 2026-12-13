@@ -8,6 +8,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "iree/base/internal/json.h"
@@ -1608,9 +1609,16 @@ iree_status_t loom_serve_text_chat_resolve_options(loom_serve_text_chat_t* chat,
   }
   // KS logprobs: the package exports logits rows only for requests whose
   // options carry "logits": true; append that key to the options input.
+  // The loop guard (on unless LOOM_LOOP_GUARD=0) redraws from the same rows,
+  // so every request asks for them while it is on; rows are only downloaded
+  // for steps that need them. Without the key the rows stay zero and a
+  // steered token is drawn uniformly from the vocabulary.
+  const char* ks_loop_guard = getenv("LOOM_LOOP_GUARD");
+  const bool ks_loop_logits = !(ks_loop_guard && ks_loop_guard[0] == '0');
   iree_string_builder_t flagged;
   iree_string_builder_initialize(chat->prompt.allocator, &flagged);
-  if (chat->logprobs || iree_string_builder_size(&chat->grammar)) {
+  if (chat->logprobs || iree_string_builder_size(&chat->grammar) ||
+      ks_loop_logits) {
     iree_host_size_t end = body.size;
     while (end && body.data[end - 1] != '}') --end;
     if (end) {
