@@ -1444,10 +1444,133 @@ static iree_status_t loom_serve_text_ks_lookup(
   return iree_ok_status();
 }
 
+// KS thinking budget (server/thinking_budget.patch). A thinking-on reply spends at
+// most `budget` tokens inside thinking messages: once the count is reached the
+// host replaces the next selected tokens with <|end_message|><|message_model|>,
+// and the model then opens its answer: text, or a tool call (`<|message_model|>`
+// then the tool's name, then <|content_invoke_tool_json|>); a second thinking
+// message is turned into text. Only thinking is counted or touched: a long
+// answer or tool call (a heredoc writing a whole file) is never cut. Budget
+// forcing: no second pass, nothing wasted. The budget is the request's
+// "thinking_budget" (-1 = no limit), else LOOM_THINKING_BUDGET, else 512.
+static int32_t loom_serve_text_think_default(void) {
+  static int32_t value = -2;
+  if (value == -2) {
+    const char* env = getenv("LOOM_THINKING_BUDGET");
+    value = (env && *env) ? (int32_t)atoi(env) : 512;
+    if (value < 0) value = -1;
+  }
+  return value;
+}
+
+static void loom_serve_text_think_ids(loom_serve_text_model_t* model) {
+  if (model->think_ids.ready) return;
+  const iree_tokenizer_vocab_t* vocab =
+      iree_tokenizer_vocab(loom_serve_text_model_tokenizer(model));
+  const int32_t count = (int32_t)iree_tokenizer_vocab_capacity(vocab);
+  int32_t* slots[4] = {&model->think_ids.end_message,
+                       &model->think_ids.message_model,
+                       &model->think_ids.content_text,
+                       &model->think_ids.content_thinking};
+  const iree_string_view_t names[4] = {
+      IREE_SV("<|end_message|>"), IREE_SV("<|message_model|>"),
+      IREE_SV("<|content_text|>"), IREE_SV("<|content_thinking|>")};
+  for (int i = 0; i < 4; ++i) *slots[i] = -1;
+  for (int32_t t = 0; t < count; ++t) {
+    const iree_string_view_t raw = iree_tokenizer_vocab_token_text(vocab, t);
+    if (raw.size < 4 || raw.data[0] != '<' || raw.data[1] != '|') continue;
+    for (int i = 0; i < 4; ++i) {
+      if (*slots[i] < 0 && iree_string_view_equal(raw, names[i])) *slots[i] = t;
+    }
+  }
+  model->think_ids.ready = true;
+  fprintf(stderr,
+          "[ks-think] default budget %d; ids end_message %d message_model %d "
+          "content_text %d content_thinking %d\n",
+          loom_serve_text_think_default(), model->think_ids.end_message,
+          model->think_ids.message_model, model->think_ids.content_text,
+          model->think_ids.content_thinking);
+}
+
+static void loom_serve_text_think_begin(loom_serve_text_row_t* row,
+                                        const loom_serve_text_chat_t* chat) {
+  row->think.phase = 0;
+  row->think.count = 0;
+  row->think.budget = -1;
+  row->think.in_thinking = false;
+  if (!chat) return;
+  const int32_t budget = chat->ks_sampling.has_thinking_budget
+                             ? chat->ks_sampling.thinking_budget
+                             : loom_serve_text_think_default();
+  if (budget < 0) return;
+  loom_serve_text_model_t* model = row->model;
+  loom_serve_text_think_ids(model);
+  if (model->think_ids.end_message < 0 || model->think_ids.message_model < 0 ||
+      model->think_ids.content_text < 0 || model->think_ids.content_thinking < 0) {
+    return;
+  }
+  // A prompt that already opened the thinking message starts inside it.
+  const iree_string_view_t prompt = iree_string_builder_view(&chat->prompt);
+  const iree_string_view_t open = IREE_SV("<|content_thinking|>");
+  row->think.in_thinking =
+      prompt.size >= open.size &&
+      memcmp(prompt.data + prompt.size - open.size, open.data, open.size) == 0;
+  row->think.phase = 1;
+  row->think.budget = budget;
+}
+
+// Before the grammar hook, so a constrained answer sees the forced header.
+static void loom_serve_text_think_apply(loom_serve_text_model_t* model,
+                                        loom_serve_text_row_t* row,
+                                        loom_serve_text_result_t* result) {
+  const int32_t token = result->tokens[0];
+  int32_t out = token;
+  switch (row->think.phase) {
+    case 1:
+      if (token == model->think_ids.content_thinking) {
+        row->think.in_thinking = true;
+        break;
+      }
+      if (!row->think.in_thinking) break;  // text, a tool call: never counted
+      if (token == model->think_ids.end_message) {
+        row->think.in_thinking = false;  // the model closed its thinking itself
+        break;
+      }
+      row->think.count += (int32_t)result->output_count;
+      if (row->think.count > row->think.budget) {
+        out = model->think_ids.end_message;
+        row->think.in_thinking = false;
+        row->think.phase = 2;
+        fprintf(stderr, "[ks-think] budget %d reached: closing the thinking message\n",
+                row->think.budget);
+      }
+      break;
+    case 2:
+      out = model->think_ids.message_model;
+      row->think.phase = 3;
+      break;
+    case 3:
+      // The model opens its answer as it likes (text, or a tool's name then the
+      // call), except with more thinking.
+      if (token == model->think_ids.content_thinking) {
+        out = model->think_ids.content_text;
+      }
+      row->think.phase = 0;
+      break;
+    default:
+      return;
+  }
+  if (out != token) {
+    result->tokens[0] = out;
+    result->output_count = 1;
+  }
+}
+
 iree_status_t loom_serve_text_row_set_structured(
     loom_serve_text_row_t* row, const loom_serve_text_chat_t* chat,
     uint64_t serial) {
   loom_serve_text_ks_release(row);
+  loom_serve_text_think_begin(row, chat);
   if (!chat || !iree_string_builder_size(&chat->grammar)) return iree_ok_status();
   loom_serve_text_model_t* model = row->model;
   IREE_RETURN_IF_ERROR(loom_serve_text_ks_vocab(model));
@@ -2187,6 +2310,9 @@ iree_status_t loom_serve_text_model_complete_epoch(
         model->rows[model->invocation.grants[i].row_index];
     const bool ks_exported =
         i < 64 && (model->logprobs.pending & (1ull << i));
+    if (out_results && ks_row->think.phase && result.output_count >= 1) {
+      loom_serve_text_think_apply(model, ks_row, &result);
+    }
     if (out_results && ks_row->ks.phase && result.output_count >= 1) {
       loom_serve_text_ks_apply(
           model, ks_row,

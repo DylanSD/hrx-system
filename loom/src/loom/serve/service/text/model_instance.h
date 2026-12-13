@@ -135,6 +135,15 @@ struct loom_serve_text_model_t {
     float* zeros;
     int32_t end_message;
   } ks;
+  // KS thinking budget: the framing ids it forces, looked up once (-1 when the
+  // tokenizer lacks one, which turns the budget off).
+  struct {
+    bool ready;
+    int32_t end_message;
+    int32_t message_model;
+    int32_t content_text;
+    int32_t content_thinking;
+  } think_ids;
 };
 
 struct loom_serve_text_row_t {
@@ -180,6 +189,16 @@ struct loom_serve_text_row_t {
     iree_time_t check_ns;
     iree_time_t redraw_ns;
   } ks;
+  // KS thinking budget (server/thinking_budget.patch): 0 off or done, 1 watching
+  // (counting tokens inside thinking messages only), 2 forced <|end_message|>,
+  // 3 forced <|message_model|> (the next token may be anything but thinking).
+  struct {
+    int phase;
+    int32_t budget;
+    int32_t count;
+    // Inside a <|content_thinking|> message (until its <|end_message|>).
+    bool in_thinking;
+  } think;
   // Completed stage counts and end-to-end host durations.
   loom_serve_text_metrics_t metrics;
   // Single-row publication facts, owned until successful complete_step.

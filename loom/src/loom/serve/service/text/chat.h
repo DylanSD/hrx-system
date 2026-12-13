@@ -184,6 +184,10 @@ typedef struct loom_serve_text_chat_t {
     int32_t top_k;
     bool has_seed;
     uint64_t seed;
+    // KS thinking budget (server/thinking_budget.patch): the request's
+    // "thinking_budget" when has_thinking_budget, else the server default.
+    bool has_thinking_budget;
+    int32_t thinking_budget;
   } ks_sampling;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.

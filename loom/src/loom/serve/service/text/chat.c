@@ -1409,7 +1409,11 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"temperature", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
       {"top_p", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
       {"top_k", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
-      {"seed", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL}};
+      {"seed", LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
+      // KS thinking budget: tokens a thinking-on reply may spend thinking
+      // before the answer is forced open; -1 = no limit, absent = default.
+      {"thinking_budget",
+       LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1476,6 +1480,16 @@ static iree_status_t loom_serve_text_chat_request_render(
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_ks_structured_read(
       history->chat, fields[12].value, fields[13].value, fields[14].value,
       fields[15].value, fields[16].value));
+  history->chat->ks_sampling.has_thinking_budget = false;
+  history->chat->ks_sampling.thinking_budget = 0;
+  if (fields[17].value.data &&
+      fields[17].type == IREE_JSON_VALUE_TYPE_NUMBER) {
+    double budget = 0;
+    IREE_RETURN_IF_ERROR(iree_json_parse_double(fields[17].value, &budget));
+    history->chat->ks_sampling.has_thinking_budget = true;
+    history->chat->ks_sampling.thinking_budget =
+        budget < 0 ? -1 : (budget > 1e9 ? 1000000000 : (int32_t)budget);
+  }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;
   if (limit.data) {
