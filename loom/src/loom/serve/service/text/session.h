@@ -98,6 +98,10 @@ typedef struct loom_serve_text_session_t {
       iree_host_size_t origin;
       // Appended input tokens already consumed by prefill.
       iree_host_size_t offset;
+      // batching/: ascending absolute boundaries (origin + offset domain)
+      // where a prefill epoch ends so a shared prefix is captured.
+      iree_host_size_t capture_count;
+      iree_host_size_t captures[4];
     } input;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;

@@ -39,6 +39,10 @@ typedef struct loom_serve_text_pending_request_t {
   loom_serve_text_pending_continuation_t continuation;
   // Optional prefix sharing was declined; retain the original replay input.
   bool replay_prefix;
+  // batching/: ascending absolute consumed-token counts at which prefill must
+  // end an epoch and capture a shared-prefix endpoint. Set at admission.
+  iree_host_size_t capture_count;
+  iree_host_size_t captures[4];
   // Page-rounded completion requirement for the prepared history.
   iree_host_size_t reservation;
   // Cumulative CPU preparation time, excluding unchanged admission retries.

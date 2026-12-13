@@ -624,6 +624,18 @@ static iree_status_t loom_serve_text_admit_request(
     loom_serve_text_prefix_cache_touch(&service->prefixes,
                                        service->pending.prepared.prefix);
   }
+  pending->capture_count = 0;
+  if (service->scheduling.model_mode != LOOM_SERVE_TEXT_MODE_ENCODE &&
+      !pending->continuation.session && !pending->input.retained_count &&
+      !pending->checkpoint) {
+    pending->capture_count = loom_serve_text_prefix_cache_observe(
+        &service->prefixes, pending->chat.adapter_key, pending->input.count,
+        pending->input.tokens,
+        service->pending.prepared.prefix
+            ? service->pending.prepared.prefix->count
+            : 0,
+        pending->input.media_span_count != 0, pending->captures);
+  }
   const iree_status_t status = loom_serve_text_pending_queue_admit(
       &service->pending, &service->cache, service->name);
   loom_serve_text_pending_observe(service);
@@ -750,7 +762,9 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
         // impossible. The original full replay tokens remain unchanged.
         loom_serve_text_pending_continuation_deinitialize(
             &pending->continuation);
-        if (!service->pending.prepared.prefix->pending) {
+        // batching/: a pinned endpoint stays; the request replays instead.
+        if (!service->pending.prepared.prefix->pending &&
+            !service->pending.prepared.prefix->pinned) {
           loom_serve_text_prefix_cache_release(
               &service->prefixes, service->pending.prepared.prefix);
         }

@@ -238,6 +238,14 @@ iree_status_t loom_serve_text_pending_queue_admit(
   session->request.phase = LOOM_SERVE_TEXT_REQUEST_PREFILL;
   session->request.input.count = input_count;
   session->request.input.origin = input_origin;
+  session->request.input.capture_count = 0;
+  for (iree_host_size_t i = 0; i < request.capture_count; ++i) {
+    if (request.captures[i] > input_origin) {
+      session->request.input
+          .captures[session->request.input.capture_count++] =
+          request.captures[i];
+    }
+  }
   session->request.retained_count = retained_count;
   session->request.start_time = iree_time_now();
   session->request.queue_duration =

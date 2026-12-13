@@ -165,6 +165,9 @@ typedef struct loom_serve_text_chat_t {
   uint32_t logprobs;
   // KS logprobs: comma-separated OpenAI content entries, one per token.
   iree_string_builder_t logprobs_content;
+  // batching/: FNV-1a of the request's top-level "adapter" value (0 when
+  // absent); part of the prefix-cache key.
+  uint64_t adapter_key;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;

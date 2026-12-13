@@ -14,6 +14,11 @@
 extern "C" {
 #endif
 
+// batching/: maximum shared-prefix capture boundaries named for one request.
+#define LOOM_SERVE_TEXT_PREFIX_CAPTURES 4
+
+typedef struct loom_serve_text_prefix_node_t loom_serve_text_prefix_node_t;
+
 // An exact consumed-token and complete ordered-media frontier, independent of
 // canonical chat histories. The service owner protects a selected record
 // through reservation readiness.
@@ -30,7 +35,34 @@ typedef struct loom_serve_text_prefix_entry_t {
   uint64_t serial;
   // Prepared requests borrowing this immutable record across media work.
   iree_host_size_t pending;
+  // batching/: request adapter key (0 = base model), part of the match key.
+  uint64_t adapter;
+  // batching/: radix node at exactly |count| tokens (text-only entries), or
+  // NULL for media entries, which stay in the flat table.
+  loom_serve_text_prefix_node_t* node;
+  // batching/: protected from every eviction until reset.
+  bool pinned;
 } loom_serve_text_prefix_entry_t;
+
+// batching/: one radix-tree node. The edge holds the tokens from the parent's
+// depth to this node's depth; children start with distinct tokens (adapter
+// roots, depth 0, are distinguished by |adapter|). Nodes hold no device state;
+// an endpoint entry may sit exactly at a node.
+struct loom_serve_text_prefix_node_t {
+  loom_serve_text_prefix_node_t* parent;
+  loom_serve_text_prefix_node_t* child;
+  loom_serve_text_prefix_node_t* sibling;
+  int32_t* edge;
+  iree_host_size_t edge_count;
+  iree_host_size_t depth;
+  iree_host_size_t children;
+  // Endpoint entries strictly below this node.
+  iree_host_size_t below;
+  loom_serve_text_prefix_entry_t* entry;
+  // Last insert or hit through this node (tree pruning LRU).
+  uint64_t serial;
+  uint64_t adapter;
+};
 
 typedef struct loom_serve_text_prefix_cache_t {
   // Allocator owning records and their compact token copies.
@@ -43,6 +75,50 @@ typedef struct loom_serve_text_prefix_cache_t {
   iree_host_size_t count;
   // Monotonic recency identity, independent of session/request identity.
   uint64_t serial;
+  // batching/: radix tree of every admitted text prompt, one root per adapter
+  // key. Branch nodes (two or more children) name shared-prefix capture
+  // boundaries; endpoints attach to nodes, so lookup is one tree walk and
+  // eviction can prefer leaf endpoints.
+  struct {
+    // Sentinel whose children are the adapter roots.
+    loom_serve_text_prefix_node_t root;
+    iree_host_size_t nodes;
+    iree_host_size_t tokens;
+    // Prune token-only leaves above this many edge tokens.
+    iree_host_size_t token_budget;
+    // Minimum capture boundary; zero disables branch capture.
+    iree_host_size_t minimum;
+    iree_host_size_t max_captures;
+    // Least tokens a boundary must add over a shallower endpoint/boundary.
+    iree_host_size_t gain;
+    bool enabled;
+  } tree;
+  // batching/: pinning of the shared root endpoint(s) per adapter tree.
+  struct {
+    iree_host_size_t maximum;
+    iree_host_size_t fanout;
+    iree_host_size_t count;
+  } pins;
+  // batching/: endpoint memory accounting. Bytes are one recurrent slot per
+  // endpoint plus the union of their KV pages; 0 budget = capacity only.
+  struct {
+    uint64_t budget;
+    uint64_t slot_bytes;
+    uint64_t page_bytes;
+    iree_host_size_t block_size;
+    uint64_t used;
+    iree_host_size_t unique_pages;
+  } memory;
+  // batching/: counters for the trace.
+  struct {
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t hit_tokens;
+    uint64_t captures;
+    uint64_t evict_capacity;
+    uint64_t evict_budget;
+    uint64_t evict_pressure;
+  } stats;
 } loom_serve_text_prefix_cache_t;
 
 // Allocates host records only. Native checkpoint capacity is reserved by the
@@ -81,12 +157,31 @@ void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
 // denial is ordinary: a zero frontier means no submitted pin. Any frontier must
 // retire before lookup, eviction or further model mutation. Failure leaves
 // accepted native ownership with the outer model.
+// batching/: |force| captures this exact frontier (a requested shared-prefix
+// boundary) unless an entry with the same count and tokens already exists; it
+// may evict the oldest unprotected entry even when an ancestor exists.
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t extension_start,
-    const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
-    loom_runtime_execution_frontier_t* out_frontier);
+    const loom_serve_text_prefix_entry_t* protected_entry, bool force,
+    bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier);
+
+// batching/: inserts a fresh text prompt into the adapter's radix tree and
+// writes up to LOOM_SERVE_TEXT_PREFIX_CAPTURES ascending capture boundaries:
+// the branch nodes on its path (where other prompts diverge) rounded down to
+// the 16-token page, at least the configured minimum, leaving one input
+// token, and at least LOOM_PREFIX_MIN_GAIN tokens past |matched| (the reused
+// endpoint), any shallower endpoint on the path and the previous boundary. Media prompts are not inserted. Returns the count.
+iree_host_size_t loom_serve_text_prefix_cache_observe(
+    loom_serve_text_prefix_cache_t* cache, uint64_t adapter,
+    iree_host_size_t count, const int32_t* tokens, iree_host_size_t matched,
+    bool has_media, iree_host_size_t* out_captures);
+
+// batching/: sets the endpoint byte model from the model's storage geometry.
+void loom_serve_text_prefix_cache_set_geometry(
+    loom_serve_text_prefix_cache_t* cache, uint64_t slot_bytes,
+    uint64_t page_bytes, iree_host_size_t block_size);
 
 // Releases one unborrowed endpoint at a successfully retired model boundary.
 // The caller schedules physical trim after logical release.

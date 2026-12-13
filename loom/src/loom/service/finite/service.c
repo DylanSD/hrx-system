@@ -6,6 +6,8 @@
 
 #include "loom/service/finite/service.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "loom/runtime/execution/wait.h"
@@ -30,6 +32,10 @@ typedef struct loom_service_finite_job_t {
   loom_service_telemetry_outcome_t outcome;
   // CPU-selected membership, consumed after its preparation loan releases.
   bool selected;
+  // batching/: lent to the early-preparation CPU task (not destroyable).
+  bool lent;
+  // batching/: request preparation already ran early (success or rejection).
+  bool early_done;
   // Owner-captured encoding interest, stable through the collection CPU loan.
   bool encode_output;
   // Immutable input borrowed from the consumer through preparation release.
@@ -63,7 +69,57 @@ typedef enum loom_service_finite_phase_e {
 static const char finite_phases[][16] = {"idle",    "preparing", "specializing",
                                          "waiting", "running",   "collecting"};
 
+// batching/: LOOM_FINITE_TRACE=1 prints one stderr line per cohort with the
+// time spent in each scheduler phase (host gap attribution).
+typedef struct loom_service_finite_trace_t {
+  iree_time_t last_end;
+  iree_time_t schedule;
+  iree_time_t cpu_begin;
+  iree_time_t cpu_prepared;
+  iree_time_t cpu_end;
+  iree_time_t prepared;
+  iree_time_t specialized;
+  iree_time_t submitted;
+  iree_time_t ready;
+  iree_time_t collect_begin;
+  iree_host_size_t new_requests;
+  iree_host_size_t snapshot;
+  iree_host_size_t specialize_turns;
+} loom_service_finite_trace_t;
+
+static int loom_service_finite_pipeline_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char* value = getenv("LOOM_FINITE_PIPELINE");
+    enabled = !value || value[0] != '0';
+  }
+  return enabled;
+}
+
+static int loom_service_finite_trace_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char* value = getenv("LOOM_FINITE_TRACE");
+    enabled = value && value[0] && value[0] != '0';
+  }
+  return enabled;
+}
+
 struct loom_service_finite_service_t {
+  // batching/ phase trace.
+  loom_service_finite_trace_t trace;
+  // batching/: request preparation (parse, render, tokenize) of queued jobs
+  // while the previous cohort runs on the device. LOOM_FINITE_PIPELINE=0
+  // disables it.
+  struct {
+    loom_runtime_readiness_task_t task;
+    loom_service_finite_job_t** jobs;
+    iree_host_size_t count;
+    bool active;
+    iree_time_t begin;
+    iree_time_t end;
+    iree_host_size_t prepared;
+  } early;
   // Allocator owning the queue, jobs and encoded results.
   iree_allocator_t host_allocator;
   // Shared source residency, borrowing the device owner through model lifetime.
@@ -295,6 +351,7 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
       z0, loom_runtime_telemetry_stream_identity(service->telemetry.stream)
               .ordinal);
   if (service->phase == FINITE_COLLECTING) {
+    service->trace.collect_begin = iree_time_now();
     IREE_RETURN_AND_END_ZONE_IF_ERROR(
         z0, service->generator.vtable->collect(
                 service->generator.self, service->cohort_count,
@@ -324,13 +381,17 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
     IREE_RETURN_AND_END_ZONE(z0, status);
   }
   iree_status_t status = iree_ok_status();
+  service->trace.cpu_begin = iree_time_now();
+  service->trace.new_requests = 0;
+  service->trace.snapshot = service->cohort_count;
   for (iree_host_size_t i = 0;
        i < service->cohort_count && iree_status_is_ok(status); ++i) {
     loom_service_finite_job_t* job = service->cohort[i];
     IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, job->id);
-    if (job->prepared.bytes) {
+    if (job->prepared.bytes || job->early_done) {
       continue;
     }
+    ++service->trace.new_requests;
     job->status = service->protocol->initialize(
         job->body, service->host_allocator, job->request);
     // Parser range failures are malformed user numbers, not device errors.
@@ -356,6 +417,7 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
     }
     job->body = iree_string_view_empty();
   }
+  service->trace.cpu_prepared = iree_time_now();
   service->prepared_count = 0;
   service->admission.selected_capacity =
       service->generator.vtable->capacity_generation
@@ -396,8 +458,88 @@ static iree_status_t loom_service_finite_cpu_run(void* user_data) {
         service->generator.self, service->prepared_count, service->prepared,
         service->rows);
   }
+  service->trace.cpu_end = iree_time_now();
   IREE_TRACE_ZONE_END(z0);
   return status;
+}
+
+// batching/: the same per-request preparation as cpu_run's first loop, for
+// queued jobs, while the device runs the previous cohort. The VM is idle then:
+// submission has returned and collection waits for this task to finish.
+static iree_status_t loom_service_finite_early_run(void* user_data) {
+  loom_service_finite_service_t* service = user_data;
+  service->early.begin = iree_time_now();
+  service->early.prepared = 0;
+  for (iree_host_size_t i = 0; i < service->early.count; ++i) {
+    loom_service_finite_job_t* job = service->early.jobs[i];
+    job->status = service->protocol->initialize(
+        job->body, service->host_allocator, job->request);
+    if (iree_status_is_ok(job->status)) {
+      job->status = service->generator.vtable->prepare_request(
+          service->generator.self, job->request->input, &job->prepared);
+    }
+    if (iree_status_is_ok(job->status) && job->consumer.vtable->encode) {
+      job->status = iree_allocator_malloc_array(
+          service->host_allocator, job->request->count, sizeof(*job->rows),
+          (void**)&job->rows);
+    }
+    job->body = iree_string_view_empty();
+    job->early_done = true;
+    ++service->early.prepared;
+  }
+  service->early.end = iree_time_now();
+  return iree_ok_status();
+}
+
+static void loom_service_finite_schedule_early(
+    loom_service_finite_service_t* service, bool* progress) {
+  if (service->early.active || service->phase != FINITE_RUNNING ||
+      service->stopping || !loom_service_finite_pipeline_enabled()) {
+    return;
+  }
+  service->early.count = 0;
+  for (iree_host_size_t i = 0; i < service->pending_count; ++i) {
+    loom_service_finite_job_t* job = service->pending[i];
+    if (job->prepared.bytes || job->early_done ||
+        !iree_status_is_ok(job->status) ||
+        !job->consumer.vtable->is_open(job->consumer.self)) {
+      continue;
+    }
+    job->lent = true;
+    service->early.jobs[service->early.count++] = job;
+  }
+  if (!service->early.count) {
+    return;
+  }
+  service->early.active = true;
+  *progress = true;
+  loom_runtime_readiness_schedule(&service->readiness,
+                                  loom_service_finite_early_run, service,
+                                  &service->early.task);
+}
+
+static bool loom_service_finite_collect_early(
+    loom_service_finite_service_t* service) {
+  if (!service->early.active) {
+    return false;
+  }
+  iree_status_t status = iree_ok_status();
+  if (!loom_runtime_readiness_take(&service->readiness,
+                                   &service->early.task.result, &status)) {
+    return false;
+  }
+  iree_status_free(status);
+  for (iree_host_size_t i = 0; i < service->early.count; ++i) {
+    service->early.jobs[i]->lent = false;
+  }
+  if (loom_service_finite_trace_enabled()) {
+    fprintf(stderr, "FTRACE early prepared=%zu cpu=%.3f\n",
+            (size_t)service->early.prepared,
+            (double)(service->early.end - service->early.begin) / 1e6);
+  }
+  service->early.count = 0;
+  service->early.active = false;
+  return true;
 }
 
 static void loom_service_finite_schedule_cpu(
@@ -483,6 +625,7 @@ static iree_status_t loom_service_finite_submit(
   }
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, status);
   service->phase = FINITE_RUNNING;
+  service->trace.submitted = iree_time_now();
   IREE_TRACE(service->device.section = loom_service_trace_section_enter(
                  LOOM_SERVICE_TRACE_SECTION_EXECUTE, service->name));
   loom_service_finite_batch_event(service, &LOOM_SERVICE_TELEMETRY_BATCH_SUBMIT,
@@ -534,7 +677,7 @@ static bool loom_service_finite_is_active(void* self) {
 
 static bool loom_service_finite_is_pending(void* self) {
   loom_service_finite_service_t* service = self;
-  return loom_service_finite_is_active(service) ||
+  return loom_service_finite_is_active(service) || service->early.active ||
          service->generator.vtable->is_pending(service->generator.self) ||
          loom_service_execution_reconfiguration_pending(
              service->reconfiguration) ||
@@ -598,8 +741,8 @@ static void loom_service_finite_cancel_peers(
   iree_host_size_t retained = 0;
   for (iree_host_size_t i = 0; i < service->pending_count; ++i) {
     loom_service_finite_job_t* job = service->pending[i];
-    if (service->stopping ||
-        !job->consumer.vtable->is_open(job->consumer.self)) {
+    if (!job->lent && (service->stopping ||
+                       !job->consumer.vtable->is_open(job->consumer.self))) {
       loom_service_finite_job_destroy(service, job, iree_ok_status());
     } else {
       service->pending[retained++] = job;
@@ -628,6 +771,29 @@ static void loom_service_finite_complete_execution(
   service->generator.vtable->complete(service->generator.self);
   loom_service_finite_batch_event(service, &LOOM_SERVICE_TELEMETRY_BATCH_END,
                                   ++service->telemetry.counters.batches);
+  if (loom_service_finite_trace_enabled()) {
+    const iree_time_t now = iree_time_now();
+    loom_service_finite_trace_t* t = &service->trace;
+#define FT_MS(a, b) ((double)((b) - (a)) / 1e6)
+    fprintf(stderr,
+            "FTRACE batch=%llu members=%zu snapshot=%zu new=%zu pending=%zu "
+            "idle=%.3f sched=%.3f tokenize=%.3f prepare_batch=%.3f "
+            "handoff=%.3f specialize=%.3f(turns=%zu) admit_submit=%.3f "
+            "device=%.3f collect=%.3f finish=%.3f end_ns=%lld\n",
+            (unsigned long long)service->telemetry.counters.batches,
+            (size_t)service->cohort_count, (size_t)t->snapshot,
+            (size_t)t->new_requests, (size_t)service->pending_count,
+            t->last_end ? FT_MS(t->last_end, t->schedule) : -1.0,
+            FT_MS(t->schedule, t->cpu_begin),
+            FT_MS(t->cpu_begin, t->cpu_prepared),
+            FT_MS(t->cpu_prepared, t->cpu_end), FT_MS(t->cpu_end, t->prepared),
+            FT_MS(t->prepared, t->specialized), (size_t)t->specialize_turns,
+            FT_MS(t->specialized, t->submitted),
+            FT_MS(t->submitted, t->ready), FT_MS(t->ready, t->collect_begin),
+            FT_MS(t->collect_begin, now), (long long)now);
+#undef FT_MS
+    t->last_end = now;
+  }
   iree_host_size_t retained = 0;
   for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
     loom_service_finite_job_t* job = service->cohort[i];
@@ -655,6 +821,13 @@ static void loom_service_finite_complete_execution(
 static iree_status_t loom_service_finite_collect(
     loom_service_finite_service_t* service, bool* progress) {
   iree_status_t status = iree_ok_status();
+  if (loom_service_finite_collect_early(service)) {
+    *progress = true;
+  }
+  if (service->phase == FINITE_RUNNING && service->early.active) {
+    // Collection borrows the control VM; wait for early preparation.
+    return iree_ok_status();
+  }
   loom_runtime_readiness_result_t* result =
       service->phase == FINITE_RUNNING ? &service->device.wait.wait.result
                                        : &service->cpu_task.result;
@@ -671,8 +844,11 @@ static iree_status_t loom_service_finite_collect(
     return status;
   }
   if (service->phase == FINITE_PREPARING) {
+    service->trace.prepared = iree_time_now();
+    service->trace.specialize_turns = 0;
     loom_service_finite_prepared(service);
   } else if (service->phase == FINITE_RUNNING) {
+    service->trace.ready = iree_time_now();
     for (iree_host_size_t i = 0; i < service->cohort_count; ++i) {
       loom_service_finite_job_t* job = service->cohort[i];
       job->encode_output = service->snapshot && !service->stopping &&
@@ -713,6 +889,10 @@ static iree_status_t loom_service_finite_advance(
     bool complete = false;
     status = service->generator.vtable->advance_batch(service->generator.self,
                                                       cancel, &complete);
+    ++service->trace.specialize_turns;
+    if (complete) {
+      service->trace.specialized = iree_time_now();
+    }
     if (iree_status_is_resource_exhausted(status)) {
       loom_service_finite_error(service, 0, status);
       loom_service_finite_reject_cohort(service, status);
@@ -768,6 +948,9 @@ static iree_status_t loom_service_finite_advance(
       }
     }
   }
+  if (iree_status_is_ok(status)) {
+    loom_service_finite_schedule_early(service, out_progress);
+  }
   if (iree_status_is_ok(status) && !service->stopping &&
       service->phase == FINITE_IDLE && service->pending_count &&
       (!service->admission.blocked ||
@@ -781,6 +964,7 @@ static iree_status_t loom_service_finite_advance(
            service->pending_count * sizeof(*service->cohort));
     service->cohort_count = service->pending_count;
     service->pending_count = 0;
+    service->trace.schedule = iree_time_now();
     loom_service_finite_schedule_cpu(service, FINITE_PREPARING);
     *out_progress = true;
   }
@@ -943,6 +1127,7 @@ void loom_service_finite_service_free(loom_service_finite_service_t* service) {
   iree_allocator_free(service->host_allocator, service->cohort);
   iree_allocator_free(service->host_allocator, service->prepared);
   iree_allocator_free(service->host_allocator, service->rows);
+  iree_allocator_free(service->host_allocator, service->early.jobs);
   if (service->telemetry.owns_stream) {
     loom_runtime_telemetry_stream_free(service->telemetry.stream);
   }
@@ -997,6 +1182,11 @@ iree_status_t loom_service_finite_service_allocate(
     status = iree_allocator_malloc_array(host_allocator, capacity,
                                          sizeof(*service->rows),
                                          (void**)&service->rows);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_allocator_malloc_array(host_allocator, capacity,
+                                         sizeof(*service->early.jobs),
+                                         (void**)&service->early.jobs);
   }
   if (iree_status_is_ok(status)) {
     status = loom_service_execution_reconfiguration_allocate(

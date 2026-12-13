@@ -1306,7 +1306,9 @@ static iree_status_t loom_serve_text_chat_request_render(
       // KS logprobs.
       {"logprobs", LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL},
       {"top_logprobs",
-       LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL}};
+       LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
+      // batching/: adapter id, hashed into the prefix-cache key.
+      {"adapter", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1346,6 +1348,15 @@ static iree_status_t loom_serve_text_chat_request_render(
       }
     }
     history->chat->logprobs = (uint32_t)top + 1;
+  }
+  history->chat->adapter_key = 0;
+  if (fields[10].value.data && fields[10].type == IREE_JSON_VALUE_TYPE_STRING) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (iree_host_size_t i = 0; i < fields[10].value.size; ++i) {
+      hash ^= (uint8_t)fields[10].value.data[i];
+      hash *= UINT64_C(1099511628211);
+    }
+    history->chat->adapter_key = hash ? hash : 1;
   }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;

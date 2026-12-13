@@ -29,6 +29,7 @@
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/service/text/input_count.h"
 #include "loom/serve/service/text/media_projector.h"
+#include "loom/serve/service/text/model_instance.h"
 #include "loom/serve/service/text/packing.h"
 #include "loom/serve/service/text/pending_continuation.h"
 #include "loom/serve/service/text/pending_queue.h"
@@ -400,8 +401,20 @@ static iree_status_t loom_serve_text_prepare_ready(
     return iree_ok_status();
   }
   if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL) {
-    *out_ready = (loom_serve_ready_span_t){
-        session->request.input.count - session->request.input.offset, 1};
+    iree_host_size_t available =
+        session->request.input.count - session->request.input.offset;
+    // batching/: stop this epoch at the next shared-prefix boundary.
+    const iree_host_size_t consumed =
+        session->request.input.origin + session->request.input.offset;
+    for (iree_host_size_t c = 0; c < session->request.input.capture_count;
+         ++c) {
+      const iree_host_size_t point = session->request.input.captures[c];
+      if (point > consumed) {
+        if (point - consumed < available) available = point - consumed;
+        break;
+      }
+    }
+    *out_ready = (loom_serve_ready_span_t){available, 1};
   } else {
     // A final single output cannot amortize drafting. Near the context limit,
     // ordinary decode avoids writing speculative KV beyond allocated capacity.
@@ -661,10 +674,23 @@ static iree_status_t loom_serve_text_capture_prefix(
         input_count - iree_min(input_count, window);
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
+    bool force = false;
+    for (iree_host_size_t c = 0; c < session->request.input.capture_count;
+         ++c) {
+      force |= session->request.input.captures[c] == count;
+    }
+    if (!service->prefixes.memory.slot_bytes) {
+      const loom_serve_text_storage_t* storage =
+          &service->model->state.storage;
+      loom_serve_text_prefix_cache_set_geometry(
+          &service->prefixes, storage->recurrent.stride, storage->page_bytes,
+          storage->block_size);
+    }
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
-        extension_start, service->pending.prepared.prefix, &evicted, &frontier);
+        extension_start, service->pending.prepared.prefix, force, &evicted,
+        &frontier);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
