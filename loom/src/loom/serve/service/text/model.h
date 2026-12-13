@@ -16,6 +16,7 @@
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/program/variant_pool.h"
 #include "loom/runtime/storage/memory.h"
+#include "loom/serve/service/text/adapter_pool.h"
 #include "loom/serve/service/text/cache_policy.h"
 #include "loom/serve/service/text/capture.h"
 #include "loom/serve/service/text/chat.h"
@@ -839,6 +840,14 @@ iree_host_size_t loom_serve_text_row_index(const loom_serve_text_row_t* row);
 iree_host_size_t loom_serve_text_row_position(const loom_serve_text_row_t* row);
 loom_serve_text_metrics_t loom_serve_text_row_metrics(
     const loom_serve_text_row_t* row);
+
+// KS adapter hot-swap (ks-loom server/hotswap.patch): writes |adapter| into
+// pool slot |slot| of |slot_count| on the device, ordered after accepted work,
+// and waits for it. The slot must be unreferenced. See model.c.
+iree_status_t loom_serve_text_model_adapter_write(
+    loom_serve_text_model_t* model, uint32_t slot, uint32_t slot_count,
+    loom_serve_text_adapter_t* adapter, iree_host_size_t* out_bytes,
+    iree_host_size_t* out_regions);
 
 #ifdef __cplusplus
 }  // extern "C"

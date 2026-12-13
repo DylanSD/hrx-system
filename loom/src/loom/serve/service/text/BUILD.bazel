@@ -540,11 +540,13 @@ loom_cc_test(
 loom_cc_library(
     name = "chat",
     srcs = [
+        "adapter_pool.c",
         "chat.c",
         "media.c",
         "tool_calls.c",
     ],
     hdrs = [
+        "adapter_pool.h",
         "chat.h",
         "media.h",
         "tool_calls.h",
@@ -1323,6 +1325,8 @@ loom_cc_library(
 loom_cc_library(
     name = "service",
     srcs = [
+        "adapter_http.c",
+        "adapter_http.h",
         "request_admission.c",
         "request_admission.h",
         "service.c",

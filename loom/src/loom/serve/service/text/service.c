@@ -26,6 +26,7 @@
 #include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/http.h"
+#include "loom/serve/service/text/adapter_http.h"
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/service/text/input_count.h"
 #include "loom/serve/service/text/media_projector.h"
@@ -219,6 +220,12 @@ static iree_status_t loom_serve_text_enqueue(
     loom_serve_http_connection_t* connection,
     const loom_serve_http_request_t* request,
     loom_serve_text_receipt_t receipt) {
+  // hotswap: adapter admin endpoints run on this owner turn.
+  if (loom_serve_text_adapter_http_matches(request->path)) {
+    return loom_serve_text_adapter_http(service->model, &service->telemetry,
+                                        connection, request, receipt,
+                                        service->host_allocator);
+  }
   if (iree_string_view_starts_with(request->path,
                                    IREE_SV("/v1/checkpoints/"))) {
     if (service->control.consumer.self) {

@@ -168,6 +168,12 @@ typedef struct loom_serve_text_chat_t {
   // batching/: FNV-1a of the request's top-level "adapter" value (0 when
   // absent); part of the prefix-cache key.
   uint64_t adapter_key;
+  // hotswap: slot + 1 referenced in the adapter pool (0 = none), the "adapter"
+  // value inside the request body, and the options body with that value
+  // replaced by the slot's package id "__slot<k>".
+  uint32_t adapter_slot;
+  iree_string_view_t adapter_value;
+  iree_string_builder_t adapter_body;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;

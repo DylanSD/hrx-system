@@ -2042,3 +2042,289 @@ iree_status_t loom_serve_text_row_decode(loom_serve_text_row_t* row) {
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(row->model->execution));
   return loom_serve_text_row_complete_step(row);
 }
+
+//===----------------------------------------------------------------------===//
+// KS adapter hot-swap (ks-loom server/hotswap.patch)
+//===----------------------------------------------------------------------===//
+
+#include <inttypes.h>
+
+#include "loom/runtime/command/program.h"
+
+// One LoRA tensor's slot region in a fixed parameter root.
+typedef struct loom_serve_text_adapter_region_t {
+  iree_hal_buffer_t* buffer;
+  iree_device_size_t offset;  // root-relative offset of slot 0
+  iree_device_size_t length;  // all slots
+  iree_string_view_t key;
+  iree_hal_buffer_t* allocation;  // dedupe identity
+  iree_device_size_t absolute;
+} loom_serve_text_adapter_region_t;
+
+// f16 <-> double in integer arithmetic plus normal-range doubles only: the
+// server's float environment flushes denormals (FTZ/DAZ), and trained LoRA B
+// tensors are full of f16 subnormals. Rounding is to nearest even.
+static double loom_serve_text_adapter_h2d(uint16_t h) {
+  const int e = (h >> 10) & 31, m = h & 1023;
+  double v = e == 0    ? ldexp((double)m, -24)
+             : e == 31 ? (m ? NAN : INFINITY)
+                       : ldexp((double)(1024 + m), e - 25);
+  return (h & 0x8000) ? -v : v;
+}
+
+static uint16_t loom_serve_text_adapter_d2h(double x) {
+  const uint16_t sign = signbit(x) ? 0x8000 : 0;
+  x = fabs(x);
+  if (isnan(x)) return sign | 0x7e00;
+  if (x == 0) return sign;
+  if (x < ldexp(1.0, -14)) {  // subnormal: units of 2^-24
+    const double n = nearbyint(ldexp(x, 24));
+    return sign | (uint16_t)n;  // n == 1024 is the smallest normal
+  }
+  int e2 = 0;
+  frexp(x, &e2);  // x = f * 2^e2, f in [0.5, 1)
+  int e = e2 - 1;  // x in [2^e, 2^(e+1))
+  double n = nearbyint(ldexp(x, 10 - e));  // [1024, 2048]
+  if (n == 2048) n = 1024, ++e;
+  if (e > 15) return sign | 0x7c00;
+  return sign | (uint16_t)(((e + 15) << 10) | ((int)n - 1024));
+}
+
+static bool loom_serve_text_adapter_key_kind(iree_string_view_t key,
+                                             bool* out_is_b) {
+  *out_is_b = iree_string_view_ends_with(key, IREE_SV(".lora_b"));
+  return *out_is_b || iree_string_view_ends_with(key, IREE_SV(".lora_a"));
+}
+
+// Writes |adapter| into pool slot |slot| of every LoRA tensor the stage
+// programs bind ("<tensor>.lora_a" [slots][R][in], ".lora_b" [slots][out][R],
+// f16). Smaller ranks and missing targets are zero-padded (exact no-ops); the
+// scale alpha/rank is folded into lora_b (bit-exact for power-of-two scales,
+// otherwise one f16 rounding). The upload is ordered on the model's work
+// timeline after all accepted epochs and before every later one, and this
+// call waits for it, so the slot must not be referenced by any request.
+iree_status_t loom_serve_text_model_adapter_write(
+    loom_serve_text_model_t* model, uint32_t slot, uint32_t slot_count,
+    loom_serve_text_adapter_t* adapter, iree_host_size_t* out_bytes,
+    iree_host_size_t* out_regions) {
+  *out_bytes = 0;
+  *out_regions = 0;
+  iree_allocator_t allocator = model->host_allocator;
+  iree_host_size_t capacity = 0;
+  for (iree_host_size_t i = 0; i < model->stage_count; ++i) {
+    if (model->stages[i].program && model->stages[i].fixed_buffers) {
+      capacity += model->stages[i].program->parameters.count;
+    }
+  }
+  loom_serve_text_adapter_region_t* regions = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+      allocator, iree_max(capacity, 1), sizeof(*regions), (void**)&regions));
+  iree_host_size_t count = 0;
+  for (iree_host_size_t i = 0; i < model->stage_count; ++i) {
+    const loom_serve_text_stage_t* stage = &model->stages[i];
+    if (!stage->program || !stage->fixed_buffers) continue;
+    for (uint32_t p = 0; p < stage->program->parameters.count; ++p) {
+      const loom_cmd_program_parameter_t parameter =
+          loom_cmd_program_parameter_at(stage->program, p);
+      bool is_b = false;
+      if (!loom_serve_text_adapter_key_kind(parameter.key, &is_b) ||
+          parameter.fixed_buffer_index >= stage->fixed_buffer_count) {
+        continue;
+      }
+      iree_hal_buffer_t* buffer =
+          stage->fixed_buffers[parameter.fixed_buffer_index];
+      if (!buffer) continue;
+      iree_hal_buffer_t* allocation = iree_hal_buffer_allocated_buffer(buffer);
+      const iree_device_size_t absolute =
+          iree_hal_buffer_byte_offset(buffer) + parameter.byte_offset;
+      bool seen = false;
+      for (iree_host_size_t j = 0; j < count && !seen; ++j) {
+        seen = regions[j].allocation == allocation &&
+               regions[j].absolute == absolute;
+      }
+      if (seen) continue;
+      regions[count++] = (loom_serve_text_adapter_region_t){
+          .buffer = buffer,
+          .offset = parameter.byte_offset,
+          .length = parameter.byte_length,
+          .key = parameter.key,
+          .allocation = allocation,
+          .absolute = absolute};
+    }
+  }
+  iree_status_t status = iree_ok_status();
+  if (!count) {
+    status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "this package binds no LoRA tensors");
+  }
+  iree_host_size_t total = 0;
+  for (iree_host_size_t j = 0; j < count && iree_status_is_ok(status); ++j) {
+    if (regions[j].length % slot_count || slot >= slot_count) {
+      status = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "LoRA tensor %.*s (%" PRIu64 " B) does not split into %u slots",
+          (int)regions[j].key.size, regions[j].key.data,
+          (uint64_t)regions[j].length, slot_count);
+    }
+    total += regions[j].length / slot_count;
+  }
+  uint8_t* staging = NULL;
+  if (iree_status_is_ok(status)) {
+    status = iree_allocator_malloc(allocator, iree_max(total, 1),
+                                   (void**)&staging);
+  }
+  for (iree_host_size_t i = 0; i < adapter->tensor_count; ++i) {
+    adapter->tensors[i].used = false;
+  }
+  // Fill the staging copy of slot |slot| for every region.
+  iree_host_size_t at = 0;
+  for (iree_host_size_t j = 0; j < count && iree_status_is_ok(status); ++j) {
+    const iree_host_size_t slot_bytes = regions[j].length / slot_count;
+    uint8_t* dst = staging + at;
+    at += slot_bytes;
+    memset(dst, 0, slot_bytes);
+    bool is_b = false;
+    loom_serve_text_adapter_key_kind(regions[j].key, &is_b);
+    loom_serve_text_adapter_tensor_t* t =
+        loom_serve_text_adapter_find(adapter, regions[j].key);
+    if (!t) continue;  // target not in this adapter: zero (no-op)
+    t->used = true;
+    // lora_a: [r][in] -> [R][in]; lora_b: [out][r] -> [out][R].
+    const uint64_t r = is_b ? t->shape[1] : t->shape[0];
+    const uint64_t other = is_b ? t->shape[0] : t->shape[1];
+    const uint64_t package_rank = other ? slot_bytes / (2 * other) : 0;
+    if (r != adapter->rank || !other || package_rank * 2 * other != slot_bytes ||
+        r > package_rank) {
+      status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "tensor %.*s [%" PRIu64 ", %" PRIu64
+          "] does not fit the package slot (rank %" PRIu64
+          ", adapter rank %u)",
+          (int)t->name.size, t->name.data, t->shape[0], t->shape[1],
+          package_rank, adapter->rank);
+      break;
+    }
+    if (!is_b) {
+      memcpy(dst, t->data, r * other * 2);
+      continue;
+    }
+    const bool unit = adapter->scale == 1.0f;
+    for (uint64_t o = 0; o < other; ++o) {
+      for (uint64_t k = 0; k < r; ++k) {
+        uint16_t v;
+        memcpy(&v, t->data + (o * r + k) * 2, 2);
+        if (!unit) {
+          v = loom_serve_text_adapter_d2h(loom_serve_text_adapter_h2d(v) *
+                                          (double)adapter->scale);
+        }
+        memcpy(dst + (o * package_rank + k) * 2, &v, 2);
+      }
+    }
+  }
+  for (iree_host_size_t i = 0;
+       i < adapter->tensor_count && iree_status_is_ok(status); ++i) {
+    if (!adapter->tensors[i].used) {
+      status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "adapter tensor %.*s has no LoRA slot in this package",
+          (int)adapter->tensors[i].name.size, adapter->tensors[i].name.data);
+    }
+  }
+  // Pin the parameter working set first. The first pin enqueues parameter
+  // activation (checkpoint reads into the weight roots) on this timeline; an
+  // upload accepted before it would be overwritten by the package's slot
+  // files. The pin orders the upload after activation; it is released once
+  // the upload and readback have retired.
+  bool pinned = false;
+  if (iree_status_is_ok(status)) {
+    status = loom_runtime_residency_acquire(model->residency);
+    pinned = iree_status_is_ok(status);
+  }
+  // Upload in batches on the work timeline, then wait for the last one.
+  iree_hal_transfer_operation_t operations[64];
+  iree_hal_transfer_region_t operation_regions[IREE_ARRAYSIZE(operations)];
+  iree_host_size_t operation_count = 0;
+  uint64_t completion = 0;
+  bool submitted = false;
+  at = 0;
+  for (iree_host_size_t j = 0; j < count && iree_status_is_ok(status); ++j) {
+    const iree_host_size_t slot_bytes = regions[j].length / slot_count;
+    operation_regions[operation_count] = (iree_hal_transfer_region_t){
+        .row_length = slot_bytes, .row_count = 1, .slice_count = 1};
+    operations[operation_count] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
+        .upload = {.source = staging + at,
+                   .target_buffer = regions[j].buffer,
+                   .target_offset = regions[j].offset + slot * slot_bytes,
+                   .region = &operation_regions[operation_count]}};
+    at += slot_bytes;
+    if (++operation_count == IREE_ARRAYSIZE(operations) || j + 1 == count) {
+      status = loom_runtime_execution_transfer(
+          model->execution, operation_count, operations, &completion);
+      submitted |= iree_status_is_ok(status);
+      operation_count = 0;
+    }
+  }
+  if (submitted) {
+    // Even after a failed later batch, keep staging alive until the accepted
+    // uploads retire.
+    status = iree_status_join(
+        status, loom_runtime_execution_wait(model->execution, completion));
+  }
+  // Read every region back and compare: a load is reported only when the
+  // device holds exactly the staged bytes.
+  uint8_t* check = NULL;
+  if (iree_status_is_ok(status)) {
+    status = iree_allocator_malloc(allocator, iree_max(total, 1),
+                                   (void**)&check);
+  }
+  submitted = false;
+  at = 0;
+  for (iree_host_size_t j = 0; j < count && iree_status_is_ok(status); ++j) {
+    const iree_host_size_t slot_bytes = regions[j].length / slot_count;
+    operation_regions[operation_count] = (iree_hal_transfer_region_t){
+        .row_length = slot_bytes, .row_count = 1, .slice_count = 1};
+    operations[operation_count] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+        .download = {.source_buffer = regions[j].buffer,
+                     .source_offset = regions[j].offset + slot * slot_bytes,
+                     .target = check + at,
+                     .region = &operation_regions[operation_count]}};
+    at += slot_bytes;
+    if (++operation_count == IREE_ARRAYSIZE(operations) || j + 1 == count) {
+      status = loom_runtime_execution_transfer(
+          model->execution, operation_count, operations, &completion);
+      submitted |= iree_status_is_ok(status);
+      operation_count = 0;
+    }
+  }
+  if (submitted) {
+    status = iree_status_join(
+        status, loom_runtime_execution_wait(model->execution, completion));
+  }
+  at = 0;
+  for (iree_host_size_t j = 0; j < count && iree_status_is_ok(status); ++j) {
+    const iree_host_size_t slot_bytes = regions[j].length / slot_count;
+    if (memcmp(check + at, staging + at, slot_bytes) != 0) {
+      iree_host_size_t first = 0;
+      while (first < slot_bytes && check[at + first] == staging[at + first]) {
+        ++first;
+      }
+      status = iree_make_status(
+          IREE_STATUS_DATA_LOSS,
+          "adapter upload readback differs: %.*s slot %u at byte %zu of %zu",
+          (int)regions[j].key.size, regions[j].key.data, slot, first,
+          slot_bytes);
+    }
+    at += slot_bytes;
+  }
+  iree_allocator_free(allocator, check);
+  if (pinned) loom_runtime_residency_release(model->residency);
+  if (iree_status_is_ok(status)) {
+    *out_bytes = total;
+    *out_regions = count;
+  }
+  iree_allocator_free(allocator, staging);
+  iree_allocator_free(allocator, regions);
+  return status;
+}

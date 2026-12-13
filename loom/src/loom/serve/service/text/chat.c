@@ -13,6 +13,7 @@
 #include "iree/base/internal/unicode.h"
 #include "iree/vm/reflection.h"
 #include "iree/vm/sync.h"
+#include "loom/serve/service/text/adapter_pool.h"
 #include "loom/serve/service/text/chat_fields.h"
 #include "loom/serve/service/text/tool_schemas.h"
 #include "loom/util/json.h"
@@ -1358,6 +1359,15 @@ static iree_status_t loom_serve_text_chat_request_render(
     }
     history->chat->adapter_key = hash ? hash : 1;
   }
+  // hotswap: with an adapter pool, the id names a loaded adapter; the prefix
+  // cache keys on its content, so a replaced adapter never reuses old entries.
+  if (fields[10].value.data && fields[10].type == IREE_JSON_VALUE_TYPE_STRING &&
+      loom_serve_text_adapter_pool_slot_count()) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_adapter_pool_acquire(
+        fields[10].value, &history->chat->adapter_slot,
+        &history->chat->adapter_key));
+    history->chat->adapter_value = fields[10].value;
+  }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;
   if (limit.data) {
@@ -1414,6 +1424,19 @@ static iree_status_t loom_serve_text_chat_resolve_options(
     uint64_t request_id) {
   const loom_serve_text_chat_policy_t* policy = chat->policy;
   iree_vm_buffer_t* input = NULL;
+  // hotswap: the package knows its pool slots as "__slot<k>".
+  if (chat->adapter_slot && chat->adapter_value.data >= body.data &&
+      chat->adapter_value.data + chat->adapter_value.size <=
+          body.data + body.size) {
+    const iree_host_size_t at = chat->adapter_value.data - body.data;
+    iree_string_builder_reset(&chat->adapter_body);
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        &chat->adapter_body, "%.*s__slot%u%.*s", (int)at, body.data,
+        chat->adapter_slot - 1,
+        (int)(body.size - at - chat->adapter_value.size),
+        chat->adapter_value.data + chat->adapter_value.size));
+    body = iree_string_builder_view(&chat->adapter_body);
+  }
   // KS logprobs: the package exports logits rows only for requests whose
   // options carry "logits": true; append that key to the options input.
   iree_string_builder_t flagged;
@@ -1476,6 +1499,7 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_initialize(host_allocator, &out_chat->output.content);
   iree_string_builder_initialize(host_allocator, &out_chat->output.reasoning);
   iree_string_builder_initialize(host_allocator, &out_chat->logprobs_content);
+  iree_string_builder_initialize(host_allocator, &out_chat->adapter_body);
   loom_serve_text_chat_history_t history = {.model_name = model_name,
                                             .chat = out_chat};
   iree_string_builder_initialize(host_allocator, &history.video.timestamps);
@@ -1516,6 +1540,8 @@ void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat) {
   iree_string_builder_deinitialize(&chat->output.reasoning);
   iree_string_builder_deinitialize(&chat->output.content);
   iree_string_builder_deinitialize(&chat->prompt);
+  loom_serve_text_adapter_pool_release(chat->adapter_slot);
+  iree_string_builder_deinitialize(&chat->adapter_body);
   memset(chat, 0, sizeof(*chat));
 }
 
