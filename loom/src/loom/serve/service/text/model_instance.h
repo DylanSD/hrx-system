@@ -199,6 +199,27 @@ struct loom_serve_text_row_t {
     // Inside a <|content_thinking|> message (until its <|end_message|>).
     bool in_thinking;
   } think;
+  // KS loop guard (server/loop_guard.patch): this reply's tokens, an index of
+  // their 8-token sequences, and the copy run being watched (see model.c).
+  struct {
+    bool on;
+    int32_t* tokens;
+    int32_t count;
+    int32_t capacity;
+    uint64_t* keys;   // LOOP_TABLE hashed 8-grams (0 = empty)
+    int32_t* ends;    // where each one last ended
+    int32_t run;      // consecutive tokens that continue an earlier stretch
+    int32_t next;     // the token that came next in that earlier stretch
+    int32_t cooldown; // tokens left of steering after a loop
+    int32_t episodes;
+    int32_t steered;
+    bool wants;       // export logits for this row's next step
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint64_t step;
+  } loop;
   // Completed stage counts and end-to-end host durations.
   loom_serve_text_metrics_t metrics;
   // Single-row publication facts, owned until successful complete_step.

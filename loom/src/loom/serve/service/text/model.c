@@ -845,12 +845,17 @@ iree_status_t loom_serve_text_model_free_retired(
   return iree_ok_status();
 }
 
+static void loom_serve_text_loop_free(loom_serve_text_row_t* row);
+
 iree_status_t loom_serve_text_model_free(loom_serve_text_model_t* model) {
   if (!model) {
     return iree_ok_status();
   }
   loom_serve_text_model_retire(model, NULL, NULL);
   loom_serve_text_warmup_await(model->warmup);
+  for (iree_host_size_t i = 0; model->rows && i < model->row_count; ++i) {
+    if (model->rows[i]) loom_serve_text_loop_free(model->rows[i]);
+  }
   iree_status_t warmup_status = loom_serve_text_warmup_status(model->warmup);
   iree_status_t status = model->execution
                              ? loom_runtime_execution_drain(model->execution)
@@ -1566,11 +1571,242 @@ static void loom_serve_text_think_apply(loom_serve_text_model_t* model,
   }
 }
 
+// KS loop guard (server/loop_guard.patch). Small models can fall into
+// repeating themselves (seen 2026-12-12: Inkling at temperature 0.2 rewrote the
+// same paragraphs of a story inside a tool call until its 8000-token limit, and
+// the cut-off call came back blank). Every generated token is checked against
+// an index of this reply's 8-token sequences: `run` counts consecutive tokens
+// that continue an earlier stretch of the same reply verbatim, and `next` is
+// the token that came next there. Past LOOP_ACT copied tokens the reply is
+// looping: the host downloads the row's logits and, whenever the model picks
+// `next`, redraws from its own distribution without that token (the idea of
+// the DRY sampler), at the request's temperature. For LOOP_COOLDOWN tokens
+// after a loop, shorter copies (LOOP_COOLDOWN_ACT) are steered too, so it does
+// not slide straight back. A reply that still loops (LOOP_MAX_EPISODES loops,
+// or a copy of LOOP_HARD tokens) is ended. Only this reply's own output is
+// indexed: copying from the prompt (quoting a file it read) is never touched.
+// LOOM_LOOP_GUARD=0 turns it off.
+#define LOOP_N 8
+#define LOOP_TABLE (1 << 14)
+#define LOOP_WATCH 48
+#define LOOP_ACT 64
+#define LOOP_COOLDOWN 512
+#define LOOP_COOLDOWN_ACT 4
+// A steered token is drawn at least this hot: at a low request temperature the
+// runner-up is usually a synonym that slides straight back into the loop.
+#define LOOP_REDRAW_MIN_T 1.0f
+#define LOOP_MAX_EPISODES 6
+#define LOOP_HARD 512
+
+static bool loom_serve_text_loop_enabled(void) {
+  static int value = -1;
+  if (value < 0) {
+    const char* env = getenv("LOOM_LOOP_GUARD");
+    value = !(env && env[0] == '0');
+  }
+  return value == 1;
+}
+
+static void loom_serve_text_loop_begin(loom_serve_text_row_t* row,
+                                       const loom_serve_text_chat_t* chat,
+                                       uint64_t serial) {
+  row->loop.on = false;
+  row->loop.count = row->loop.run = row->loop.cooldown = 0;
+  row->loop.episodes = row->loop.steered = 0;
+  row->loop.next = -1;
+  row->loop.wants = false;
+  row->loop.step = 0;
+  if (!chat || !loom_serve_text_loop_enabled()) return;
+  // The redraw's scratch (ks.candidates) comes with the grammar's vocabulary.
+  iree_status_t vocab_status = loom_serve_text_ks_vocab(row->model);
+  if (!iree_status_is_ok(vocab_status)) {
+    iree_status_free(vocab_status);
+    return;
+  }
+  if (!row->loop.keys) {
+    row->loop.keys = (uint64_t*)calloc(LOOP_TABLE, sizeof(uint64_t));
+    row->loop.ends = (int32_t*)calloc(LOOP_TABLE, sizeof(int32_t));
+    if (!row->loop.keys || !row->loop.ends) {
+      free(row->loop.keys); free(row->loop.ends);
+      row->loop.keys = NULL; row->loop.ends = NULL;
+      return;
+    }
+  } else {
+    memset(row->loop.keys, 0, LOOP_TABLE * sizeof(uint64_t));
+  }
+  row->loop.temperature = chat->ks_sampling.temperature;
+  row->loop.top_p = chat->ks_sampling.top_p;
+  row->loop.top_k = chat->ks_sampling.top_k;
+  row->loop.seed = chat->ks_sampling.has_seed
+                       ? chat->ks_sampling.seed
+                       : ksg_mix64(serial ^ (uint64_t)iree_time_now() ^ 0x5bd1e995ull);
+  row->loop.on = true;
+}
+
+static void loom_serve_text_loop_free(loom_serve_text_row_t* row) {
+  free(row->loop.tokens); free(row->loop.keys); free(row->loop.ends);
+  row->loop.tokens = NULL; row->loop.keys = NULL; row->loop.ends = NULL;
+  row->loop.capacity = 0;
+  row->loop.on = false;
+}
+
+static uint64_t loom_serve_text_loop_hash(const int32_t* t) {
+  uint64_t h = 1469598103934665603ull;
+  for (int i = 0; i < LOOP_N; ++i) {
+    h ^= (uint32_t)t[i];
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1;
+}
+
+// LOOM_LOOP_DEBUG=1: prints tokens [from, to) of this reply as text (special
+// tokens by name), to see what a long reply is made of.
+static void loom_serve_text_loop_dump(loom_serve_text_row_t* row, int32_t from, int32_t to) {
+  static int debug = -1;
+  if (debug < 0) { const char* e = getenv("LOOM_LOOP_DEBUG"); debug = e && e[0] == '1'; }
+  if (!debug) return;
+  loom_serve_text_model_t* model = row->model;
+  const iree_tokenizer_vocab_t* vocab = iree_tokenizer_vocab(loom_serve_text_model_tokenizer(model));
+  fprintf(stderr, "[ks-loop-debug] tokens %d-%d: ", from, to);
+  for (int32_t i = from; i < to && i < row->loop.count; ++i) {
+    const int32_t t = row->loop.tokens[i];
+    if (t >= 0 && t < model->ks.vocab && !model->ks.special[t]) {
+      fwrite(model->ks.bytes + model->ks.offsets[t], 1, model->ks.offsets[t + 1] - model->ks.offsets[t], stderr);
+    } else {
+      const iree_string_view_t raw = t >= 0 ? iree_tokenizer_vocab_token_text(vocab, t) : iree_string_view_empty();
+      fprintf(stderr, "[%.*s#%d]", (int)raw.size, raw.data, t);
+    }
+  }
+  fprintf(stderr, "\n");
+}
+
+// Records `token` and updates the copy run.
+static void loom_serve_text_loop_push(loom_serve_text_row_t* row, int32_t token) {
+  if (row->loop.count == row->loop.capacity) {
+    const int32_t grown = row->loop.capacity ? row->loop.capacity * 2 : 1024;
+    int32_t* tokens = (int32_t*)realloc(row->loop.tokens, sizeof(int32_t) * (size_t)grown);
+    if (!tokens) { row->loop.on = false; return; }
+    row->loop.tokens = tokens;
+    row->loop.capacity = grown;
+  }
+  int32_t* t = row->loop.tokens;
+  t[row->loop.count++] = token;
+  if (row->loop.count == 400) loom_serve_text_loop_dump(row, 0, 400);
+  if (row->loop.count == 3000) loom_serve_text_loop_dump(row, 2600, 3000);
+  if (row->loop.count < LOOP_N) return;
+  const int32_t end = row->loop.count - 1;
+  const uint64_t h = loom_serve_text_loop_hash(t + end - LOOP_N + 1);
+  uint32_t slot = (uint32_t)h & (LOOP_TABLE - 1);
+  int32_t earlier = -1;
+  for (int probe = 0; probe < LOOP_TABLE; ++probe, slot = (slot + 1) & (LOOP_TABLE - 1)) {
+    if (row->loop.keys[slot] == 0) break;
+    if (row->loop.keys[slot] == h) {
+      const int32_t e = row->loop.ends[slot];
+      if (memcmp(t + e - LOOP_N + 1, t + end - LOOP_N + 1, sizeof(int32_t) * LOOP_N) == 0) earlier = e;
+      break;
+    }
+  }
+  if (earlier >= 0 && earlier < end) {
+    ++row->loop.run;
+    row->loop.next = t[earlier + 1];  // earlier < end, so it exists
+  } else {
+    row->loop.run = 0;
+    row->loop.next = -1;
+  }
+  // Remember the latest end of this sequence (a fresh slot, or the matched one).
+  row->loop.keys[slot] = h;
+  row->loop.ends[slot] = end;
+}
+
+// Draws from logits x without `banned`: argmax at temperature 0, otherwise a
+// softmax sample over the tokens within 30*T of the best, then top_k / top_p.
+static int32_t loom_serve_text_loop_redraw(loom_serve_text_model_t* model,
+                                           loom_serve_text_row_t* row,
+                                           const float* x, int32_t banned) {
+  const int32_t vocab = (int32_t)model->logprobs.vocab;
+  ksg_cand_t* cand = (ksg_cand_t*)model->ks.candidates;
+  if (!cand || vocab <= 0) return -1;
+  float best = -3.0e38f;
+  int32_t best_id = -1;
+  for (int32_t v = 0; v < vocab; ++v) {
+    if (v != banned && x[v] > best) { best = x[v]; best_id = v; }
+  }
+  const float temperature = row->loop.temperature > LOOP_REDRAW_MIN_T ? row->loop.temperature : LOOP_REDRAW_MIN_T;
+  if (best_id < 0) return best_id;
+  int n = 0;
+  for (int32_t v = 0; v < vocab; ++v) {
+    if (v != banned && x[v] >= best - 30.0f * temperature) { cand[n].x = x[v]; cand[n].id = v; ++n; }
+  }
+  qsort(cand, (size_t)n, sizeof(ksg_cand_t), ksg_cand_cmp);
+  if (row->loop.top_k > 0 && n > row->loop.top_k) n = row->loop.top_k;
+  double sum = 0;
+  for (int k = 0; k < n; ++k) sum += exp((double)(cand[k].x - best) / temperature);
+  if (row->loop.top_p > 0.0f && row->loop.top_p < 1.0f) {
+    double acc = 0;
+    int keep = n;
+    for (int k = 0; k < n; ++k) {
+      acc += exp((double)(cand[k].x - best) / temperature) / sum;
+      if (acc >= row->loop.top_p) { keep = k + 1; break; }
+    }
+    n = keep;
+    sum = 0;
+    for (int k = 0; k < n; ++k) sum += exp((double)(cand[k].x - best) / temperature);
+  }
+  const double r = (double)(ksg_mix64(row->loop.seed + row->loop.step) >> 11) * (1.0 / 9007199254740992.0) * sum;
+  double acc = 0;
+  for (int k = 0; k < n; ++k) {
+    acc += exp((double)(cand[k].x - best) / temperature);
+    if (acc >= r) return cand[k].id;
+  }
+  return cand[n - 1].id;
+}
+
+// After the thinking budget, before the grammar: steers the selected token out
+// of a loop (logits is the span's exported row, or NULL), then records it.
+static void loom_serve_text_loop_apply(loom_serve_text_model_t* model,
+                                       loom_serve_text_row_t* row,
+                                       const float* logits,
+                                       loom_serve_text_result_t* result) {
+  int32_t token = result->tokens[0];
+  ++row->loop.step;
+  const bool looping = row->loop.run >= LOOP_ACT ||
+                       (row->loop.cooldown > 0 && row->loop.run >= LOOP_COOLDOWN_ACT);
+  if (row->loop.run >= LOOP_ACT && (row->loop.cooldown == 0 || row->loop.run == LOOP_ACT)) {
+    ++row->loop.episodes;
+    row->loop.cooldown = LOOP_COOLDOWN;
+    fprintf(stderr, "[ks-loop] loop %d: the last %d tokens repeat an earlier stretch of this reply; steering out\n",
+            row->loop.episodes, row->loop.run);
+  }
+  if (row->loop.episodes > LOOP_MAX_EPISODES || row->loop.run >= LOOP_HARD) {
+    fprintf(stderr, "[ks-loop] gave up: %d loops, %d tokens steered; ending the reply\n",
+            row->loop.episodes, row->loop.steered);
+    result->tokens[0] = model->source.eos_token;
+    result->output_count = 1;
+    row->loop.on = false;
+    row->loop.wants = false;
+    return;
+  }
+  if (looping && token == row->loop.next && logits) {
+    const int32_t chosen = loom_serve_text_loop_redraw(model, row, logits, row->loop.next);
+    if (chosen >= 0 && chosen != token) {
+      token = chosen;
+      result->tokens[0] = token;
+      result->output_count = 1;
+      ++row->loop.steered;
+    }
+  }
+  // From the second loop on, steering lasts to the end of the reply.
+  if (row->loop.cooldown > 0 && row->loop.episodes < 2) --row->loop.cooldown;
+  loom_serve_text_loop_push(row, token);
+  row->loop.wants = row->loop.on && (row->loop.run >= LOOP_WATCH || row->loop.cooldown > 0);
+}
+
 iree_status_t loom_serve_text_row_set_structured(
     loom_serve_text_row_t* row, const loom_serve_text_chat_t* chat,
     uint64_t serial) {
   loom_serve_text_ks_release(row);
   loom_serve_text_think_begin(row, chat);
+  loom_serve_text_loop_begin(row, chat, serial);
   if (!chat || !iree_string_builder_size(&chat->grammar)) return iree_ok_status();
   loom_serve_text_model_t* model = row->model;
   IREE_RETURN_IF_ERROR(loom_serve_text_ks_vocab(model));
@@ -1722,6 +1958,7 @@ static iree_status_t loom_serve_text_logprobs_submit(
   bool wanted = false;
   for (iree_host_size_t i = 0; i < span_count && !wanted; ++i) {
     wanted = (model->rows[spans[i].row_index]->logprobs ||
+              model->rows[spans[i].row_index]->loop.wants ||
               loom_serve_text_ks_wants_row(model->rows[spans[i].row_index])) &&
              iree_any_bit_set(spans[i].flags,
                               LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT);
@@ -1755,6 +1992,7 @@ static iree_status_t loom_serve_text_logprobs_submit(
   uint64_t pending = 0;
   for (iree_host_size_t i = 0; i < span_count && i < slots; ++i) {
     if (!(model->rows[spans[i].row_index]->logprobs ||
+          model->rows[spans[i].row_index]->loop.wants ||
           loom_serve_text_ks_wants_row(model->rows[spans[i].row_index])) ||
         !iree_any_bit_set(spans[i].flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT)) {
       continue;
@@ -2312,6 +2550,13 @@ iree_status_t loom_serve_text_model_complete_epoch(
         i < 64 && (model->logprobs.pending & (1ull << i));
     if (out_results && ks_row->think.phase && result.output_count >= 1) {
       loom_serve_text_think_apply(model, ks_row, &result);
+    }
+    if (out_results && ks_row->loop.on && result.output_count >= 1) {
+      loom_serve_text_loop_apply(
+          model, ks_row,
+          ks_exported ? model->logprobs.rows + i * model->logprobs.row_floats
+                      : NULL,
+          &result);
     }
     if (out_results && ks_row->ks.phase && result.output_count >= 1) {
       loom_serve_text_ks_apply(
