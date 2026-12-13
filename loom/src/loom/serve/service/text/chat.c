@@ -1184,6 +1184,10 @@ typedef struct loom_serve_text_chat_history_t {
   iree_string_builder_t calls;
   // Source-owned rendering state, with no native interpretation.
   int64_t state;
+  // continue_final_message: index of the final assistant message, which is
+  // not rendered as a closed message; its text continues the answer instead.
+  iree_host_size_t continue_index;
+  iree_string_builder_t continued;
 } loom_serve_text_chat_history_t;
 
 static iree_status_t loom_serve_text_chat_history_tool(
@@ -1237,6 +1241,17 @@ static iree_status_t loom_serve_text_chat_history_message(
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
       value, IREE_ARRAYSIZE(fields), fields));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
+  if (index == history->continue_index) {
+    // continue_final_message: keep the text for after the answer prompt.
+    if (!iree_string_view_equal(fields[0].value, IREE_SV("assistant")) ||
+        fields[3].value.data || fields[2].value.data) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "continue_final_message needs a final assistant message with only "
+          "text content");
+    }
+    return loom_serve_text_chat_text_content(&fields[1], &history->continued);
+  }
   const iree_host_size_t first_image = history->chat->images.count;
   iree_host_size_t content_count = 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_ordered_content(
@@ -1309,7 +1324,10 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"top_logprobs",
        LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL},
       // batching/: adapter id, hashed into the prefix-cache key.
-      {"adapter", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL}};
+      {"adapter", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
+      // continue_final_message (vLLM): continue a prefilled assistant answer.
+      {"continue_final_message",
+       LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1368,6 +1386,11 @@ static iree_status_t loom_serve_text_chat_request_render(
         &history->chat->adapter_key));
     history->chat->adapter_value = fields[10].value;
   }
+  if (fields[11].value.data && fields[11].type == IREE_JSON_VALUE_TYPE_TRUE) {
+    iree_host_size_t count = 0;
+    IREE_RETURN_IF_ERROR(iree_json_array_length(fields[1].value, &count));
+    history->continue_index = count - 1;  // messages is nonempty (checked)
+  }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;
   if (limit.data) {
@@ -1415,6 +1438,17 @@ static iree_status_t loom_serve_text_chat_request_render(
       &history->chat->output.initial_state);
   IREE_TRACE_ZONE_END(z_end);
   IREE_RETURN_IF_ERROR(status);
+  if (history->continue_index != IREE_HOST_SIZE_MAX) {
+    // The KS package's thinking-off answer prompt leaves output inside the
+    // answer text (state 3); the prefilled text continues it verbatim.
+    if (history->chat->output.initial_state != 3) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "continue_final_message needs thinking off "
+                              "(chat_template_kwargs.enable_thinking false)");
+    }
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_string(
+        &history->chat->prompt, iree_string_builder_view(&history->continued)));
+  }
   history->chat->output.state = history->chat->output.initial_state;
   return iree_ok_status();
 }
@@ -1501,7 +1535,10 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_initialize(host_allocator, &out_chat->logprobs_content);
   iree_string_builder_initialize(host_allocator, &out_chat->adapter_body);
   loom_serve_text_chat_history_t history = {.model_name = model_name,
-                                            .chat = out_chat};
+                                            .chat = out_chat,
+                                            .continue_index =
+                                                IREE_HOST_SIZE_MAX};
+  iree_string_builder_initialize(host_allocator, &history.continued);
   iree_string_builder_initialize(host_allocator, &history.video.timestamps);
   iree_string_builder_initialize(host_allocator, &history.scratch);
   iree_string_builder_initialize(host_allocator, &history.content_records);
@@ -1525,6 +1562,7 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_deinitialize(&history.content_records);
   iree_string_builder_deinitialize(&history.scratch);
   iree_string_builder_deinitialize(&history.video.timestamps);
+  iree_string_builder_deinitialize(&history.continued);
   if (!iree_status_is_ok(status)) {
     loom_serve_text_chat_deinitialize(out_chat);
   }
