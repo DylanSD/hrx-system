@@ -106,6 +106,18 @@ struct loom_serve_text_model_t {
     // Exact mixed-input host plan and packet records; empty for text-only.
     loom_serve_text_media_epoch_t media;
   } invocation;
+  // KS logprobs: host copies of exported logits rows (state allocation 5),
+  // downloaded on the feedback branch of epochs whose rows asked for them.
+  struct {
+    // Lazily allocated slots * row_bytes, owned by host_allocator.
+    float* rows;
+    iree_host_size_t capacity;
+    // Valid floats (tokenizer vocabulary) and floats per row.
+    iree_host_size_t vocab;
+    iree_host_size_t row_floats;
+    // Bit i: span i of the in-flight epoch has a downloaded row.
+    uint64_t pending;
+  } logprobs;
 };
 
 struct loom_serve_text_row_t {
@@ -125,6 +137,8 @@ struct loom_serve_text_row_t {
   bool has_prediction;
   // Temporary policy eligibility on a serialized cold retention query.
   bool reclaimable;
+  // KS logprobs: 0 off, otherwise the request's top_logprobs + 1.
+  uint32_t logprobs;
   // Completed stage counts and end-to-end host durations.
   loom_serve_text_metrics_t metrics;
   // Single-row publication facts, owned until successful complete_step.

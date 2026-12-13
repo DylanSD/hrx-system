@@ -187,6 +187,12 @@ void loom_serve_text_session_release_request(
 // the continuation and stage a terminal consumer error. Encoding allocation
 // failure propagates. No transport send or receipt release occurs on this CPU
 // loan.
+// KS logprobs: appends the logprobs entry of one selected token (the result
+// of a span whose request asked for logprobs) before its token is appended.
+iree_status_t loom_serve_text_session_append_logprob(
+    loom_serve_text_session_t* session, const iree_tokenizer_t* tokenizer,
+    const loom_serve_text_result_t* result);
+
 iree_status_t loom_serve_text_session_append_tokens(
     loom_serve_text_session_t* session, iree_string_view_t model_name,
     iree_host_size_t count, const int32_t* tokens,

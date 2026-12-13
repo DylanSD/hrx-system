@@ -1302,7 +1302,11 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"stream_options",
        LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
       {"media_io_kwargs",
-       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL}};
+       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
+      // KS logprobs.
+      {"logprobs", LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"top_logprobs",
+       LOOM_SERVE_TEXT_CHAT_NUMBER | LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1331,6 +1335,17 @@ static iree_status_t loom_serve_text_chat_request_render(
   }
   if (fields[2].value.data && fields[2].type == IREE_JSON_VALUE_TYPE_TRUE) {
     history->chat->flags |= LOOM_SERVE_TEXT_CHAT_FLAG_STREAM;
+  }
+  if (fields[8].value.data && fields[8].type == IREE_JSON_VALUE_TYPE_TRUE) {
+    uint64_t top = 0;
+    if (fields[9].value.data) {
+      IREE_RETURN_IF_ERROR(iree_json_parse_uint64(fields[9].value, &top));
+      if (top > 20) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "top_logprobs must be in [0, 20]");
+      }
+    }
+    history->chat->logprobs = (uint32_t)top + 1;
   }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;
@@ -1388,11 +1403,28 @@ static iree_status_t loom_serve_text_chat_resolve_options(
     uint64_t request_id) {
   const loom_serve_text_chat_policy_t* policy = chat->policy;
   iree_vm_buffer_t* input = NULL;
+  // KS logprobs: the package exports logits rows only for requests whose
+  // options carry "logits": true; append that key to the options input.
+  iree_string_builder_t flagged;
+  iree_string_builder_initialize(chat->prompt.allocator, &flagged);
+  if (chat->logprobs) {
+    iree_host_size_t end = body.size;
+    while (end && body.data[end - 1] != '}') --end;
+    if (end) {
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_string(
+          &flagged, iree_make_string_view(body.data, end - 1)));
+      IREE_RETURN_IF_ERROR(
+          iree_string_builder_append_cstring(&flagged, ",\"logits\":true}"));
+      body = iree_string_builder_view(&flagged);
+    }
+  }
   // Source may retain or return this input as its opaque request options.
-  IREE_RETURN_IF_ERROR(
+  iree_status_t clone_status =
       iree_vm_buffer_clone(IREE_VM_BUFFER_ACCESS_FLAG_READ,
                            iree_make_const_byte_span(body.data, body.size), 1,
-                           chat->prompt.allocator, &input));
+                           chat->prompt.allocator, &input);
+  iree_string_builder_deinitialize(&flagged);
+  IREE_RETURN_IF_ERROR(clone_status);
   iree_vm_variant_t arguments[] = {
       iree_vm_buffer_variant_from_ptr_borrowed(&policy->types,
                                                policy->defaults),
@@ -1432,6 +1464,7 @@ iree_status_t loom_serve_text_chat_initialize(
                                  &out_chat->projections.metadata);
   iree_string_builder_initialize(host_allocator, &out_chat->output.content);
   iree_string_builder_initialize(host_allocator, &out_chat->output.reasoning);
+  iree_string_builder_initialize(host_allocator, &out_chat->logprobs_content);
   loom_serve_text_chat_history_t history = {.model_name = model_name,
                                             .chat = out_chat};
   iree_string_builder_initialize(host_allocator, &history.video.timestamps);
@@ -1468,6 +1501,7 @@ void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat) {
   iree_allocator_free(chat->host_allocator, chat->images.values);
   iree_allocator_free(chat->host_allocator, chat->projections.values);
   iree_vm_buffer_release(chat->options);
+  iree_string_builder_deinitialize(&chat->logprobs_content);
   iree_string_builder_deinitialize(&chat->output.reasoning);
   iree_string_builder_deinitialize(&chat->output.content);
   iree_string_builder_deinitialize(&chat->prompt);
@@ -1799,6 +1833,65 @@ iree_status_t loom_serve_text_chat_usage(
   return iree_string_builder_append_cstring(output, "}\n\n");
 }
 
+static iree_status_t loom_serve_text_chat_logprob_token(
+    iree_string_builder_t* output, iree_string_view_t token, float logprob) {
+  IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(output, "{\"token\":"));
+  if (iree_unicode_utf8_validate(token)) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_chat_quote(output, token));
+  } else {
+    // Byte-level fragments of a multi-byte character: ASCII kept, the rest
+    // replaced; the bytes field below carries the exact bytes.
+    char text[256];
+    iree_host_size_t length = 0;
+    for (iree_host_size_t i = 0; i < token.size && length + 3 < sizeof(text);
+         ++i) {
+      if ((unsigned char)token.data[i] < 0x80) {
+        text[length++] = token.data[i];
+      } else {
+        memcpy(text + length, "\xEF\xBF\xBD", 3);
+        length += 3;
+      }
+    }
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_chat_quote(output, iree_make_string_view(text, length)));
+  }
+  if (isfinite(logprob)) {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        output, ",\"logprob\":%.9g,\"bytes\":[", (double)logprob));
+  } else {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+        output, ",\"logprob\":-9999.0,\"bytes\":["));
+  }
+  for (iree_host_size_t i = 0; i < token.size; ++i) {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        output, i ? ",%u" : "%u", (unsigned)(unsigned char)token.data[i]));
+  }
+  return iree_string_builder_append_cstring(output, "]");
+}
+
+iree_status_t loom_serve_text_chat_append_logprob(
+    loom_serve_text_chat_t* chat, iree_string_view_t token, float logprob,
+    iree_host_size_t top_count, const iree_string_view_t* top_tokens,
+    const float* top_logprobs) {
+  iree_string_builder_t* output = &chat->logprobs_content;
+  if (iree_string_builder_size(output)) {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(output, ","));
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_chat_logprob_token(output, token, logprob));
+  IREE_RETURN_IF_ERROR(
+      iree_string_builder_append_cstring(output, ",\"top_logprobs\":["));
+  for (iree_host_size_t i = 0; i < top_count; ++i) {
+    if (i) {
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(output, ","));
+    }
+    IREE_RETURN_IF_ERROR(loom_serve_text_chat_logprob_token(
+        output, top_tokens[i], top_logprobs[i]));
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(output, "}"));
+  }
+  return iree_string_builder_append_cstring(output, "]}");
+}
+
 iree_status_t loom_serve_text_chat_response(
     const loom_serve_text_chat_response_t* response, iree_string_view_t content,
     iree_string_view_t reasoning,
@@ -1829,8 +1922,17 @@ iree_status_t loom_serve_text_chat_response(
   IREE_RETURN_IF_ERROR(
       iree_string_builder_append_cstring(output, "},\"finish_reason\":"));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_quote(output, finish_reason));
-  IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
-      output, ",\"logprobs\":null}],\"usage\":"));
+  if (response->logprobs) {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+        output, ",\"logprobs\":{\"content\":["));
+    IREE_RETURN_IF_ERROR(
+        iree_string_builder_append_string(output, response->logprobs_content));
+    IREE_RETURN_IF_ERROR(
+        iree_string_builder_append_cstring(output, "]}}],\"usage\":"));
+  } else {
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+        output, ",\"logprobs\":null}],\"usage\":"));
+  }
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_response_usage(response, output));
   return iree_string_builder_append_cstring(output, "}");
 }

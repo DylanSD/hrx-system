@@ -161,6 +161,10 @@ typedef struct loom_serve_text_chat_t {
   iree_host_size_t max_tokens;
   // Validated transport and usage options.
   loom_serve_text_chat_flags_t flags;
+  // KS logprobs: 0 off, otherwise top_logprobs + 1.
+  uint32_t logprobs;
+  // KS logprobs: comma-separated OpenAI content entries, one per token.
+  iree_string_builder_t logprobs_content;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;
@@ -338,6 +342,10 @@ typedef struct loom_serve_text_chat_response_t {
     // Selected output tokens, including a terminal EOS prediction.
     iree_host_size_t output_tokens;
   } usage;
+  // KS logprobs: when set, the response carries {"content":[...]} built from
+  // these entries instead of null.
+  bool logprobs;
+  iree_string_view_t logprobs_content;
 } loom_serve_text_chat_response_t;
 
 // Appends one SSE chat event. Delta is already serialized JSON; finish_reason
@@ -349,6 +357,13 @@ iree_status_t loom_serve_text_chat_event(
 iree_status_t loom_serve_text_chat_usage(
     const loom_serve_text_chat_response_t* response,
     iree_string_builder_t* output);
+
+// KS logprobs: appends one OpenAI logprobs content entry. Token texts are raw
+// decoded bytes; invalid UTF-8 is replaced and the bytes field keeps them.
+iree_status_t loom_serve_text_chat_append_logprob(
+    loom_serve_text_chat_t* chat, iree_string_view_t token, float logprob,
+    iree_host_size_t top_count, const iree_string_view_t* top_tokens,
+    const float* top_logprobs);
 
 // Appends a complete JSON chat response, without HTTP headers. Content is
 // decoded answer text; reasoning is independently decoded thought text and is

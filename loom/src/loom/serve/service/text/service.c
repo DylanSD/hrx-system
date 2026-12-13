@@ -572,10 +572,16 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
         session->request.finish_reason = "stop";
       }
     } else if (output->output_count) {
-      status = loom_serve_text_session_append_tokens(
-          session, service->name, output->output_count, output->tokens,
-          &service->scratch, &service->tool_calls, &service->completion_scratch,
-          iree_arena_allocator(&arena));
+      if (output->has_logprob) {
+        status = loom_serve_text_session_append_logprob(
+            session, loom_serve_text_model_tokenizer(service->model), output);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_text_session_append_tokens(
+            session, service->name, output->output_count, output->tokens,
+            &service->scratch, &service->tool_calls,
+            &service->completion_scratch, iree_arena_allocator(&arena));
+      }
     }
   }
   iree_arena_deinitialize(&arena);

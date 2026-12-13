@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include "iree/tokenizer/vocab/vocab.h"
 #include "loom/runtime/host/clock.h"
 #include "loom/service/telemetry/record.h"
 
@@ -123,7 +124,54 @@ static loom_serve_text_chat_response_t loom_serve_text_response_metadata(
       .usage = {.input_tokens = session->request.retained_count +
                                 session->request.input.count,
                 .cached_tokens = session->request.retained_count,
-                .output_tokens = session->request.output_count}};
+                .output_tokens = session->request.output_count},
+      .logprobs = session->request.chat.logprobs != 0,
+      .logprobs_content =
+          iree_string_builder_view(&session->request.chat.logprobs_content)};
+}
+
+static iree_string_view_t loom_serve_text_token_text(
+    const iree_tokenizer_t* tokenizer, int32_t token, char* storage,
+    iree_host_size_t capacity, iree_allocator_t allocator) {
+  iree_host_size_t length = 0;
+  iree_status_t status = iree_tokenizer_decode(
+      tokenizer, iree_tokenizer_make_token_id_list(&token, 1),
+      IREE_TOKENIZER_DECODE_FLAG_NONE,
+      iree_make_mutable_string_view(storage, capacity), allocator, &length);
+  if (!iree_status_is_ok(status)) {
+    iree_status_free(status);
+    length = 0;
+  }
+  if (!length) {
+    iree_string_view_t raw = iree_tokenizer_vocab_token_text(
+        iree_tokenizer_vocab(tokenizer), token);
+    length = iree_min(raw.size, capacity);
+    memcpy(storage, raw.data, length);
+  }
+  return iree_make_string_view(storage, length);
+}
+
+iree_status_t loom_serve_text_session_append_logprob(
+    loom_serve_text_session_t* session, const iree_tokenizer_t* tokenizer,
+    const loom_serve_text_result_t* result) {
+  if (!session->request.chat.logprobs || !result->has_logprob) {
+    return iree_ok_status();
+  }
+  enum { KS_TOKEN_TEXT = 128 };
+  char chosen_storage[KS_TOKEN_TEXT];
+  char top_storage[LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS][KS_TOKEN_TEXT];
+  iree_string_view_t top_texts[LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS];
+  const iree_string_view_t chosen = loom_serve_text_token_text(
+      tokenizer, result->tokens[0], chosen_storage, KS_TOKEN_TEXT,
+      session->host_allocator);
+  for (uint32_t i = 0; i < result->top_count; ++i) {
+    top_texts[i] = loom_serve_text_token_text(tokenizer, result->top_ids[i],
+                                              top_storage[i], KS_TOKEN_TEXT,
+                                              session->host_allocator);
+  }
+  return loom_serve_text_chat_append_logprob(
+      &session->request.chat, chosen, result->logprob, result->top_count,
+      top_texts, result->top_logprobs);
 }
 
 iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,

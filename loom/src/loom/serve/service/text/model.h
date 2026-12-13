@@ -210,6 +210,9 @@ typedef struct loom_serve_text_continuation_t {
 // Committed progress for one known or speculative span. A speculative span
 // consumes its pending anchor plus matched drafts; its final output stays
 // pending. Consumed and output counts therefore agree for speculative spans.
+// KS logprobs: OpenAI's top_logprobs ceiling.
+#define LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS 20
+
 typedef struct loom_serve_text_result_t {
   // Inputs consumed into retained target and draft state.
   uint32_t consumed_count;
@@ -226,6 +229,13 @@ typedef struct loom_serve_text_result_t {
   uint32_t proposal_count;
   // Valid prefix of output_count IDs across at most two device-fed epochs.
   int32_t tokens[LOOM_SERVICE_TEXT_MAX_EPOCH_OUTPUTS];
+  // KS logprobs: log-softmax of the exported logits row for tokens[0], set
+  // only when the row requested logprobs and the package exported its row.
+  bool has_logprob;
+  uint32_t top_count;
+  float logprob;
+  int32_t top_ids[LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS];
+  float top_logprobs[LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS];
 } loom_serve_text_result_t;
 
 typedef struct loom_serve_text_metrics_t {
@@ -307,6 +317,11 @@ void loom_serve_text_row_complete_reserve(loom_serve_text_row_t* row);
 // mutation. Options are borrowed only for the synchronous source invocation.
 iree_status_t loom_serve_text_row_bind_request(loom_serve_text_row_t* row,
                                                iree_vm_buffer_t* options);
+
+// KS logprobs: 0 disables the logits-row readback for this row's request;
+// otherwise top_logprobs + 1. Packed undrafted epochs only.
+void loom_serve_text_row_set_logprobs(loom_serve_text_row_t* row,
+                                      uint32_t logprobs);
 
 // Synchronous outer-thread wrapper over reservation submission/completion.
 iree_status_t loom_serve_text_row_try_reserve(

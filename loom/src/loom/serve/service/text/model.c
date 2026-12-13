@@ -8,10 +8,12 @@
 
 #include "loom/serve/service/text/model.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "iree/async/operations/semaphore.h"
+#include "iree/tokenizer/vocab/vocab.h"
 #include "iree/vm/buffer.h"
 #include "iree/vm/sync.h"
 #include "loom/runtime/device/device.h"
@@ -795,6 +797,7 @@ iree_status_t loom_serve_text_model_free_retired(
   iree_arena_deinitialize(&model->row_records);
   iree_allocator_free(model->host_allocator, model->invocation.grants);
   iree_allocator_free(model->host_allocator, model->checkpoints);
+  iree_allocator_free(model->host_allocator, model->logprobs.rows);
   loom_runtime_execution_release(model->execution);
   loom_serve_text_source_deinitialize(&model->source);
   iree_allocator_free(model->host_allocator, model);
@@ -1199,6 +1202,127 @@ iree_status_t loom_serve_text_row_bind_request(loom_serve_text_row_t* row,
   return loom_serve_text_invoke(model, model->control.bind_request,
                                 iree_vm_variant_span_from_array(arguments),
                                 iree_vm_variant_span_empty());
+}
+
+void loom_serve_text_row_set_logprobs(loom_serve_text_row_t* row,
+                                      uint32_t logprobs) {
+  row->logprobs = logprobs;
+}
+
+// KS logprobs: the package's logits export (loom-skills LOGITS.md) writes one
+// full-vocabulary f32 row per selecting span i < slots into state allocation 5
+// at 32768 + i * row_bytes, row_bytes = ceil(vocab / 128) * 512. Downloads the
+// rows of spans whose request asked for logprobs on the feedback branch, so the
+// epoch frontier covers them. Nothing is enqueued when no span asks.
+#define KS_LOGITS_REGION 32768
+static iree_status_t loom_serve_text_logprobs_submit(
+    loom_serve_text_model_t* model, iree_host_size_t span_count,
+    const loom_serve_text_span_t* spans) {
+  model->logprobs.pending = 0;
+  iree_hal_buffer_t* outputs = model->state.epoch.buffers[5];
+  bool wanted = false;
+  for (iree_host_size_t i = 0; i < span_count && !wanted; ++i) {
+    wanted = model->rows[spans[i].row_index]->logprobs &&
+             iree_any_bit_set(spans[i].flags,
+                              LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT);
+  }
+  if (!wanted || !outputs) return iree_ok_status();
+  if (!model->logprobs.row_floats) {
+    model->logprobs.vocab = iree_tokenizer_vocab_capacity(
+        iree_tokenizer_vocab(loom_serve_text_model_tokenizer(model)));
+    model->logprobs.row_floats = (model->logprobs.vocab + 127) / 128 * 128;
+  }
+  const iree_host_size_t row_bytes = model->logprobs.row_floats * 4;
+  const iree_device_size_t length = iree_hal_buffer_byte_length(outputs);
+  if (length < KS_LOGITS_REGION + row_bytes) {
+    return iree_ok_status();  // The package was loaded without llm.logits.
+  }
+  const iree_host_size_t slots =
+      iree_min((length - KS_LOGITS_REGION) / row_bytes, 64);
+  if (model->logprobs.capacity < slots * row_bytes) {
+    iree_allocator_free(model->host_allocator, model->logprobs.rows);
+    model->logprobs.rows = NULL;
+    model->logprobs.capacity = 0;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc(model->host_allocator,
+                                               slots * row_bytes,
+                                               (void**)&model->logprobs.rows));
+    model->logprobs.capacity = slots * row_bytes;
+  }
+  const iree_hal_transfer_region_t region = {
+      .row_length = row_bytes, .row_count = 1, .slice_count = 1};
+  iree_hal_transfer_operation_t downloads[64];
+  iree_host_size_t count = 0;
+  uint64_t pending = 0;
+  for (iree_host_size_t i = 0; i < span_count && i < slots; ++i) {
+    if (!model->rows[spans[i].row_index]->logprobs ||
+        !iree_any_bit_set(spans[i].flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT)) {
+      continue;
+    }
+    downloads[count++] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+        .download = {.source_buffer = outputs,
+                     .source_offset = KS_LOGITS_REGION + i * row_bytes,
+                     .target = model->logprobs.rows + i * model->logprobs.row_floats,
+                     .region = &region}};
+    pending |= 1ull << i;
+  }
+  if (!count) return iree_ok_status();
+  uint64_t completion = 0;
+  IREE_RETURN_IF_ERROR(loom_runtime_execution_feedback(
+      model->execution, count, downloads, &completion));
+  model->logprobs.pending = pending;
+  return iree_ok_status();
+}
+
+// KS logprobs: log-softmax of the downloaded row; the chosen token's value
+// and the top entries (ties keep the lowest id, as the device argmax does).
+static void loom_serve_text_logprobs_complete(loom_serve_text_model_t* model,
+                                              iree_host_size_t span_index,
+                                              uint32_t logprobs,
+                                              loom_serve_text_result_t* result) {
+  const float* x =
+      model->logprobs.rows + span_index * model->logprobs.row_floats;
+  const iree_host_size_t vocab = model->logprobs.vocab;
+  const uint32_t top = iree_min(logprobs - 1, LOOM_SERVE_TEXT_MAX_TOP_LOGPROBS);
+  // Always find the argmax so top_ids[0] is available for checking.
+  const uint32_t keep = top ? top : 1;
+  float max_value = -INFINITY;
+  for (iree_host_size_t v = 0; v < vocab; ++v) {
+    if (x[v] > max_value) max_value = x[v];
+  }
+  // expf terms, double partial sums: matches a double-exp sum to ~1e-9 in the
+  // log-sum-exp at about two thirds of its cost (~0.9 ms per row here).
+  double partial[8] = {0};
+  iree_host_size_t v = 0;
+  for (; v + 8 <= vocab; v += 8) {
+    for (int j = 0; j < 8; ++j) partial[j] += expf(x[v + j] - max_value);
+  }
+  double sum = 0.0;
+  for (int j = 0; j < 8; ++j) sum += partial[j];
+  for (; v < vocab; ++v) sum += expf(x[v] - max_value);
+  uint32_t filled = 0;
+  for (iree_host_size_t v = 0; v < vocab; ++v) {
+    const float value = x[v];
+    if (filled == keep && value <= result->top_logprobs[keep - 1]) continue;
+    uint32_t at = filled < keep ? filled++ : keep - 1;
+    while (at > 0 && result->top_logprobs[at - 1] < value) {
+      result->top_logprobs[at] = result->top_logprobs[at - 1];
+      result->top_ids[at] = result->top_ids[at - 1];
+      --at;
+    }
+    result->top_logprobs[at] = value;
+    result->top_ids[at] = (int32_t)v;
+  }
+  const double lse = (double)max_value + log(sum);
+  for (uint32_t k = 0; k < filled; ++k) {
+    result->top_logprobs[k] = (float)((double)result->top_logprobs[k] - lse);
+  }
+  const int32_t token = result->tokens[0];
+  result->logprob = token >= 0 && (iree_host_size_t)token < vocab
+                        ? (float)((double)x[token] - lse)
+                        : -INFINITY;
+  result->top_count = top;
+  result->has_logprob = true;
 }
 
 iree_status_t loom_serve_text_model_submit_epoch(
@@ -1610,6 +1734,11 @@ iree_status_t loom_serve_text_model_submit_epoch(
                                              &completion);
   }
   iree_hal_buffer_release(dynamic_input);
+  model->logprobs.pending = 0;
+  if (iree_status_is_ok(status) && !encodes && !output_limits &&
+      !continuation) {
+    status = loom_serve_text_logprobs_submit(model, span_count, spans);
+  }
   if (iree_status_is_ok(status)) {
     if (out_capture) {
       *out_capture = capture;
@@ -1674,6 +1803,14 @@ iree_status_t loom_serve_text_model_complete_epoch(
     loom_serve_text_result_t result;
     uint32_t source_position = 0;
     loom_serve_text_epoch_plan_read_progress(record, &result, &source_position);
+    result.has_logprob = false;
+    result.top_count = 0;
+    if (out_results && i < 64 && (model->logprobs.pending & (1ull << i)) &&
+        result.output_count >= 1) {
+      loom_serve_text_logprobs_complete(
+          model, i, model->rows[model->invocation.grants[i].row_index]->logprobs,
+          &result);
+    }
     result.proposal_count =
         model->control.publish_argument_count ==
                 IREE_ARRAYSIZE(publish_arguments)
@@ -1698,6 +1835,7 @@ iree_status_t loom_serve_text_model_complete_epoch(
     }
   }
   model->invocation.span_count = 0;
+  model->logprobs.pending = 0;
   loom_serve_text_media_epoch_deinitialize(&model->invocation.media);
   loom_runtime_residency_release(model->residency);
   return iree_ok_status();
