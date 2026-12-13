@@ -21,6 +21,7 @@
 #include "loom/runtime/execution/execution.h"
 #include "loom/runtime/execution/workspace.h"
 #include "loom/runtime/host/host.h"
+#include "loom/runtime/parameter/bank.h"
 #include "loom/runtime/parameter/weights.h"
 #include "loom/runtime/program/jit.h"
 #include "loom/runtime/program/module.h"
@@ -463,6 +464,30 @@ iree_status_t loom_serve_text_load_allocate(
   return status;
 }
 
+// KS shared weights: offers the prepared primary checkpoint domain (domain 0,
+// bound at stage 0's root 0) to finite models in this process.
+static iree_status_t loom_serve_text_offer_weights(
+    loom_serve_text_load_t* load) {
+  loom_serve_text_model_t* model = load->model;
+  if (!model->parameters.count || !model->stage_count ||
+      !model->stages[0].fixed_buffer_count ||
+      !model->stages[0].fixed_buffers[0]) {
+    return iree_ok_status();
+  }
+  const loom_runtime_preparation_parameter_t* parameter =
+      model->parameters.sources[0];
+  char* identity = NULL;
+  IREE_RETURN_IF_ERROR(loom_runtime_shared_weights_identity(
+      load->options.sources.base_directory, parameter->source_count,
+      parameter->sources, parameter->policy, model->host_allocator,
+      &identity));
+  iree_status_t status = loom_runtime_shared_weights_offer(
+      model->pool, identity, IREE_SV("text"), model->parameters.plans[0],
+      model->stages[0].fixed_buffers[0], model->parameter_group);
+  iree_allocator_free(model->host_allocator, identity);
+  return status;
+}
+
 iree_status_t loom_serve_text_load_advance(loom_serve_text_load_t* load,
                                            loom_serve_text_load_flags_t flags,
                                            bool* out_complete) {
@@ -551,6 +576,10 @@ iree_status_t loom_serve_text_load_advance(loom_serve_text_load_t* load,
         status = loom_runtime_residency_allocate(
             loom_runtime_pool_residency_cache(model->pool), model->execution, 1,
             &model->parameter_group, model->host_allocator, &model->residency);
+        if (iree_status_is_ok(status) &&
+            loom_runtime_shared_weights_enabled()) {
+          status = loom_serve_text_offer_weights(load);
+        }
         if (iree_status_is_ok(status)) {
           status = loom_serve_text_load_activate(load, flags);
         }
@@ -731,6 +760,11 @@ void loom_serve_text_model_retire(loom_serve_text_model_t* model,
     loom_runtime_weights_set_retirement_observer(model->parameters.plans[i],
                                                  wake, user_data);
   }
+  if (model->parameters.count) {
+    // KS shared weights: stop offering; borrowers wake us when they are gone.
+    loom_runtime_shared_weights_withdraw(model->parameters.plans[0], wake,
+                                         user_data);
+  }
   loom_serve_text_control_unlink(&model->control);
   for (iree_host_size_t i = 0; i < model->stage_count; ++i) {
     iree_hal_command_buffer_release(model->stages[i].command);
@@ -754,6 +788,9 @@ bool loom_serve_text_model_is_retired(loom_serve_text_model_t* model) {
   for (iree_host_size_t i = 0; i < model->parameters.count; ++i) {
     retired &= loom_runtime_weights_is_retired(model->parameters.plans[i]);
   }
+  // KS shared weights: a borrowing finite model still links into our group.
+  retired &= !model->parameters.count ||
+             !loom_runtime_shared_weights_is_borrowed(model->parameters.plans[0]);
   return retired && loom_serve_text_state_is_retired(&model->state);
 }
 

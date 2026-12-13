@@ -682,11 +682,15 @@ static iree_status_t loom_service_finite_model_allocate_storage(
 }
 
 static iree_status_t loom_service_finite_model_bind(
-    loom_service_finite_model_t* model) {
+    loom_service_finite_model_t* model, bool allocate_parameters) {
   IREE_RETURN_IF_ERROR(loom_service_finite_check_layouts(model));
   IREE_RETURN_IF_ERROR(loom_runtime_device_create_execution(
       model->owner, model->pool, &model->execution));
   IREE_RETURN_IF_ERROR(loom_service_finite_model_allocate_storage(model));
+  if (!allocate_parameters) {
+    // KS shared weights: the checkpoint bank is borrowed from a text model.
+    return iree_ok_status();
+  }
   const loom_cmd_program_t* program =
       loom_runtime_jit_stage_program(model->stages.values[0]);
   return loom_runtime_parameter_bank_allocate(model->owner, model->pool,
@@ -769,6 +773,13 @@ struct loom_service_finite_load_t {
   iree_vm_module_t* module;
   // Cancellation is irreversible, but never skips accepted work retirement.
   bool cancelled;
+  // KS shared weights: execution and storage are bound; the bank may still
+  // wait for a donor.
+  bool bound;
+  // KS shared weights: a donor waiter is registered with this load as data.
+  bool shared_waiting;
+  // KS shared weights: owned checkpoint identity, computed once.
+  char* shared_identity;
   // Private CPU task outcome, handed off by its final release callback.
   iree_status_t task_status;
   // Tokenizer construction overlaps control/native compilation and indexing.
@@ -908,12 +919,62 @@ iree_status_t loom_service_finite_load_allocate(
   return status;
 }
 
+// KS shared weights: borrows the text model's checkpoint domain for the cold
+// program's single parameter root. *out_waiting reports a registered donor
+// waiter; its call to loom_service_finite_load_complete resumes this phase.
+static iree_status_t loom_service_finite_borrow_weights(
+    loom_service_finite_load_t* load, bool* out_waiting) {
+  *out_waiting = false;
+  loom_service_finite_model_t* model = load->model;
+  load->shared_waiting = false;
+  const loom_runtime_preparation_stage_t* declaration =
+      loom_runtime_preparation_stage(model->preparation, 0);
+  if (declaration->parameter_count != 1) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "KS shared weights: the decision program must bind one checkpoint");
+  }
+  const loom_runtime_preparation_parameter_t* parameter =
+      &declaration->parameters[0];
+  if (!load->shared_identity) {
+    IREE_RETURN_IF_ERROR(loom_runtime_shared_weights_identity(
+        load->options.sources.base_directory, parameter->source_count,
+        parameter->sources, parameter->policy, load->host_allocator,
+        &load->shared_identity));
+  }
+  iree_slim_mutex_lock(&load->event.mutex);
+  load->event.pending = true;
+  iree_slim_mutex_unlock(&load->event.mutex);
+  load->shared_waiting = true;
+  iree_status_t status = loom_runtime_parameter_bank_borrow(
+      model->pool, loom_runtime_jit_stage_program(model->stages.values[0]),
+      load->shared_identity, model->name, loom_service_finite_load_complete,
+      load, model->host_allocator, &model->parameters);
+  if (!iree_status_is_ok(status) || model->parameters) {
+    load->shared_waiting = false;
+    iree_slim_mutex_lock(&load->event.mutex);
+    load->event.pending = false;
+    iree_slim_mutex_unlock(&load->event.mutex);
+  } else {
+    *out_waiting = true;
+  }
+  return status;
+}
+
 iree_status_t loom_service_finite_load_advance(
     loom_service_finite_load_t* load, loom_service_finite_load_flags_t flags,
     bool* out_complete) {
   *out_complete = false;
   load->cancelled |=
       iree_any_bit_set(flags, LOOM_SERVICE_FINITE_LOAD_FLAG_CANCEL);
+  if (load->cancelled && load->shared_waiting &&
+      loom_runtime_shared_weights_cancel_wait(load)) {
+    // The donor's offer will never complete this event.
+    load->shared_waiting = false;
+    iree_slim_mutex_lock(&load->event.mutex);
+    load->event.pending = false;
+    iree_slim_mutex_unlock(&load->event.mutex);
+  }
   iree_slim_mutex_lock(&load->event.mutex);
   if (load->event.pending) {
     iree_slim_mutex_unlock(&load->event.mutex);
@@ -952,13 +1013,27 @@ iree_status_t loom_service_finite_load_advance(
             loom_service_finite_load_compiled, load, load->host_allocator);
         submitted = iree_status_is_ok(status);
         break;
-      case FINITE_LOAD_BIND:
-        status = loom_service_finite_model_bind(model);
+      case FINITE_LOAD_BIND: {
+        const bool shared = loom_runtime_shared_weights_enabled();
+        if (!load->bound) {
+          status = loom_service_finite_model_bind(model, !shared);
+          load->bound = true;
+        }
+        if (iree_status_is_ok(status) && shared) {
+          bool waiting = false;
+          status = loom_service_finite_borrow_weights(load, &waiting);
+          if (iree_status_is_ok(status) && waiting) {
+            submitted = true;  // the donor's offer completes the event
+            break;
+          }
+        }
         load->phase = FINITE_LOAD_WEIGHTS;
         break;
+      }
       case FINITE_LOAD_WEIGHTS:
-        if (load->index <
-            loom_runtime_parameter_bank_count(model->parameters)) {
+        if (!loom_runtime_parameter_bank_is_borrowed(model->parameters) &&
+            load->index <
+                loom_runtime_parameter_bank_count(model->parameters)) {
           const uint32_t i = load->index++;
           const loom_runtime_preparation_stage_t* declaration =
               loom_runtime_preparation_stage(model->preparation, 0);
@@ -1038,6 +1113,10 @@ iree_status_t loom_service_finite_load_free(loom_service_finite_load_t* load) {
   iree_status_t status =
       loom_service_finite_model_destroy_resources(load->model);
   if (iree_status_is_ok(status)) {
+    if (load->shared_waiting) {
+      loom_runtime_shared_weights_cancel_wait(load);
+    }
+    iree_allocator_free(load->host_allocator, load->shared_identity);
     iree_vm_module_release(load->module);
     iree_slim_mutex_deinitialize(&load->event.mutex);
     loom_runtime_host_t* host = load->host;

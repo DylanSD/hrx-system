@@ -7,6 +7,7 @@
 #define LOOM_RUNTIME_PARAMETER_BANK_H_
 
 #include "loom/runtime/command/program.h"
+#include "loom/model/card.h"
 #include "loom/runtime/device/device.h"
 #include "loom/runtime/parameter/residency.h"
 #include "loom/runtime/parameter/weights.h"
@@ -122,6 +123,74 @@ iree_status_t loom_runtime_parameter_bank_await_retirement(
 // for a later cleanup attempt. NULL is accepted.
 iree_status_t loom_runtime_parameter_bank_free(
     loom_runtime_parameter_bank_t* bank);
+
+//===----------------------------------------------------------------------===//
+// KS shared weights (ks-loom server/shared_weights.patch)
+//===----------------------------------------------------------------------===//
+//
+// One loom-serve process can host a text (chat) deployment and a finite
+// (decision) deployment of the same checkpoint. With LOOM_SHARED_WEIGHTS=1 the
+// text model offers its prepared primary checkpoint domain (plan, fixed root
+// view and residency group) in a process-wide table, and a finite model whose
+// cold program binds one root with the same checkpoint identity borrows it
+// instead of allocating and loading a second copy. The identity is the
+// realpath of every source file plus its format and the policy path plus a
+// hash of the policy file's bytes; the borrower's reflected root placement
+// (keys, offsets, lengths, alignment) must also equal the plan's, otherwise
+// the borrow fails loudly. Both deployments must use the same storage pool.
+//
+// Lifetime: the donor stops offering when it retires and reports itself
+// retired only after every borrowing bank has been freed (the borrower's
+// residency links into the donor's group). All calls run on the serialized
+// pool owner except the identity helper, which may run on any thread.
+
+// True when LOOM_SHARED_WEIGHTS is set to a value other than "" or "0".
+bool loom_runtime_shared_weights_enabled(void);
+
+// Allocates a NUL-terminated identity string for one checkpoint declaration.
+// base_directory resolves relative file and policy paths. Free with
+// host_allocator.
+iree_status_t loom_runtime_shared_weights_identity(
+    iree_string_view_t base_directory, uint32_t source_count,
+    const loom_model_file_list_t* sources, iree_string_view_t policy,
+    iree_allocator_t host_allocator, char** out_identity);
+
+// Offers a prepared plan. buffer is the plan's complete root view (retained
+// by each borrower), group the donor's residency group containing the plan.
+// Wakes models waiting for this identity. identity is copied.
+iree_status_t loom_runtime_shared_weights_offer(
+    loom_runtime_pool_t* pool, const char* identity, iree_string_view_t donor,
+    loom_runtime_weights_t* plan, iree_hal_buffer_t* buffer,
+    loom_runtime_residency_group_t* group);
+
+// Donor retirement: no new borrows; wake is invoked when the last borrower
+// releases. NULL plan or a plan never offered is accepted.
+void loom_runtime_shared_weights_withdraw(loom_runtime_weights_t* plan,
+                                          void (*wake)(void* user_data),
+                                          void* user_data);
+
+// Whether a borrowing bank still references the plan's group.
+bool loom_runtime_shared_weights_is_borrowed(
+    const loom_runtime_weights_t* plan);
+
+// Borrows the offered domain matching identity and program's single root.
+// When nothing is offered yet, returns OK with *out_bank NULL after
+// registering wake(wake_data, ok) to run once on the next offer. A matching
+// offer whose placement differs is an error.
+iree_status_t loom_runtime_parameter_bank_borrow(
+    loom_runtime_pool_t* pool, const loom_cmd_program_t* program,
+    const char* identity, iree_string_view_t borrower,
+    void (*wake)(void* user_data, iree_status_t status), void* wake_data,
+    iree_allocator_t host_allocator, loom_runtime_parameter_bank_t** out_bank);
+
+// Removes a waiter registered by bank_borrow (cancelled load). Returns true
+// when it was still registered, i.e. its wake will never run.
+bool loom_runtime_shared_weights_cancel_wait(void* wake_data);
+
+// A borrowed bank's plans belong to another model: the borrower neither
+// prepares, observes nor frees them.
+bool loom_runtime_parameter_bank_is_borrowed(
+    const loom_runtime_parameter_bank_t* bank);
 
 #ifdef __cplusplus
 }  // extern "C"

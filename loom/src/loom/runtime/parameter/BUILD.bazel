@@ -33,6 +33,8 @@ loom_cc_library(
     deps = [
         ":residency",
         ":weights",
+        "//loom/src/loom/model:card",
+        "//loom/src/loom/runtime/program:sources",
         "//loom/src/loom/runtime/command:program",
         "//loom/src/loom/runtime/device",
         "//runtime/src/iree/base",
