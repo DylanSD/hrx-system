@@ -17,6 +17,8 @@ def test_fused_arithmetic_family_preserves_rounding_and_source_permissions() -> 
     for rule in SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT.cases:
         if rule.source_op.name not in ("scalar.fmaf", "vector.fmaf"):
             continue
+        if not rule.descriptor.key.startswith("spirv.op_fma"):
+            continue
         type_guards = {
             guard.field: guard.type_pattern
             for guard in rule.guards
@@ -37,7 +39,8 @@ def test_fused_arithmetic_family_preserves_rounding_and_source_permissions() -> 
                 permissions,
             )
         )
-        assert rule.priority == len(permissions)
+        # Native rows outrank the contracted multiply-add fallback (priority 0).
+        assert rule.priority == 1 + len(permissions)
         rule.validate(SPIRV_LOGICAL_CORE_DESCRIPTOR_SET)
         assert rule.emit[0].descriptor is rule.descriptor
         assert rule.emit[0].operands == {
@@ -127,7 +130,64 @@ def test_fused_arithmetic_family_preserves_rounding_and_source_permissions() -> 
                 descriptors[key] = feature_bits_value(features)
     assert actual == expected
     for rule in SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT.cases:
-        if rule.source_op.name in ("scalar.fmaf", "vector.fmaf"):
+        if rule.source_op.name in (
+            "scalar.fmaf",
+            "vector.fmaf",
+        ) and rule.descriptor.key.startswith("spirv.op_fma"):
             assert rule.descriptor.feature_mask_words == (
                 descriptors[rule.descriptor.key],
             )
+
+
+def test_contracted_fallback_is_separately_rounded_and_requires_contract() -> None:
+    actual = set()
+    for rule in SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT.cases:
+        if rule.source_op.name not in ("scalar.fmaf", "vector.fmaf"):
+            continue
+        if rule.descriptor.key.startswith("spirv.op_fma"):
+            continue
+        rule.validate(SPIRV_LOGICAL_CORE_DESCRIPTOR_SET)
+        type_guards = {
+            guard.field: guard.type_pattern
+            for guard in rule.guards
+            if guard.kind == GuardKind.VALUE_TYPE
+        }
+        assert type_guards.keys() == {"a", "b", "c", "result"}
+        assert len(set(type_guards.values())) == 1
+        permissions = tuple(
+            guard.enum_keyword
+            for guard in rule.guards
+            if guard.kind == GuardKind.INSTANCE_FLAGS_HAS_ALL
+        )
+        # Only sources that admit the unfused evaluation may take this row.
+        assert permissions == ("contract",)
+        # Every native fused row outranks the fallback.
+        assert rule.priority == 0
+        pattern = type_guards["result"]
+        element = pattern.elements[0]
+        lanes = pattern.lanes if pattern.kind == "vector" else 1
+        carrier = element if lanes == 1 else f"v{lanes}{element}"
+        multiply, add = rule.emit
+        assert multiply.descriptor.key == f"spirv.op_fmul.{carrier}"
+        assert add.descriptor.key == f"spirv.op_fadd.{carrier}"
+        assert rule.descriptor is add.descriptor
+        assert multiply.operands == {
+            "lhs": ValueRef.operand("a"),
+            "rhs": ValueRef.operand("b"),
+        }
+        product = multiply.results["dst"]
+        assert add.operands == {"lhs": product, "rhs": ValueRef.operand("c")}
+        assert add.results == {"dst": ValueRef.result("result")}
+        # No FMA, rounding, or float-controls features are required.
+        assert not any(
+            "fma" in guard.descriptor.key
+            for guard in rule.guards
+            if guard.kind == GuardKind.DESCRIPTOR_AVAILABLE
+        )
+        actual.add((rule.source_op.name, pattern))
+    expected = set()
+    for width in (16, 32, 64):
+        expected.add(("scalar.fmaf", TypePattern.scalar(f"f{width}")))
+        for lanes in (1, 2, 3, 4):
+            expected.add(("vector.fmaf", TypePattern.vector(f"f{width}", lanes=lanes)))
+    assert actual == expected
