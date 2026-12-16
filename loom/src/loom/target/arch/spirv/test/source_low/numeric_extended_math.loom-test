@@ -172,8 +172,9 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @approximate_roo
 
 spirv.target<vulkan1_3> @target
 
+// A once-rounded root evaluates in binary64 lanes, which this profile lacks.
 func.def target(@target) @exact_root(%input: f32) -> (f32) {
-  // ERROR@+1: LOWERING/036 {op_name="scalar.sqrtf", phase_name="legalize-math", policy_name="spirv-math", math_op="sqrtf", lane_domain="scalar", element_type="f32", constraint_key="math.root.afn"}
+  // ERROR@+1: LOWERING/036 {op_name="scalar.sqrtf", phase_name="legalize-math", policy_name="spirv-math", math_op="sqrtf", lane_domain="scalar", element_type="f32", constraint_key="math.root.rounded_requires_float64"}
   %result = scalar.sqrtf %input : f32
   func.return %result : f32
 }
@@ -186,4 +187,262 @@ func.def target(@target) @unsupported_root_format(%input: bf16) -> (bf16) {
   // ERROR@+1: LOWERING/036 {op_name="scalar.rsqrtf", phase_name="legalize-math", policy_name="spirv-math", math_op="rsqrtf", lane_domain="scalar", element_type="bf16", constraint_key="math.root.f16_f32_f64"}
   %result = scalar.rsqrtf<afn> %input : bf16
   func.return %result : bf16
+}
+
+// ====
+// RUN: emit source-low target=spirv:vulkan1.3+bda+extended-types output=low
+
+// Strict roots never select the approximate GLSL.std.450 Sqrt/InverseSqrt
+// rows. The root rounds once through binary64 lanes and a reciprocal root
+// rounds again at the division.
+func.def @rounded_roots(%half: f16, %single: f32) -> (f16, f32) {
+  %half_root = scalar.sqrtf %half : f16
+  %single_rsqrt = scalar.rsqrtf %single : f32
+  func.return %half_root, %single_rsqrt : f16, f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @rounded_roots(%half: reg<spirv.id : f16>, %single: reg<spirv.id : f32>) -> (reg<spirv.id : f16>, reg<spirv.id : f32>) asm {
+  %103 = OpCompositeConstruct.v2f16 %half, %half
+  %104 = OpBitcast.v2f16.i32 %103
+  %105 = OpConstant.i32 32767
+  %106 = OpBitwiseAnd %104, %105
+  %107 = OpConstant.i32 32768
+  %108 = OpBitwiseAnd %104, %107
+  %109 = OpConstant.i32 16
+  %110 = OpShiftLeftLogical %108, %109
+  %111 = OpConstant.i32 1024
+  %112 = OpSLessThan %106, %111
+  %113 = OpConstant.i32 31744
+  %114 = OpSGreaterThanEqual %106, %113
+  %115 = OpConstant.i32 0
+  %116 = OpIEqual %106, %115
+  %117 = OpConstant.i32 2113929216
+  %118 = OpConstant.i32 1056964608
+  %119 = OpSelect %114, %117, %118
+  %120 = OpConstant.i32 10
+  %121 = OpShiftLeftLogical %106, %120
+  %122 = OpIAdd %121, %119
+  %123 = OpConvertSToF.i32.f32 %106
+  %124 = OpBitcast.f32.i32 %123
+  %125 = OpConstant.i32 3
+  %126 = OpShiftRightLogical %124, %125
+  %127 = OpConstant.i32 914358272
+  %128 = OpIAdd %126, %127
+  %129 = OpSelect %112, %128, %122
+  %130 = OpSelect %116, %115, %129
+  %131 = OpBitwiseOr %130, %110
+  %132 = OpCompositeConstruct.v2i32 %115, %131
+  %133 = OpBitcast.v2i32.f64 %132
+  %134 = OpConstant.f64 4602678819172646912
+  %135 = OpConstant.f64 4609434218613702656
+  %136 = OpExtInst.GLSL.std.450.InverseSqrt.f64 %133
+  %137 = OpFMul.f64 %133, %136
+  %138 = OpFMul.f64 %137, %136
+  %139 = OpFMul.f64 %134, %138
+  %140 = OpFSub.f64 %135, %139
+  %141 = OpFMul.f64 %136, %140
+  %142 = OpFMul.f64 %133, %141
+  %143 = OpFMul.f64 %142, %141
+  %144 = OpFMul.f64 %134, %143
+  %145 = OpFSub.f64 %135, %144
+  %146 = OpFMul.f64 %141, %145
+  %147 = OpFMul.f64 %133, %146
+  %148 = OpBitcast.f64.i64 %147
+  %149 = OpConstant.i64 -536870912
+  %150 = OpBitwiseAnd.i64 %148, %149
+  %151 = OpBitcast.i64.f64 %150
+  %152 = OpConstant.i64 9218868437227405312
+  %153 = OpBitwiseAnd.i64 %150, %152
+  %154 = OpBitcast.i64.f64 %153
+  %155 = OpConstant.f64 4499096027743125504
+  %156 = OpConstant.f64 4503599627370496000
+  %157 = OpFMul.f64 %154, %155
+  %158 = OpFMul.f64 %154, %156
+  %159 = OpFAdd.f64 %151, %157
+  %160 = OpFMul.f64 %159, %159
+  %161 = OpFAdd.f64 %151, %158
+  %162 = OpFOrdGreaterThanEqual.f64 %133, %160
+  %163 = OpSelect.f64 %162, %161, %151
+  %164 = OpConstant.i64 9214364837600034815
+  %165 = OpBitcast.f64.i64 %133
+  %166 = OpConstant.i64 -4503599627370496
+  %167 = OpIAdd.i64 %165, %166
+  %168 = OpBitcast.i64.u64 %167
+  %169 = OpBitcast.i64.u64 %164
+  %170 = OpULessThanEqual.u64 %168, %169
+  %171 = OpConstant.f64 0
+  %172 = OpConstant.f64 9221120237041090560
+  %173 = OpFOrdGreaterThanEqual.f64 %133, %171
+  %174 = OpSelect.f64 %173, %133, %172
+  %175 = OpSelect.f64 %170, %163, %174
+  %176 = OpBitcast.f64.i64 %175 : reg<spirv.id>
+  %177 = OpConstant.i64 -9223372036854775808 : reg<spirv.id>
+  %178 = OpBitwiseAnd.i64 %176, %177 : reg<spirv.id>
+  %179 = OpConstant.i64 48 : reg<spirv.id>
+  %180 = OpShiftRightLogical.i64 %178, %179 : reg<spirv.id>
+  %181 = OpConstant.i64 9223372036854775807 : reg<spirv.id>
+  %182 = OpBitwiseAnd.i64 %176, %181 : reg<spirv.id>
+  %183 = OpConstant.i64 4503599627370495 : reg<spirv.id>
+  %184 = OpBitwiseAnd.i64 %182, %183 : reg<spirv.id>
+  %185 = OpConstant.i64 4503599627370496 : reg<spirv.id>
+  %186 = OpBitwiseOr.i64 %184, %185 : reg<spirv.id>
+  %187 = OpConstant.i64 52 : reg<spirv.id>
+  %188 = OpShiftRightLogical.i64 %182, %187 : reg<spirv.id>
+  %189 = OpConstant.i64 1008 : reg<spirv.id>
+  %190 = OpSGreaterThan.i64 %188, %189 : reg<spirv.id>
+  %191 = OpSelect.i64 %190, %189, %188 : reg<spirv.id>
+  %192 = OpConstant.i64 1051 : reg<spirv.id>
+  %193 = OpISub.i64 %192, %191 : reg<spirv.id>
+  %194 = OpConstant.i64 63 : reg<spirv.id>
+  %195 = OpSGreaterThan.i64 %193, %194 : reg<spirv.id>
+  %196 = OpSelect.i64 %195, %194, %193 : reg<spirv.id>
+  %197 = OpShiftRightLogical.i64 %186, %196 : reg<spirv.id>
+  %198 = OpConstant.i64 1 : reg<spirv.id>
+  %199 = OpISub.i64 %196, %198 : reg<spirv.id>
+  %200 = OpShiftLeftLogical.i64 %198, %199 : reg<spirv.id>
+  %201 = OpISub.i64 %200, %198 : reg<spirv.id>
+  %202 = OpBitwiseAnd.i64 %197, %198 : reg<spirv.id>
+  %203 = OpIAdd.i64 %186, %201 : reg<spirv.id>
+  %204 = OpIAdd.i64 %203, %202 : reg<spirv.id>
+  %205 = OpShiftRightLogical.i64 %204, %196 : reg<spirv.id>
+  %206 = OpConstant.i64 42 : reg<spirv.id>
+  %207 = OpShiftRightLogical.i64 %182, %206 : reg<spirv.id>
+  %209 = OpBitwiseAnd.i64 %207, %198 : reg<spirv.id>
+  %210 = OpConstant.i64 -4539626225366204417 : reg<spirv.id>
+  %211 = OpIAdd.i64 %182, %210 : reg<spirv.id>
+  %212 = OpIAdd.i64 %211, %209 : reg<spirv.id>
+  %213 = OpShiftRightLogical.i64 %212, %206 : reg<spirv.id>
+  %214 = OpConstant.i64 4544132024016830464 : reg<spirv.id>
+  %215 = OpSLessThan.i64 %182, %214 : reg<spirv.id>
+  %216 = OpSelect.i64 %215, %205, %213 : reg<spirv.id>
+  %217 = OpConstant.i64 31744 : reg<spirv.id>
+  %218 = OpSGreaterThanEqual.i64 %216, %217 : reg<spirv.id>
+  %219 = OpSelect.i64 %218, %217, %216 : reg<spirv.id>
+  %222 = OpShiftRightLogical.i64 %184, %206 : reg<spirv.id>
+  %223 = OpBitwiseOr.i64 %217, %222 : reg<spirv.id>
+  %224 = OpConstant.i64 512 : reg<spirv.id>
+  %225 = OpBitwiseOr.i64 %223, %224 : reg<spirv.id>
+  %226 = OpConstant.i64 9218868437227405312 : reg<spirv.id>
+  %227 = OpSGreaterThan.i64 %182, %226 : reg<spirv.id>
+  %228 = OpSelect.i64 %227, %225, %219 : reg<spirv.id>
+  %229 = OpBitwiseOr.i64 %180, %228 : reg<spirv.id>
+  %230 = OpBitcast.i64.v4f16 %229 : reg<spirv.id>
+  %half_root = OpCompositeExtract.v4f16.f16 %230, 0
+  %232 = OpConstant.f32 1065353216
+  %233 = OpBitcast.f32.i32 %single
+  %234 = OpConstant.i32 2147483647
+  %235 = OpBitwiseAnd %233, %234
+  %236 = OpConstant.i32 -2147483648
+  %237 = OpBitwiseAnd %233, %236
+  %238 = OpConstant.i32 8388608
+  %239 = OpSLessThan %235, %238
+  %240 = OpConstant.i32 2139095040
+  %241 = OpSGreaterThanEqual %235, %240
+  %243 = OpIEqual %235, %115
+  %244 = OpConstant.i32 1879048192
+  %245 = OpConstant.i32 939524096
+  %246 = OpSelect %241, %244, %245
+  %248 = OpShiftRightLogical %235, %125
+  %249 = OpIAdd %248, %246
+  %250 = OpConvertSToF.i32.f32 %235
+  %251 = OpBitcast.f32.i32 %250
+  %252 = OpShiftRightLogical %251, %125
+  %253 = OpConstant.i32 783286272
+  %254 = OpIAdd %252, %253
+  %255 = OpSelect %239, %254, %249
+  %256 = OpSelect %243, %115, %255
+  %257 = OpBitwiseOr %256, %237
+  %258 = OpSelect %239, %251, %235
+  %259 = OpConstant.i32 29
+  %260 = OpShiftLeftLogical %258, %259
+  %261 = OpCompositeConstruct.v2i32 %260, %257
+  %262 = OpBitcast.v2i32.f64 %261
+  %263 = OpExtInst.GLSL.std.450.InverseSqrt.f64 %262
+  %264 = OpFMul.f64 %262, %263
+  %265 = OpFMul.f64 %264, %263
+  %266 = OpFMul.f64 %134, %265
+  %267 = OpFSub.f64 %135, %266
+  %268 = OpFMul.f64 %263, %267
+  %269 = OpFMul.f64 %262, %268
+  %270 = OpFMul.f64 %269, %268
+  %271 = OpFMul.f64 %134, %270
+  %272 = OpFSub.f64 %135, %271
+  %273 = OpFMul.f64 %268, %272
+  %274 = OpFMul.f64 %262, %273
+  %275 = OpBitcast.f64.i64 %274
+  %276 = OpBitwiseAnd.i64 %275, %149
+  %277 = OpBitcast.i64.f64 %276
+  %278 = OpBitwiseAnd.i64 %276, %152
+  %279 = OpBitcast.i64.f64 %278
+  %280 = OpFMul.f64 %279, %155
+  %281 = OpFMul.f64 %279, %156
+  %282 = OpFAdd.f64 %277, %280
+  %283 = OpFMul.f64 %282, %282
+  %284 = OpFAdd.f64 %277, %281
+  %285 = OpFOrdGreaterThanEqual.f64 %262, %283
+  %286 = OpSelect.f64 %285, %284, %277
+  %287 = OpBitcast.f64.i64 %262
+  %288 = OpIAdd.i64 %287, %166
+  %289 = OpBitcast.i64.u64 %288
+  %291 = OpULessThanEqual.u64 %289, %169
+  %292 = OpFOrdGreaterThanEqual.f64 %262, %171
+  %293 = OpSelect.f64 %292, %262, %172
+  %294 = OpSelect.f64 %291, %286, %293
+  %295 = OpBitcast.f64.i64 %294 : reg<spirv.id>
+  %297 = OpBitwiseAnd.i64 %295, %177 : reg<spirv.id>
+  %298 = OpConstant.i64 32 : reg<spirv.id>
+  %299 = OpShiftRightLogical.i64 %297, %298 : reg<spirv.id>
+  %301 = OpBitwiseAnd.i64 %295, %181 : reg<spirv.id>
+  %303 = OpBitwiseAnd.i64 %301, %183 : reg<spirv.id>
+  %305 = OpBitwiseOr.i64 %303, %185 : reg<spirv.id>
+  %307 = OpShiftRightLogical.i64 %301, %187 : reg<spirv.id>
+  %308 = OpConstant.i64 896 : reg<spirv.id>
+  %309 = OpSGreaterThan.i64 %307, %308 : reg<spirv.id>
+  %310 = OpSelect.i64 %309, %308, %307 : reg<spirv.id>
+  %311 = OpConstant.i64 926 : reg<spirv.id>
+  %312 = OpISub.i64 %311, %310 : reg<spirv.id>
+  %314 = OpSGreaterThan.i64 %312, %194 : reg<spirv.id>
+  %315 = OpSelect.i64 %314, %194, %312 : reg<spirv.id>
+  %316 = OpShiftRightLogical.i64 %305, %315 : reg<spirv.id>
+  %318 = OpISub.i64 %315, %198 : reg<spirv.id>
+  %319 = OpShiftLeftLogical.i64 %198, %318 : reg<spirv.id>
+  %320 = OpISub.i64 %319, %198 : reg<spirv.id>
+  %321 = OpBitwiseAnd.i64 %316, %198 : reg<spirv.id>
+  %322 = OpIAdd.i64 %305, %320 : reg<spirv.id>
+  %323 = OpIAdd.i64 %322, %321 : reg<spirv.id>
+  %324 = OpShiftRightLogical.i64 %323, %315 : reg<spirv.id>
+  %325 = OpConstant.i64 29 : reg<spirv.id>
+  %326 = OpShiftRightLogical.i64 %301, %325 : reg<spirv.id>
+  %328 = OpBitwiseAnd.i64 %326, %198 : reg<spirv.id>
+  %329 = OpConstant.i64 -4035225265855528961 : reg<spirv.id>
+  %330 = OpIAdd.i64 %301, %329 : reg<spirv.id>
+  %331 = OpIAdd.i64 %330, %328 : reg<spirv.id>
+  %332 = OpShiftRightLogical.i64 %331, %325 : reg<spirv.id>
+  %333 = OpConstant.i64 4039728865751334912 : reg<spirv.id>
+  %334 = OpSLessThan.i64 %301, %333 : reg<spirv.id>
+  %335 = OpSelect.i64 %334, %324, %332 : reg<spirv.id>
+  %336 = OpConstant.i64 2139095040 : reg<spirv.id>
+  %337 = OpSGreaterThanEqual.i64 %335, %336 : reg<spirv.id>
+  %338 = OpSelect.i64 %337, %336, %335 : reg<spirv.id>
+  %341 = OpShiftRightLogical.i64 %303, %325 : reg<spirv.id>
+  %342 = OpBitwiseOr.i64 %336, %341 : reg<spirv.id>
+  %343 = OpConstant.i64 4194304 : reg<spirv.id>
+  %344 = OpBitwiseOr.i64 %342, %343 : reg<spirv.id>
+  %346 = OpSGreaterThan.i64 %301, %226 : reg<spirv.id>
+  %347 = OpSelect.i64 %346, %344, %338 : reg<spirv.id>
+  %348 = OpBitwiseOr.i64 %299, %347 : reg<spirv.id>
+  %349 = OpBitcast.i64.v2f32 %348 : reg<spirv.id>
+  %350 = OpCompositeExtract.v2f32.f32 %349, 0
+  %single_rsqrt = OpFDiv.f32 %232, %350
+  return %half_root, %single_rsqrt
+}
+
+// ====
+// RUN: emit source-low target=spirv:vulkan1.3+bda+extended-types output=low
+
+func.def @exact_binary64_root(%input: f64) -> (f64) {
+  // ERROR@+1: LOWERING/036 {op_name="scalar.rsqrtf", phase_name="legalize-math", policy_name="spirv-math", math_op="rsqrtf", lane_domain="scalar", element_type="f64", constraint_key="math.root.afn"}
+  %result = scalar.rsqrtf %input : f64
+  func.return %result : f64
 }

@@ -428,4 +428,93 @@ TEST(MathPolicyTest, ExponentialFamily) {
   }
 }
 
+TEST(MathPolicyTest, RootFamily) {
+  loom_target_math_policy_registry_t registry = {};
+  loom_spirv_math_policy_registry_initialize(&registry);
+  const auto* policy = loom_target_math_policy_registry_lookup(
+      &registry, UINT64_C(0x5b86e123b2b92ba9));
+  ASSERT_NE(policy, nullptr);
+  const loom_target_config_t float64_config = {
+      .contract_feature_bits = LOOM_SPIRV_FEATURE_FLOAT64,
+  };
+  const loom_target_bundle_t float64_bundle = {.config = &float64_config};
+  const loom_target_config_t baseline_config = {};
+  const loom_target_bundle_t baseline_bundle = {.config = &baseline_config};
+  const loom_scalar_type_t elements[] = {
+      LOOM_SCALAR_TYPE_F16,
+      LOOM_SCALAR_TYPE_BF16,
+      LOOM_SCALAR_TYPE_F32,
+      LOOM_SCALAR_TYPE_F64,
+  };
+  for (auto operation :
+       {LOOM_TARGET_MATH_OP_SQRTF, LOOM_TARGET_MATH_OP_RSQRTF}) {
+    SCOPED_TRACE(operation);
+    for (auto element : elements) {
+      SCOPED_TRACE(element);
+      for (int lanes : {0, 1, 2, 4}) {
+        SCOPED_TRACE(lanes);
+        for (bool float64 : {false, true}) {
+          SCOPED_TRACE(float64);
+          for (bool approximate : {false, true}) {
+            SCOPED_TRACE(approximate);
+            const loom_target_math_query_t query = {
+                .target_bundle = float64 ? &float64_bundle : &baseline_bundle,
+                .math_op = operation,
+                .lane_domain = lanes ? LOOM_TARGET_MATH_LANE_DOMAIN_VECTOR
+                                     : LOOM_TARGET_MATH_LANE_DOMAIN_SCALAR,
+                .value_type =
+                    lanes ? loom_type_shaped_1d(LOOM_TYPE_VECTOR, element,
+                                                loom_dim_pack_static(lanes), 0)
+                          : loom_type_scalar(element),
+                .element_type = element,
+                .fastmath_flags =
+                    static_cast<loom_target_math_fastmath_flags_t>(
+                        approximate ? LOOM_TARGET_MATH_FASTMATH_FLAG_AFN
+                                    : LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+            };
+            loom_target_math_policy_decision_t decision = {};
+            loom_target_math_policy_query(policy, &query, &decision);
+            if (element == LOOM_SCALAR_TYPE_BF16) {
+              EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+              continue;
+            }
+            if (approximate) {
+              // GLSL.std.450 Sqrt/InverseSqrt serve only approximate sources.
+              EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+              continue;
+            }
+            if (element == LOOM_SCALAR_TYPE_F64 || !float64) {
+              // No wider lane can round a strict root once.
+              EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+              continue;
+            }
+            EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+            EXPECT_EQ(decision.native_required_fastmath_flags,
+                      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+            if (operation == LOOM_TARGET_MATH_OP_SQRTF) {
+              EXPECT_EQ(decision.recipe,
+                        LOOM_TARGET_MATH_RECIPE_SQRT_ROUNDED_F64);
+              EXPECT_EQ(decision.evaluation.kind,
+                        LOOM_TARGET_MATH_EVALUATION_WIDENED);
+              EXPECT_EQ(decision.evaluation.accumulator_element_type,
+                        LOOM_SCALAR_TYPE_F64);
+              // Only the reciprocal-root estimate may approximate.
+              EXPECT_EQ(decision.recipe_fastmath_flags,
+                        LOOM_TARGET_MATH_FASTMATH_FLAG_AFN |
+                            LOOM_TARGET_MATH_FASTMATH_FLAG_ARCP);
+            } else {
+              // The rewritten root and division keep strict semantics.
+              EXPECT_EQ(decision.recipe,
+                        LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV);
+              EXPECT_EQ(decision.evaluation.kind,
+                        LOOM_TARGET_MATH_EVALUATION_SOURCE);
+              EXPECT_EQ(decision.recipe_fastmath_flags, 0);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

@@ -1,0 +1,121 @@
+// RUN: pass target=spirv:vulkan1.3+bda+extended-types legalize-math
+
+// The binary64 estimate is truncated to the binary32 grid and rounded up
+// exactly when the operand reaches the square of the next midpoint. Zeros,
+// +inf, negatives, and NaNs bypass the grid step. A reciprocal root divides
+// by that once-rounded root.
+func.def @strict_roots(%single: f32, %half: vector<2xf16>) -> (f32, vector<2xf16>) {
+  %root = scalar.sqrtf %single : f32
+  %reciprocal = vector.rsqrtf %half : vector<2xf16>
+  func.return %root, %reciprocal : f32, vector<2xf16>
+}
+
+// ----
+func.def @strict_roots(%single: f32, %half: vector<2xf16>) -> (f32, vector<2xf16>) {
+  %52 = scalar.extf %single : f32 to f64
+  %53 = scalar.constant 0.5 : f64
+  %54 = scalar.constant 1.5 : f64
+  %55 = scalar.rsqrtf<arcp|afn> %52 : f64
+  %56 = scalar.mulf %52, %55 : f64
+  %57 = scalar.mulf %56, %55 : f64
+  %58 = scalar.mulf %53, %57 : f64
+  %59 = scalar.subf %54, %58 : f64
+  %60 = scalar.mulf %55, %59 : f64
+  %61 = scalar.mulf %52, %60 : f64
+  %62 = scalar.mulf %61, %60 : f64
+  %63 = scalar.mulf %53, %62 : f64
+  %64 = scalar.subf %54, %63 : f64
+  %65 = scalar.mulf %60, %64 : f64
+  %66 = scalar.mulf %52, %65 : f64
+  %67 = scalar.bitcast %66 : f64 to i64
+  %68 = scalar.constant -536870912 : i64
+  %69 = scalar.andi %67, %68 : i64
+  %70 = scalar.bitcast %69 : i64 to f64
+  %71 = scalar.bitcast %70 : f64 to i64
+  %72 = scalar.constant 9218868437227405312 : i64
+  %73 = scalar.andi %71, %72 : i64
+  %74 = scalar.bitcast %73 : i64 to f64
+  %75 = scalar.constant 5.9604644775390625e-08 : f64
+  %76 = scalar.constant 1.1920928955078125e-07 : f64
+  %77 = scalar.mulf %74, %75 : f64
+  %78 = scalar.mulf %74, %76 : f64
+  %79 = scalar.addf %70, %77 : f64
+  %80 = scalar.mulf %79, %79 : f64
+  %81 = scalar.addf %70, %78 : f64
+  %82 = scalar.cmpf oge, %52, %80 : f64
+  %83 = scf.select %82, %81, %70 : f64
+  %84 = scalar.constant 4503599627370496 : i64
+  %85 = scalar.constant 9214364837600034815 : i64
+  %86 = scalar.bitcast %52 : f64 to i64
+  %87 = scalar.subi %86, %84 : i64
+  %88 = scalar.cmpi ule, %87, %85 : i64
+  %89 = scalar.constant 0.0 : f64
+  %90 = scalar.constant nan : f64
+  %91 = scalar.cmpf oge, %52, %89 : f64
+  %92 = scf.select %91, %52, %90 : f64
+  %93 = scf.select %88, %83, %92 : f64
+  %root = scalar.fptrunc %93 : f64 to f32
+  %6 = vector.splatf 1.0 : vector<2xf16>
+  %9 = vector.extf %half : vector<2xf16> to vector<2xf64>
+  %10 = vector.splatf 0.5 : vector<2xf64>
+  %11 = vector.splatf 1.5 : vector<2xf64>
+  %12 = vector.rsqrtf<arcp|afn> %9 : vector<2xf64>
+  %13 = vector.mulf %9, %12 : vector<2xf64>
+  %14 = vector.mulf %13, %12 : vector<2xf64>
+  %15 = vector.mulf %10, %14 : vector<2xf64>
+  %16 = vector.subf %11, %15 : vector<2xf64>
+  %17 = vector.mulf %12, %16 : vector<2xf64>
+  %18 = vector.mulf %9, %17 : vector<2xf64>
+  %19 = vector.mulf %18, %17 : vector<2xf64>
+  %20 = vector.mulf %10, %19 : vector<2xf64>
+  %21 = vector.subf %11, %20 : vector<2xf64>
+  %22 = vector.mulf %17, %21 : vector<2xf64>
+  %23 = vector.mulf %9, %22 : vector<2xf64>
+  %24 = vector.bitcast %23 : vector<2xf64> to vector<2xi64>
+  %25 = vector.splati -536870912 : vector<2xi64>
+  %26 = vector.andi %24, %25 : vector<2xi64>
+  %27 = vector.bitcast %26 : vector<2xi64> to vector<2xf64>
+  %28 = vector.bitcast %27 : vector<2xf64> to vector<2xi64>
+  %29 = vector.splati 9218868437227405312 : vector<2xi64>
+  %30 = vector.andi %28, %29 : vector<2xi64>
+  %31 = vector.bitcast %30 : vector<2xi64> to vector<2xf64>
+  %32 = vector.splatf 5.9604644775390625e-08 : vector<2xf64>
+  %33 = vector.splatf 1.1920928955078125e-07 : vector<2xf64>
+  %34 = vector.mulf %31, %32 : vector<2xf64>
+  %35 = vector.mulf %31, %33 : vector<2xf64>
+  %36 = vector.addf %27, %34 : vector<2xf64>
+  %37 = vector.mulf %36, %36 : vector<2xf64>
+  %38 = vector.addf %27, %35 : vector<2xf64>
+  %39 = vector.cmpf oge, %9, %37 : vector<2xf64> -> vector<2xi1>
+  %40 = vector.select %39, %38, %27 : vector<2xf64>
+  %41 = vector.splati 4503599627370496 : vector<2xi64>
+  %42 = vector.splati 9214364837600034815 : vector<2xi64>
+  %43 = vector.bitcast %9 : vector<2xf64> to vector<2xi64>
+  %44 = vector.subi %43, %41 : vector<2xi64>
+  %45 = vector.cmpi ule, %44, %42 : vector<2xi64> -> vector<2xi1>
+  %46 = vector.splatf 0.0 : vector<2xf64>
+  %47 = vector.splatf nan : vector<2xf64>
+  %48 = vector.cmpf oge, %9, %46 : vector<2xf64> -> vector<2xi1>
+  %49 = vector.select %48, %9, %47 : vector<2xf64>
+  %50 = vector.select %45, %40, %49 : vector<2xf64>
+  %51 = vector.fptrunc %50 : vector<2xf64> to vector<2xf16>
+  %reciprocal = vector.divf %6, %51 : vector<2xf16>
+  func.return %root, %reciprocal : f32, vector<2xf16>
+}
+
+// ====
+// RUN: pass target=spirv:vulkan1.3+bda+extended-types legalize-math
+
+// Approximation permission keeps the native GLSL.std.450 roots.
+func.def @approximate_roots(%single: f32, %half: vector<2xf16>) -> (f32, vector<2xf16>) {
+  %root = scalar.sqrtf<afn> %single : f32
+  %reciprocal = vector.rsqrtf<afn> %half : vector<2xf16>
+  func.return %root, %reciprocal : f32, vector<2xf16>
+}
+
+// ----
+func.def @approximate_roots(%single: f32, %half: vector<2xf16>) -> (f32, vector<2xf16>) {
+  %root = scalar.sqrtf<afn> %single : f32
+  %reciprocal = vector.rsqrtf<afn> %half : vector<2xf16>
+  func.return %root, %reciprocal : f32, vector<2xf16>
+}
