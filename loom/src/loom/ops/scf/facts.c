@@ -12,6 +12,7 @@
 #include "loom/ir/attribute.h"
 #include "loom/ir/module.h"
 #include "loom/ir/types.h"
+#include "loom/ops/index/ops.h"
 #include "loom/ops/scf/canonicalize.h"
 #include "loom/ops/scf/ops.h"
 #include "loom/util/fact_table.h"
@@ -120,6 +121,102 @@ static iree_status_t loom_scf_lookup_meet_row_facts(
   return iree_ok_status();
 }
 
+// Refines an arm that is the index difference of the comparison operands, as
+// in `select(a uge b, a - b, 0)`. The selected edge orders the operands, so
+// the difference has a known sign on that arm. The relation must already be
+// equivalent in mathematical order under the ambient operand facts, and each
+// refined endpoint must be computable without leaving the signed fact
+// lattice, mirroring the ordered-operand rule of index.sub itself.
+static void loom_scf_select_refine_difference_arm_facts(
+    loom_fact_context_t* context, const loom_module_t* module,
+    const loom_condition_integer_comparison_t* comparison,
+    loom_value_id_t lhs_identity, loom_value_id_t rhs_identity,
+    loom_value_id_t arm, bool assumed_truth, loom_value_facts_t* arm_facts) {
+  const loom_value_t* arm_value = loom_module_value(module, arm);
+  if (loom_value_is_block_arg(arm_value)) {
+    return;
+  }
+  const loom_op_t* sub = loom_value_def_op(arm_value);
+  if (!loom_index_sub_isa(sub)) {
+    return;
+  }
+  const loom_value_id_t minuend = loom_index_sub_lhs(sub);
+  const loom_value_id_t subtrahend = loom_index_sub_rhs(sub);
+  const loom_value_id_t minuend_identity =
+      loom_value_fact_table_query_identity(context->table, minuend);
+  const loom_value_id_t subtrahend_identity =
+      loom_value_fact_table_query_identity(context->table, subtrahend);
+  const bool swapped =
+      minuend_identity == rhs_identity && subtrahend_identity == lhs_identity;
+  if (!swapped && (minuend_identity != lhs_identity ||
+                   subtrahend_identity != rhs_identity)) {
+    return;
+  }
+  const loom_value_facts_t lhs_facts =
+      loom_value_fact_table_lookup(context->table, comparison->lhs);
+  const loom_value_facts_t rhs_facts =
+      loom_value_fact_table_lookup(context->table, comparison->rhs);
+  loom_symbolic_integer_relation_t relation;
+  if (!loom_condition_integer_comparison_equivalent_relation(
+          comparison, module, context, assumed_truth, &lhs_facts, &rhs_facts,
+          &relation)) {
+    return;
+  }
+  // Orient the relation as `minuend <relation> subtrahend`.
+  if (swapped) {
+    relation = loom_symbolic_integer_relation_swap(relation);
+  }
+  const loom_value_facts_t minuend_facts =
+      loom_value_fact_table_lookup(context->table, minuend);
+  const loom_value_facts_t subtrahend_facts =
+      loom_value_fact_table_lookup(context->table, subtrahend);
+  int64_t lower = arm_facts->range_lo;
+  int64_t upper = arm_facts->range_hi;
+  int64_t endpoint = 0;
+  const bool lower_fits = iree_checked_sub_i64(
+      minuend_facts.range_hi, subtrahend_facts.range_lo, &endpoint);
+  const bool upper_fits = iree_checked_sub_i64(
+      minuend_facts.range_lo, subtrahend_facts.range_hi, &endpoint);
+  switch (relation) {
+    case LOOM_SYMBOLIC_INTEGER_RELATION_GT:
+      if (lower_fits) {
+        lower = iree_max(lower, INT64_C(1));
+      }
+      break;
+    case LOOM_SYMBOLIC_INTEGER_RELATION_GE:
+      if (lower_fits) {
+        lower = iree_max(lower, INT64_C(0));
+      }
+      break;
+    case LOOM_SYMBOLIC_INTEGER_RELATION_LT:
+      if (upper_fits) {
+        upper = iree_min(upper, INT64_C(-1));
+      }
+      break;
+    case LOOM_SYMBOLIC_INTEGER_RELATION_LE:
+      if (upper_fits) {
+        upper = iree_min(upper, INT64_C(0));
+      }
+      break;
+    case LOOM_SYMBOLIC_INTEGER_RELATION_EQ:
+      if (lower_fits && upper_fits) {
+        lower = iree_max(lower, INT64_C(0));
+        upper = iree_min(upper, INT64_C(0));
+      }
+      break;
+    default:
+      return;
+  }
+  // An empty interval means this arm is never selected; keep the ambient facts
+  // rather than publishing a contradiction.
+  if (lower > upper) {
+    return;
+  }
+  arm_facts->range_lo = lower;
+  arm_facts->range_hi = upper;
+  loom_value_facts_recompute_flags(arm_facts);
+}
+
 static void loom_scf_select_refine_arm_facts(loom_fact_context_t* context,
                                              const loom_module_t* module,
                                              const loom_op_t* op,
@@ -153,6 +250,11 @@ static void loom_scf_select_refine_arm_facts(loom_fact_context_t* context,
     const loom_value_id_t arm_identity =
         loom_value_fact_table_query_identity(context->table, operands[i + 1]);
     if (arm_identity != lhs_identity && arm_identity != rhs_identity) {
+      if (scalar_type == LOOM_SCALAR_TYPE_INDEX) {
+        loom_scf_select_refine_difference_arm_facts(
+            context, module, &comparison, lhs_identity, rhs_identity,
+            operands[i + 1], i == 0, &arm_facts[i]);
+      }
       continue;
     }
     loom_value_facts_t lhs =
