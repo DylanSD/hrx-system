@@ -268,3 +268,127 @@ func.def @selection_during_exact_replay(%increment: i1) -> (i64, i64) {
   %maximum = scalar.constant 3 : i64
   func.return %minimum, %maximum : i64, i64
 }
+
+// ====
+// RUN: pass canonicalize,dce
+
+// A guarded difference of the compared operands is nonnegative on its edge:
+// the clamped distance past a threshold divides as a nonnegative index.
+func.def @guarded_difference(%input: index) -> (i64, i64) {
+  %position = index.assume %input [range(%input, 0, 1048575)] : index
+  %threshold = index.constant 2048 : index
+  %zero = index.constant 0 : index
+  %far = index.cmp uge, %position, %threshold : index
+  %distance = index.sub %position, %threshold : index
+  %clamped = scf.select %far, %distance, %zero : index
+  %minimum = test.fact_range_lo %clamped : index -> i64
+  %maximum = test.fact_range_hi %clamped : index -> i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ----
+func.def @guarded_difference(%input: index) -> (i64, i64) {
+  %minimum = scalar.constant 0 : i64
+  %maximum = scalar.constant 1046527 : i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ====
+// RUN: pass canonicalize,dce
+
+// A false edge orders the operands in reverse; a strict relation excludes zero.
+func.def @guarded_difference_false_strict(%input: index, %bound_input: index) -> (i64, i64) {
+  %position = index.assume %input [range(%input, 0, 4095)] : index
+  %bound = index.assume %bound_input [range(%bound_input, 16, 64)] : index
+  %fallback = index.constant 7 : index
+  %inside = index.cmp sle, %position, %bound : index
+  %excess = index.sub %position, %bound : index
+  %selected = scf.select %inside, %fallback, %excess : index
+  %minimum = test.fact_range_lo %selected : index -> i64
+  %maximum = test.fact_range_hi %selected : index -> i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ----
+func.def @guarded_difference_false_strict(%input: index, %bound_input: index) -> (i64, i64) {
+  %minimum = scalar.constant 1 : i64
+  %maximum = scalar.constant 4079 : i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ====
+// RUN: pass canonicalize,dce
+
+// The subtrahend may be the comparison's left operand: `limit <= p` orders
+// `p - limit` as nonnegative, and `limit > p` makes it negative.
+func.def @guarded_difference_swapped(%input: index) -> (i64, i64, i64, i64) {
+  %position = index.assume %input [range(%input, 0, 100)] : index
+  %limit = index.constant 40 : index
+  %zero = index.constant 0 : index
+  %reached = index.cmp ule, %limit, %position : index
+  %distance = index.sub %position, %limit : index
+  %past = scf.select %reached, %distance, %zero : index
+  %short = scf.select %reached, %zero, %distance : index
+  %past_minimum = test.fact_range_lo %past : index -> i64
+  %past_maximum = test.fact_range_hi %past : index -> i64
+  %short_minimum = test.fact_range_lo %short : index -> i64
+  %short_maximum = test.fact_range_hi %short : index -> i64
+  func.return %past_minimum, %past_maximum, %short_minimum, %short_maximum : i64, i64, i64, i64
+}
+
+// ----
+func.def @guarded_difference_swapped(%input: index) -> (i64, i64, i64, i64) {
+  %past_minimum = scalar.constant 0 : i64
+  %past_maximum = scalar.constant 60 : i64
+  %short_minimum = scalar.constant -40 : i64
+  %short_maximum = scalar.constant 0 : i64
+  func.return %past_minimum, %past_maximum, %short_minimum, %short_maximum : i64, i64, i64, i64
+}
+
+// ====
+// RUN: pass canonicalize,dce
+
+// Unsigned order does not imply mathematical order for a possibly negative
+// operand: -8 uge 8 holds, so the selected difference can still be -16.
+func.def @guarded_difference_unsigned_mixed_sign(%input: index) -> (i64, i64) {
+  %source = index.assume %input [range(%input, -8, 31)] : index
+  %threshold = index.constant 8 : index
+  %zero = index.constant 0 : index
+  %far = index.cmp uge, %source, %threshold : index
+  %distance = index.sub %source, %threshold : index
+  %clamped = scf.select %far, %distance, %zero : index
+  %minimum = test.fact_range_lo %clamped : index -> i64
+  %maximum = test.fact_range_hi %clamped : index -> i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ----
+func.def @guarded_difference_unsigned_mixed_sign(%input: index) -> (i64, i64) {
+  %minimum = scalar.constant -16 : i64
+  %maximum = scalar.constant 23 : i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ====
+// RUN: pass canonicalize,dce
+
+// A difference of values unrelated to the comparison keeps its ambient range.
+func.def @unrelated_difference(%input: index, %other_input: index) -> (i64, i64) {
+  %position = index.assume %input [range(%input, 0, 100)] : index
+  %other = index.assume %other_input [range(%other_input, 0, 100)] : index
+  %threshold = index.constant 40 : index
+  %zero = index.constant 0 : index
+  %far = index.cmp uge, %position, %threshold : index
+  %distance = index.sub %other, %threshold : index
+  %clamped = scf.select %far, %distance, %zero : index
+  %minimum = test.fact_range_lo %clamped : index -> i64
+  %maximum = test.fact_range_hi %clamped : index -> i64
+  func.return %minimum, %maximum : i64, i64
+}
+
+// ----
+func.def @unrelated_difference(%input: index, %other_input: index) -> (i64, i64) {
+  %minimum = scalar.constant -40 : i64
+  %maximum = scalar.constant 60 : i64
+  func.return %minimum, %maximum : i64, i64
+}

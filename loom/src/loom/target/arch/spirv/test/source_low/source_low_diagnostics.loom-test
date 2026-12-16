@@ -367,6 +367,60 @@ func.def target(@target) @index_div_requires_unsigned_dividend(%lhs0: index, %rh
 
 spirv.target<vulkan1_3> @target
 
+// A select-clamped distance past a threshold, `p uge e ? p - e : 0`, is a
+// nonnegative dividend when both compared operands are nonnegative.
+func.def target(@target) @index_div_guarded_difference_dividend(%input: index) -> (index) {
+  %position = index.assume %input [range(%input, 0, 1048575)] : index
+  %extent = index.constant 2048 : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %page = index.constant 16 : index
+  %far = index.cmp uge, %position, %extent : index
+  %distance = index.sub %position, %extent : index
+  %clamped = scf.select %far, %distance, %zero : index
+  %end = index.add %clamped, %one : index
+  %result = index.div %end, %page : index
+  func.return %result : index
+}
+
+// ----
+low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @index_div_guarded_difference_dividend(%position: reg<spirv.id : index>) -> (reg<spirv.id : index>) asm {
+  %extent = OpConstant.i32 2048 : reg<spirv.id : index>
+  %zero = OpConstant.i32 0 : reg<spirv.id : index>
+  %one = OpConstant.i32 1 : reg<spirv.id : index>
+  %19 = OpBitcast.i32.u32 %position
+  %20 = OpBitcast.i32.u32 %extent
+  %far = OpUGreaterThanEqual.u32 %19, %20
+  %distance = OpISub %position, %extent : reg<spirv.id : index>
+  %clamped = OpSelect %far, %distance, %zero : reg<spirv.id : index>
+  %end = OpIAdd %clamped, %one : reg<spirv.id : index>
+  %25 = OpConstant.i32 4 : reg<spirv.id : index>
+  %result = OpShiftRightLogical %end, %25 : reg<spirv.id : index>
+  return %result
+}
+
+// ====
+
+spirv.target<vulkan1_3> @target
+
+// Unsigned order proves nothing for a possibly negative operand: -8 uge 8.
+func.def target(@target) @index_div_guarded_difference_mixed_sign(%input: index) -> (index) {
+  %source = index.assume %input [range(%input, -8, 31)] : index
+  %extent = index.constant 8 : index
+  %zero = index.constant 0 : index
+  %page = index.constant 4 : index
+  %far = index.cmp uge, %source, %extent : index
+  %distance = index.sub %source, %extent : index
+  %clamped = scf.select %far, %distance, %zero : index
+  // ERROR@+1: SPIRV/027 {field_name="lhs", value_type="index", required_range_lo="0", required_range_hi="4294967295", constraint_key="spirv.index.dividend.u32"}
+  %result = index.div %clamped, %page : index
+  func.return %result : index
+}
+
+// ====
+
+spirv.target<vulkan1_3> @target
+
 func.def target(@target) @index_rem_requires_positive_divisor(%lhs0: index, %rhs0: index) -> (index) {
   %lhs, %rhs = index.assume %lhs0, %rhs0 [range(%lhs0, 0, 8), range(%rhs0, -1, 0)] : index, index
   // ERROR@+1: SPIRV/027 {field_name="rhs", value_type="index", required_range_lo="1", required_range_hi="4294967295", constraint_key="spirv.index.divisor.positive_u32"}
