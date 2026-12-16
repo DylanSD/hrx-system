@@ -50,22 +50,38 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @finite_preserve
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda features=FMA_FLOAT32,FLOAT32_ROUNDING_RTE,FLOAT_CONTROLS2,FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE
 
-// A native fused instruction alone cannot preserve subnormal results.
+// A native fused instruction alone cannot preserve subnormal results: GLSL Fma.
 func.def @missing_denorms(%a: f32, %b: f32, %c: f32) -> (f32) {
-  // ERROR@+1: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.f32", constraint_key="descriptor_available"}
   %result = scalar.fmaf %a, %b, %c : f32
   func.return %result : f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @missing_denorms(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
+  %9 = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c : reg<spirv.id>
+  %10 = OpFUnordNotEqual.f32 %9, %9 : reg<spirv.id>
+  %11 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %result = OpSelect.f32 %10, %11, %9
+  return %result
 }
 
 // ====
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda features=FMA_FLOAT32,FLOAT32_ROUNDING_RTE,FLOAT32_DENORM_PRESERVE,FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE
 
-// Legacy SignedZeroInfNanPreserve does not apply to OpFmaKHR.
+// Legacy SignedZeroInfNanPreserve does not apply to OpFmaKHR: GLSL Fma.
 func.def @missing_instruction_controls(%a: f32, %b: f32, %c: f32) -> (f32) {
-  // ERROR@+1: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.f32", constraint_key="descriptor_available"}
   %result = scalar.fmaf %a, %b, %c : f32
   func.return %result : f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @missing_instruction_controls(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
+  %9 = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c : reg<spirv.id>
+  %10 = OpFUnordNotEqual.f32 %9, %9 : reg<spirv.id>
+  %11 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %result = OpSelect.f32 %10, %11, %9
+  return %result
 }
 
 // ====
@@ -73,9 +89,14 @@ func.def @missing_instruction_controls(%a: f32, %b: f32, %c: f32) -> (f32) {
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda features=FMA_FLOAT32
 
 func.def @missing_rounding(%a: f32, %b: f32, %c: f32) -> (f32) {
-  // ERROR@+1: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.finite_afn.f32", constraint_key="descriptor_available"}
   %result = scalar.fmaf<nnan|ninf|nsz|afn> %a, %b, %c : f32
   func.return %result : f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @missing_rounding(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
+  %result = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c
+  return %result
 }
 
 // ====
@@ -83,9 +104,14 @@ func.def @missing_rounding(%a: f32, %b: f32, %c: f32) -> (f32) {
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda features=FLOAT64,FMA_FLOAT64,FLOAT32_ROUNDING_RTE
 
 func.def @missing_width(%a: f32, %b: f32, %c: f32) -> (f32) {
-  // ERROR@+1: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.finite_afn.f32", constraint_key="descriptor_available"}
   %result = scalar.fmaf<nnan|ninf|nsz|afn> %a, %b, %c : f32
   func.return %result : f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @missing_width(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
+  %result = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c
+  return %result
 }
 
 // ====
@@ -113,8 +139,8 @@ func.def @float8(%a: f8E5M2, %b: f8E5M2, %c: f8E5M2) -> (f8E5M2) {
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda
 
-// CONTRACT makes fusion optional: without a native single-rounding row the
-// source lowers to separately rounded multiply and add, still contractable.
+// Without a native single-rounding row, fmaf lowers to GLSL.std.450 Fma
+// (NaN results quieted, as on the native rows).
 func.def @contract_without_fma(%a: f32, %b: f32, %c: f32) -> (f32) {
   %result = scalar.fmaf<contract> %a, %b, %c : f32
   func.return %result : f32
@@ -122,8 +148,10 @@ func.def @contract_without_fma(%a: f32, %b: f32, %c: f32) -> (f32) {
 
 // ----
 low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_without_fma(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
-  %9 = OpFMul.f32 %a, %b {fastmath = 32} : reg<spirv.id>
-  %result = OpFAdd.f32 %9, %c {fastmath = 32}
+  %9 = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c : reg<spirv.id>
+  %10 = OpFUnordNotEqual.f32 %9, %9 : reg<spirv.id>
+  %11 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %result = OpSelect.f32 %10, %11, %9
   return %result
 }
 
@@ -131,7 +159,7 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_withou
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda features=FMA_FLOAT32,FLOAT32_ROUNDING_RTE,FLOAT_CONTROLS2,FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE
 
-// The fallback also covers profiles whose FMA lacks a required float control.
+// GLSL Fma also covers profiles whose FMA lacks a required float control.
 func.def @contract_missing_denorms(%a: f32, %b: f32, %c: f32) -> (f32) {
   %result = scalar.fmaf<contract> %a, %b, %c : f32
   func.return %result : f32
@@ -139,8 +167,10 @@ func.def @contract_missing_denorms(%a: f32, %b: f32, %c: f32) -> (f32) {
 
 // ----
 low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_missing_denorms(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
-  %9 = OpFMul.f32 %a, %b {fastmath = 32} : reg<spirv.id>
-  %result = OpFAdd.f32 %9, %c {fastmath = 32}
+  %9 = OpExtInst.GLSL.std.450.Fma.f32 %a, %b, %c : reg<spirv.id>
+  %10 = OpFUnordNotEqual.f32 %9, %9 : reg<spirv.id>
+  %11 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %result = OpSelect.f32 %10, %11, %9
   return %result
 }
 
@@ -164,7 +194,7 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_with_f
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda
 
-// Dot products accumulate through the same contracted rows.
+// Dot products accumulate through the same rows.
 func.def @contract_dot_without_fma(%a: f32, %b: f32, %c: f32) -> (f32) {
   %lhs = vector.from_elements %a, %b : vector<2xf32>
   %rhs = vector.from_elements %c, %a : vector<2xf32>
@@ -174,10 +204,13 @@ func.def @contract_dot_without_fma(%a: f32, %b: f32, %c: f32) -> (f32) {
 
 // ----
 low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_dot_without_fma(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
-  %13 = OpFMul.f32 %a, %c {fastmath = 32} : reg<spirv.id>
-  %14 = OpFAdd.f32 %13, %c {fastmath = 32}
-  %15 = OpFMul.f32 %b, %a {fastmath = 32} : reg<spirv.id>
-  %result = OpFAdd.f32 %15, %14 {fastmath = 32}
+  %13 = OpExtInst.GLSL.std.450.Fma.f32 %a, %c, %c : reg<spirv.id>
+  %14 = OpFUnordNotEqual.f32 %13, %13 : reg<spirv.id>
+  %15 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %16 = OpSelect.f32 %14, %15, %13
+  %17 = OpExtInst.GLSL.std.450.Fma.f32 %b, %a, %16 : reg<spirv.id>
+  %18 = OpFUnordNotEqual.f32 %17, %17 : reg<spirv.id>
+  %result = OpSelect.f32 %18, %15, %17
   return %result
 }
 
@@ -185,13 +218,22 @@ low.func.def target<spirv.logical.core> abi(shader_entry_point) @contract_dot_wi
 
 // RUN: emit spirv-low target=spirv:vulkan1.3+bda
 
-// Without CONTRACT, dot products keep their single-rounding contract.
+// Without CONTRACT and without native FMA, dot products accumulate through GLSL Fma.
 func.def @strict_dot_without_fma(%a: f32, %b: f32, %c: f32) -> (f32) {
   %lhs = vector.from_elements %a, %b : vector<2xf32>
   %rhs = vector.from_elements %c, %a : vector<2xf32>
-  // Each of the two lanes reports its fused accumulation step.
-  // ERROR@+2: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.f32", constraint_key="descriptor_available"}
-  // ERROR@+1: TARGET/003 {subject_role="descriptor", subject_name="spirv.op_fma.f32", constraint_key="descriptor_available"}
-  %result = vector.dotf<reassoc> %lhs, %rhs, %c : vector<2xf32>, vector<2xf32>, f32
+    %result = vector.dotf<reassoc> %lhs, %rhs, %c : vector<2xf32>, vector<2xf32>, f32
   func.return %result : f32
+}
+
+// ----
+low.func.def target<spirv.logical.core> abi(shader_entry_point) @strict_dot_without_fma(%a: reg<spirv.id : f32>, %b: reg<spirv.id : f32>, %c: reg<spirv.id : f32>) -> (reg<spirv.id : f32>) asm {
+  %13 = OpExtInst.GLSL.std.450.Fma.f32 %a, %c, %c : reg<spirv.id>
+  %14 = OpFUnordNotEqual.f32 %13, %13 : reg<spirv.id>
+  %15 = OpConstant.f32 2143289344 : reg<spirv.id>
+  %16 = OpSelect.f32 %14, %15, %13
+  %17 = OpExtInst.GLSL.std.450.Fma.f32 %b, %a, %16 : reg<spirv.id>
+  %18 = OpFUnordNotEqual.f32 %17, %17 : reg<spirv.id>
+  %result = OpSelect.f32 %18, %15, %17
+  return %result
 }
