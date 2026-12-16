@@ -102,3 +102,39 @@ def test_extended_math_contract_is_bound_into_the_shipping_fragment() -> None:
         id(contract_case) in fragment_case_ids
         for contract_case in SPIRV_EXTENDED_MATH_CONTRACT_CASES
     )
+
+
+def test_strict_roots_have_no_native_row() -> None:
+    # GLSL.std.450 Sqrt and InverseSqrt are not correctly rounded on Vulkan, so
+    # only `afn` sources may select them. Strict roots reach SPIR-V through the
+    # spirv-math policy's sqrt-rounded-f64 recipe, whose estimate is the
+    # binary64 InverseSqrt row.
+    root_ops = {
+        f"{domain}.{key}"
+        for domain in ("scalar", "vector")
+        for key in ("sqrtf", "rsqrtf")
+    }
+    binary64_estimates = set()
+    for rule in SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT.cases:
+        if rule.source_op.name not in root_ops:
+            continue
+        permissions = {
+            guard.enum_keyword
+            for guard in rule.guards
+            if guard.kind == GuardKind.INSTANCE_FLAGS_HAS_ALL
+        }
+        assert "afn" in permissions, rule.descriptor.key
+        result = next(
+            guard.type_pattern
+            for guard in rule.guards
+            if guard.kind == GuardKind.VALUE_TYPE and guard.field == "result"
+        )
+        if rule.source_op.name.endswith("rsqrtf") and result.elements == ("f64",):
+            binary64_estimates.add(rule.descriptor.key)
+    assert binary64_estimates == {
+        "spirv.op_ext_inst.glsl_std_450.rsqrtf.f64",
+        *(
+            f"spirv.op_ext_inst.glsl_std_450.rsqrtf.v{lanes}f64"
+            for lanes in (2, 3, 4)
+        ),
+    }

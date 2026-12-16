@@ -415,6 +415,7 @@ bool loom_target_math_policy_prefers_fma(
   _(SILU_LOGISTIC_F32, recipe_silu_logistic_f32, "silu-logistic-f32")          \
   _(SOFTPLUS_EXP2_F32, recipe_softplus_exp2_f32, "softplus-exp2-f32")          \
   _(FIXED_POWER, recipe_fixed_power, "fixed-power")                            \
+  _(SQRT_ROUNDED_F64, recipe_sqrt_rounded_f64, "sqrt-rounded-f64")             \
   _(GRADUAL_EXP2_F32, recipe_gradual_exp2_f32, "gradual-exp2-f32")             \
   _(EXP_EXP2_F32, recipe_exp_exp2_f32, "exp-exp2-f32")                         \
   _(GELU_TANH_F32, recipe_gelu_tanh_f32, "gelu-tanh-f32")                      \

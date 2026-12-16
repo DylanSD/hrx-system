@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <math.h>
 #include <string.h>
 
 #include "loom/ir/float_facts.h"
@@ -152,6 +153,119 @@ static iree_status_t loom_math_legalize_build_rsqrt_newton(
           source, &source->input, &condition));
   return loom_math_evaluation_build_select(source, condition, &refined,
                                            &estimate, out_value);
+}
+
+// Evaluates a once-rounded square root of a binary16 or binary32 operand in
+// binary64 lanes. The binary64 estimate only has to land within half a binary32
+// unit of the root: truncating it to 24 significant bits then names the lower
+// candidate |t| up to one unit, and the root rounds above |t| exactly when the
+// operand is at least the square of the midpoint above |t|. That midpoint has
+// 25 significant bits, so its square and the comparison are exact in binary64
+// and the decision needs no particular native root precision, rounding mode,
+// or fused instruction. Export rounds the binary32-grid result into binary16
+// with an innocuous second rounding (24 >= 2 * 11 + 2).
+static iree_status_t loom_math_legalize_build_sqrt_rounded_f64(
+    loom_math_legalize_source_t* source,
+    loom_math_legalize_value_t* out_value) {
+  // Only the reciprocal-root estimate may use the target's native
+  // approximation; every refinement and grid step is ordinary arithmetic.
+  loom_math_evaluation_t arithmetic = *source;
+  arithmetic.fastmath_flags = LOOM_TARGET_MATH_FASTMATH_FLAG_NONE;
+  loom_math_evaluation_t* evaluation = &arithmetic;
+  loom_math_legalize_value_t* input = &evaluation->input;
+
+  loom_math_legalize_value_t half, three_halves, reciprocal;
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, 0.5, &half));
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, 1.5, &three_halves));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_unary(
+      evaluation, LOOM_MATH_EVALUATION_UNARY_RSQRTF, input, &reciprocal));
+  // Two Newton steps take even a 2^-10 relative estimate below 2^-38.
+  for (int step = 0; step < 2; ++step) {
+    loom_math_legalize_value_t scaled, square, half_square, correction;
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, input, &reciprocal,
+        &scaled));
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &scaled, &reciprocal,
+        &square));
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &half, &square,
+        &half_square));
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        evaluation, LOOM_MATH_EVALUATION_BINARY_SUBF, &three_halves,
+        &half_square, &correction));
+    IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+        evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &reciprocal, &correction,
+        &reciprocal));
+  }
+  loom_math_legalize_value_t estimate;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, input, &reciprocal,
+      &estimate));
+
+  // Clearing the low 29 of 52 binary64 fraction bits truncates onto the
+  // binary32 grid; every root of a positive binary32 operand is binary32
+  // normal. Masking the fraction away leaves the candidate's binade 2^e.
+  loom_math_legalize_value_t lower, binade;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_masked_encoding(
+      evaluation, &estimate, -(INT64_C(1) << 29), &lower));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_masked_encoding(
+      evaluation, &lower, INT64_C(0x7FF0000000000000), &binade));
+  loom_math_legalize_value_t half_unit_scale, unit_scale, half_unit, unit;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_constant(evaluation, 0x1p-24,
+                                                           &half_unit_scale));
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, 0x1p-23, &unit_scale));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &binade, &half_unit_scale,
+      &half_unit));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &binade, &unit_scale,
+      &unit));
+  loom_math_legalize_value_t midpoint, midpoint_square, upper;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_ADDF, &lower, &half_unit,
+      &midpoint));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_MULF, &midpoint, &midpoint,
+      &midpoint_square));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_binary(
+      evaluation, LOOM_MATH_EVALUATION_BINARY_ADDF, &lower, &unit, &upper));
+  // A binary32 operand never equals the 50-bit square of a midpoint, so the
+  // comparison has no tie to break.
+  loom_value_id_t rounds_up = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_ordered_greater_equal(
+      evaluation, input, &midpoint_square, &rounds_up));
+  loom_math_legalize_value_t rounded;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_select(
+      evaluation, rounds_up, &upper, &lower, &rounded));
+
+  if (loom_math_legalize_proves_positive_normal_finite(
+          source->rewriter, source->source_result_type, source->source_input)) {
+    *out_value = rounded;
+    return iree_ok_status();
+  }
+  // Binary64 lanes hold every binary32 subnormal as a normal value, so the
+  // remaining lanes are zeros, +inf, negatives, and NaNs: zeros and +inf are
+  // their own roots, and everything below zero or unordered is NaN.
+  loom_value_id_t positive_normal = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_positive_normal_finite_condition(
+          evaluation, input, &positive_normal));
+  loom_math_legalize_value_t zero, nan, special;
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, 0.0, &zero));
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, NAN, &nan));
+  loom_value_id_t nonnegative = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_ordered_greater_equal(
+      evaluation, input, &zero, &nonnegative));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_select(
+      evaluation, nonnegative, input, &nan, &special));
+  return loom_math_evaluation_build_select(evaluation, positive_normal,
+                                           &rounded, &special, out_value);
 }
 
 static iree_status_t loom_math_legalize_build_ternary(
@@ -984,6 +1098,8 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
     case LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV:
       return loom_math_legalize_build_rsqrt_sqrt_div(&rewriter->builder, source,
                                                      out_value);
+    case LOOM_TARGET_MATH_RECIPE_SQRT_ROUNDED_F64:
+      return loom_math_legalize_build_sqrt_rounded_f64(source, out_value);
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_ONE:
       return loom_math_legalize_build_rsqrt_newton(&rewriter->builder, source,
                                                    1, out_value);
@@ -1070,6 +1186,7 @@ static bool loom_math_legalize_elementwise_recipe_is_supported(
     case LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV:
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_ONE:
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_TWO:
+    case LOOM_TARGET_MATH_RECIPE_SQRT_ROUNDED_F64:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXP2_F32:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_SIN_TURNS_F32:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_COS_TURNS_F32:
