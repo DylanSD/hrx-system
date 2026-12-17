@@ -80,6 +80,67 @@ loom_cc_test(
     ],
 )
 
+# Weight streaming on the Vulkan HAL. Vulkan rejects queue work that names a
+# transient buffer after its dealloca has been queued (host order), so this
+# covers captured-input staging that AMD and the task HAL accept either way.
+loom_cc_test(
+    name = "weights_streaming_test",
+    srcs = [
+        "//loom/src/loom/runtime/parameter:weights_streaming_test.cc",
+        "//loom/src/loom/runtime/parameter:weights_test.cc",
+        "//loom/src/loom/runtime/parameter:weights_test_base.h",
+    ],
+    args = [
+        "--vulkan_dedicated_compute_queue=false",
+        "--weight_sources=$(rootpath //loom/src/loom/runtime/parameter/testdata/weights:stages.loom)",
+        "--gtest_filter=Streaming/WindowedWeightsTest.*",
+    ],
+    data = [
+        "//loom/src/loom/runtime/parameter/testdata/weights:boundaries.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:direct_invalid_policy.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:direct_policy.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:layout.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:packing.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:packing_policy.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:policy.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:stages.loom",
+        "//loom/src/loom/runtime/parameter/testdata/weights:streaming_policy.loom",
+    ],
+    resource_group = GPU_DEVICE_RESOURCE_GROUP,
+    tags = ["iree-run-requirement=vulkan.resource.device"],
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:spirv_vulkan_hal",
+    ]),
+    deps = [
+        ":test_compiler",
+        ":test_device",
+        "//loom/binding/c:loomc",
+        "//loom/src/loom/runtime/device",
+        "//loom/src/loom/runtime/execution",
+        "//loom/src/loom/runtime/parameter:activation",
+        "//loom/src/loom/runtime/parameter:residency",
+        "//loom/src/loom/runtime/parameter:sources",
+        "//loom/src/loom/runtime/parameter:telemetry",
+        "//loom/src/loom/runtime/parameter:weights",
+        "//loom/src/loom/runtime/program",
+        "//loom/src/loom/runtime/storage:memory",
+        "//loom/src/loom/runtime/testing:compiler",
+        "//loom/src/loom/runtime/testing:device",
+        "//loom/src/loom/runtime/testing:native_allocator",
+        "//loom/src/loom/runtime/testing:worker_gate",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/testing:deferred_pool",
+        "//runtime/src/iree/task",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
 loom_cc_test(
     name = "execution_queues_test",
     args = ["--vulkan_dedicated_compute_queue=false"],

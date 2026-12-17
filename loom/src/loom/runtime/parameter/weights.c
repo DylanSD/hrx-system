@@ -789,6 +789,15 @@ struct loom_runtime_weight_stream_t {
   iree_hal_buffer_t* staging;
   // Owned staging allocation readiness captured by input reads.
   iree_hal_semaphore_t* staging_ready;
+  // Construction hold plus one per accepted preparation producer. Staging is
+  // deallocated only after the last of them stops submitting staging work.
+  iree_atomic_ref_count_t staging_users;
+  // Set once construction has planned the staging deallocation below.
+  bool staging_release_planned;
+  // Final preparation frontiers the staging deallocation waits on.
+  uint64_t staging_waits[WEIGHT_LANES];
+  // First preparation lane value signaled by the staging deallocation.
+  uint64_t staging_signal;
   // Owned read/preparation timelines, independent of owner-side deactivation.
   iree_hal_semaphore_t* lanes[WEIGHT_COMPLETIONS];
   // Initialized timelines, including partially constructed activations.
@@ -858,6 +867,44 @@ static void loom_runtime_weight_stream_release(
   loom_runtime_weight_stream_plan_deinitialize(&job->plan, allocator);
   iree_allocator_free(allocator, job);
   loom_runtime_retirement_release(&weights->activation.retirement);
+}
+
+// Queue order is host submission order for transient lifetime on some HALs:
+// Vulkan rejects any read or dispatch naming a transient buffer once that
+// buffer's dealloca has been queued. Preparation producers submit captured
+// input reads into staging and the dispatches that consume them from tasks
+// that start after construction, so the dealloca is queued by whichever of
+// construction and those producers stops last. Timeline order is unchanged:
+// it still waits on every preparation lane's final planned frontier.
+static void loom_runtime_weight_stream_release_staging(
+    loom_runtime_weight_stream_t* job) {
+  if (iree_atomic_ref_count_dec(&job->staging_users) != 1 ||
+      !job->staging_release_planned) {
+    return;
+  }
+  iree_hal_buffer_t* root = iree_hal_buffer_allocated_buffer(job->staging);
+  iree_status_t status = iree_hal_queue_dealloca(
+      job->weights->dispatch,
+      (iree_hal_semaphore_list_t){WEIGHT_LANES, job->lanes + WEIGHT_LANES,
+                                  job->staging_waits},
+      (iree_hal_semaphore_list_t){1, &job->lanes[WEIGHT_LANES],
+                                  &job->staging_signal},
+      1, &root);
+  if (!iree_status_is_ok(status)) {
+    loom_runtime_weight_stream_fail(job, status);
+    iree_status_free(status);
+  }
+}
+
+// Ends one producer's ownership. Preparation producers first give up their
+// claim on staging, which may queue its deallocation.
+static void loom_runtime_weight_stream_lane_stop(
+    loom_runtime_weight_stream_lane_t* lane) {
+  loom_runtime_weight_stream_t* job = lane->stream;
+  if (lane->ordinal >= WEIGHT_LANES && job->staging) {
+    loom_runtime_weight_stream_release_staging(job);
+  }
+  loom_runtime_weight_stream_release(job);
 }
 
 static iree_status_t loom_runtime_weight_stream_flush(
@@ -1161,11 +1208,11 @@ static void loom_runtime_weight_stream_destroy(loomc_task_t* task) {
   if (!iree_status_is_ok(lane->status)) {
     loom_runtime_weight_stream_fail(lane->stream, lane->status);
     iree_status_free(lane->status);
-    loom_runtime_weight_stream_release(lane->stream);
+    loom_runtime_weight_stream_lane_stop(lane);
     return;
   }
   if (loom_runtime_weight_stream_lane_finished(lane)) {
-    loom_runtime_weight_stream_release(lane->stream);
+    loom_runtime_weight_stream_lane_stop(lane);
     return;
   }
   const loom_runtime_weight_stream_point_t point = lane->windows[0];
@@ -1178,7 +1225,7 @@ static void loom_runtime_weight_stream_destroy(loomc_task_t* task) {
   if (!iree_status_is_ok(status)) {
     loom_runtime_weight_stream_fail(lane->stream, status);
     iree_status_free(status);
-    loom_runtime_weight_stream_release(lane->stream);
+    loom_runtime_weight_stream_lane_stop(lane);
   }
 }
 
@@ -1194,6 +1241,7 @@ static iree_status_t loom_runtime_weight_stream(
   IREE_RETURN_IF_ERROR(
       iree_allocator_malloc(allocator, sizeof(*job), (void**)&job));
   iree_atomic_ref_count_init(&job->ref_count);
+  iree_atomic_ref_count_init(&job->staging_users);
   job->weights = weights;
   loom_runtime_retirement_acquire(&weights->activation.retirement);
   IREE_TRACE_ZONE_BEGIN(z0);
@@ -1327,16 +1375,13 @@ static iree_status_t loom_runtime_weight_stream(
     }
   }
   if (job->staging && iree_status_is_ok(status)) {
-    iree_hal_buffer_t* root = iree_hal_buffer_allocated_buffer(job->staging);
-    uint64_t value = frontiers[WEIGHT_LANES] + 1;
-    status = iree_hal_queue_dealloca(
-        weights->dispatch,
-        (iree_hal_semaphore_list_t){WEIGHT_LANES, lanes + WEIGHT_LANES,
-                                    frontiers + WEIGHT_LANES},
-        (iree_hal_semaphore_list_t){1, &lanes[WEIGHT_LANES], &value}, 1, &root);
-    if (iree_status_is_ok(status)) {
-      frontiers[WEIGHT_LANES] = value;
-    }
+    // Final readiness includes the staging deallocation, planned here but
+    // queued after the last preparation producer stops submitting.
+    memcpy(job->staging_waits, frontiers + WEIGHT_LANES,
+           sizeof(job->staging_waits));
+    job->staging_signal = frontiers[WEIGHT_LANES] + 1;
+    job->staging_release_planned = true;
+    frontiers[WEIGHT_LANES] = job->staging_signal;
   }
   loom_runtime_workspace_scope_retire(scope);
   for (iree_host_size_t i = 0; i < lane_count && iree_status_is_ok(status);
@@ -1347,6 +1392,9 @@ static iree_status_t loom_runtime_weight_stream(
     lane->cursor = i % WEIGHT_LANES;
     loomc_task_initialize(&weight_stream_vtable, &lane->task);
     iree_atomic_ref_count_inc(&job->ref_count);
+    if (i >= WEIGHT_LANES && job->staging) {
+      iree_atomic_ref_count_inc(&job->staging_users);
+    }
     status = iree_status_from_loomc(
         loomc_task_sink_submit(weights->sink, &lane->task));
     if (!iree_status_is_ok(status)) {
@@ -1362,6 +1410,9 @@ static iree_status_t loom_runtime_weight_stream(
     loom_runtime_weight_stream_fail(job, status);
   }
   // Construction protects the plan while independently accepted lanes start.
+  if (job->staging) {
+    loom_runtime_weight_stream_release_staging(job);
+  }
   loom_runtime_weight_stream_release(job);
   IREE_TRACE_ZONE_END(z0);
   return status;
