@@ -214,6 +214,19 @@ ROUNDING_MATH_OPERATIONS = tuple(
     )
 )
 
+# GLSL.std.450 Fma: the portable fused multiply-add every Vulkan device accepts. Its rule lives in
+# contracts/fused_arithmetic.py (it is a fallback for scalar.fmaf/vector.fmaf, not a math-library
+# approximation), so it is not part of EXTENDED_MATH_OPERATIONS or the cooperative matrix set.
+FUSED_MATH_OPERATIONS = (
+    ExtendedMathOperation(
+        source_op_key="fmaf",
+        operand_names=("a", "b", "c"),
+        instruction_name="Fma",
+        instruction_c_enum="LOOM_SPIRV_GLSL_STD_450_FMA",
+        source_types=("f16", "f32", "f64"),
+    ),
+)
+
 INTEGER_MATH_OPERATIONS = (
     ExtendedMathOperation(
         source_op_key="find_umsb",
@@ -243,6 +256,7 @@ EXTENDED_MATH_INSTRUCTIONS = tuple(
         *EXTENDED_MATH_OPERATIONS,
         *EXTREMA_MATH_OPERATIONS,
         *ROUNDING_MATH_OPERATIONS,
+        *FUSED_MATH_OPERATIONS,
         *INTEGER_MATH_OPERATIONS,
     )
     for value_type in (*ORDINARY_VECTOR_COMPONENT_TYPES, *ORDINARY_VECTOR_TYPES)

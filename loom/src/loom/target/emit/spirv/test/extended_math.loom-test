@@ -54,3 +54,51 @@ low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @spirv_
        %log2 = OpExtInst %v2float %11 Log2 %exp2
                OpReturn
                OpFunctionEnd
+
+// ====
+
+// RUN: emit spirv-dis validate
+// REQUIRES: spirv-dis, spirv-val
+
+spirv.target<vulkan1_3> @target
+
+// The fmaf fallback for devices without native FMA (VK_KHR_shader_fma).
+low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @spirv_glsl_fma() asm {
+  %one = OpConstant.f32 1065353216
+  %two = OpConstant.f32 1073741824
+  %pair = OpCompositeConstruct.v2f32 %one, %two
+  %fused = OpExtInst.GLSL.std.450.Fma.f32 %one, %two, %one
+  %fused_pair = OpExtInst.GLSL.std.450.Fma.v2f32 %pair, %pair, %pair
+  return
+}
+
+// ----
+               OpCapability Shader
+               OpCapability VulkanMemoryModel
+               OpCapability PhysicalStorageBufferAddresses
+               OpCapability Int64
+               OpExtension "SPV_KHR_vulkan_memory_model"
+               OpExtension "SPV_KHR_physical_storage_buffer"
+         %11 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel PhysicalStorageBuffer64 Vulkan
+               OpEntryPoint GLCompute %spirv_glsl_fma "spirv_glsl_fma"
+               OpExecutionMode %spirv_glsl_fma LocalSize 1 1 1
+               OpName %spirv_glsl_fma "spirv_glsl_fma"
+               OpName %one "one"
+               OpName %two "two"
+               OpName %pair "pair"
+               OpName %fused "fused"
+               OpName %fused_pair "fused_pair"
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %one = OpConstant %float 1
+        %two = OpConstant %float 2
+    %v2float = OpTypeVector %float 2
+%spirv_glsl_fma = OpFunction %void None %3
+          %4 = OpLabel
+       %pair = OpCompositeConstruct %v2float %one %two
+      %fused = OpExtInst %float %11 Fma %one %two %one
+ %fused_pair = OpExtInst %v2float %11 Fma %pair %pair %pair
+               OpReturn
+               OpFunctionEnd

@@ -39,8 +39,8 @@ def test_fused_arithmetic_family_preserves_rounding_and_source_permissions() -> 
                 permissions,
             )
         )
-        # Native rows outrank the contracted multiply-add fallback (priority 0).
-        assert rule.priority == 1 + len(permissions)
+        # Native rows outrank both GLSL.std.450 Fma fallback rows (priority 0, 1).
+        assert rule.priority == 2 + len(permissions)
         rule.validate(SPIRV_LOGICAL_CORE_DESCRIPTOR_SET)
         assert rule.emit[0].descriptor is rule.descriptor
         assert rule.emit[0].operands == {
@@ -139,7 +139,7 @@ def test_fused_arithmetic_family_preserves_rounding_and_source_permissions() -> 
             )
 
 
-def test_contracted_fallback_is_separately_rounded_and_requires_contract() -> None:
+def test_glsl_fma_fallback_covers_every_float_fmaf_without_fma_features() -> None:
     actual = set()
     for rule in SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT.cases:
         if rule.source_op.name not in ("scalar.fmaf", "vector.fmaf"):
@@ -159,35 +159,40 @@ def test_contracted_fallback_is_separately_rounded_and_requires_contract() -> No
             for guard in rule.guards
             if guard.kind == GuardKind.INSTANCE_FLAGS_HAS_ALL
         )
-        # Only sources that admit the unfused evaluation may take this row.
-        assert permissions == ("contract",)
-        # Every native fused row outranks the fallback.
-        assert rule.priority == 0
+        # No `contract` requirement: GLSL Fma is a fused operation, not an
+        # unfused evaluation. Only the NaN-quieting choice depends on flags.
+        assert permissions in ((), ("nnan",))
+        # Every native row (priority >= 2) outranks both fallback rows.
+        assert rule.priority == (1 if permissions else 0)
         pattern = type_guards["result"]
         element = pattern.elements[0]
         lanes = pattern.lanes if pattern.kind == "vector" else 1
         carrier = element if lanes == 1 else f"v{lanes}{element}"
-        multiply, add = rule.emit
-        assert multiply.descriptor.key == f"spirv.op_fmul.{carrier}"
-        assert add.descriptor.key == f"spirv.op_fadd.{carrier}"
-        assert rule.descriptor is add.descriptor
-        assert multiply.operands == {
-            "lhs": ValueRef.operand("a"),
-            "rhs": ValueRef.operand("b"),
+        assert rule.descriptor.key == f"spirv.op_ext_inst.glsl_std_450.fmaf.{carrier}"
+        assert rule.descriptor.mnemonic == f"OpExtInst.GLSL.std.450.Fma.{carrier}"
+        assert rule.emit[0].descriptor is rule.descriptor
+        assert rule.emit[0].operands == {
+            name: ValueRef.operand(name) for name in ("a", "b", "c")
         }
-        product = multiply.results["dst"]
-        assert add.operands == {"lhs": product, "rhs": ValueRef.operand("c")}
-        assert add.results == {"dst": ValueRef.result("result")}
-        # No FMA, rounding, or float-controls features are required.
-        assert not any(
-            "fma" in guard.descriptor.key
-            for guard in rule.guards
-            if guard.kind == GuardKind.DESCRIPTOR_AVAILABLE
-        )
-        actual.add((rule.source_op.name, pattern))
+        if permissions:
+            assert len(rule.emit) == 1
+            assert rule.emit[0].results == {"dst": ValueRef.result("result")}
+        else:
+            # Same NaN quieting as the native rows.
+            assert len(rule.emit) == (4 if lanes == 1 else 5)
+            assert rule.emit[-1].descriptor.key == f"spirv.op_select.{carrier}"
+            assert rule.emit[-1].results == {"dst": ValueRef.result("result")}
+        # No FMA, rounding, denorm or float-controls features are required:
+        # only the carrier type's own capability (Float16/Float64).
+        expected_features = 0 if element == "f32" else feature_bits_value((f"float{element[1:]}",))
+        assert rule.descriptor.feature_mask_words == ((expected_features,) if expected_features else ())
+        actual.add((rule.source_op.name, pattern, permissions))
     expected = set()
     for width in (16, 32, 64):
-        expected.add(("scalar.fmaf", TypePattern.scalar(f"f{width}")))
-        for lanes in (1, 2, 3, 4):
-            expected.add(("vector.fmaf", TypePattern.vector(f"f{width}", lanes=lanes)))
+        for permissions in ((), ("nnan",)):
+            expected.add(("scalar.fmaf", TypePattern.scalar(f"f{width}"), permissions))
+            for lanes in (1, 2, 3, 4):
+                expected.add(
+                    ("vector.fmaf", TypePattern.vector(f"f{width}", lanes=lanes), permissions)
+                )
     assert actual == expected

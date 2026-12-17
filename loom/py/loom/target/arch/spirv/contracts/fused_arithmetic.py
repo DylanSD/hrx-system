@@ -4,16 +4,23 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""Capability-qualified, single-rounding scalar and vector FMA contracts.
+"""Scalar and vector FMA contracts.
 
-Sources that carry `contract` declare fusion optional: the separately rounded
-multiply and add is an admitted evaluation. When no native single-rounding row
-is available for such a source, it lowers to OpFMul and OpFAdd instead of
-being rejected. Sources without `contract` keep the exact single-rounding
-contract and are rejected when the profile lacks the required features.
+Native rows emit OpFmaKHR (VK_KHR_shader_fma) and carry the exact
+single-rounding contract through RTE rounding, denorm-preserve and
+float_controls2 facts. They win whenever the profile admits one.
+
+Every other profile lowers scalar.fmaf/vector.fmaf to GLSL.std.450 Fma, which
+any Vulkan device accepts (Float16/Float64 capabilities aside). The Vulkan
+spec does not guarantee that Fma rounds once: its precision is that of a
+separate multiply and add unless the implementation fuses it. NVIDIA
+hardware executes it as one FFMA (single rounding); other drivers may not.
+These rows replace the earlier contract-only OpFMul+OpFAdd fallback: they
+cover every source that fallback covered, also admit sources without
+`contract`, and on NVIDIA give the same fused result the native and amdgpu
+paths compute.
 """
 
-from loom.dialect.scalar import arithmetic as scalar_arithmetic
 from loom.dialect.scalar import math as scalar_math
 from loom.dialect.vector import defs as vector
 from loom.target.arch.spirv.contracts.descriptor_rule import (
@@ -21,11 +28,11 @@ from loom.target.arch.spirv.contracts.descriptor_rule import (
     emit_descriptor_op,
     logical_core_descriptor,
 )
-from loom.target.arch.spirv.ordinary_vector import (
-    ORDINARY_VECTOR_COMPONENT_TYPES,
-    ORDINARY_VECTOR_TYPES,
-    OrdinaryVectorType,
+from loom.target.arch.spirv.extended_math import (
+    EXTENDED_MATH_INSTRUCTIONS,
+    FUSED_MATH_OPERATIONS,
 )
+from loom.target.arch.spirv.ordinary_vector import OrdinaryVectorType
 from loom.target.arch.spirv.ordinary_vector_float import (
     FUSED_MULTIPLY_ADD_INSTRUCTIONS,
     FusedMultiplyAddInstruction,
@@ -37,26 +44,16 @@ from loom.target.contracts import (
     EmitDescriptorOp,
     Guard,
     Scalar,
-    SourceOpProject,
     ValueRef,
     Vector,
 )
 
-# Native fused rows outrank the contracted fallback, which is selected only
-# when no native row's guards hold for a source that permits it.
-_NATIVE_PRIORITY_BASE = 1
-
-# Floating-point permissions projected onto separately rounded fallback steps.
-# `contract` is always present on the source, so the steps are not decorated
-# NoContraction and the driver may still fuse them.
-_FALLBACK_FASTMATH = SourceOpProject.instance_flags(
-    mask=sum(
-        scalar_arithmetic.FastMathFlags.case(flag).value
-        for flag in ("contract", "nnan", "ninf", "nsz")
-    )
-)
-
-_FLOAT_SUFFIXES = frozenset(("f16", "f32", "f64"))
+# Native fused rows outrank the GLSL.std.450 Fma fallback, which is selected
+# only when no native row's guards hold. Within the fallback, the row for
+# sources carrying nnan (no NaN quieting) is the more specific one.
+_GLSL_FMA_PRIORITY = 0
+_GLSL_FMA_NNAN_PRIORITY = 1
+_NATIVE_PRIORITY_BASE = 2
 
 
 def _source_shapes(value_type) -> tuple:
@@ -79,13 +76,22 @@ def _source_shapes(value_type) -> tuple:
 def _fused_multiply_add_emits(
     instruction: FusedMultiplyAddInstruction,
 ) -> tuple[EmitDescriptorOp, ...]:
+    return _quiet_fused_emits(
+        instruction.key,
+        instruction.result_type,
+        quiet_nan="nnan" not in instruction.required_fastmath_flags,
+    )
+
+
+def _quiet_fused_emits(
+    descriptor_key: str, value_type, *, quiet_nan: bool
+) -> tuple[EmitDescriptorOp, ...]:
     # Vulkan permits signaling NaNs to survive floating-point instructions.
-    # Preserve the native rounded result, but make arithmetic NaNs quiet.
-    quiet_nan = "nnan" not in instruction.required_fastmath_flags
+    # Preserve the fused rounded result, but make arithmetic NaNs quiet.
     result = ValueRef.temporary("fused") if quiet_nan else ValueRef.result("result")
     emits = [
         emit_descriptor_op(
-            descriptor=logical_core_descriptor(instruction.key),
+            descriptor=logical_core_descriptor(descriptor_key),
             operands={name: ValueRef.operand(name) for name in ("a", "b", "c")},
             results={"dst": result},
             result_types={"dst": DescriptorResultType()} if quiet_nan else None,
@@ -93,7 +99,6 @@ def _fused_multiply_add_emits(
     ]
     if not quiet_nan:
         return tuple(emits)
-    value_type = instruction.result_type
     scalar = (
         value_type.component_type
         if isinstance(value_type, OrdinaryVectorType)
@@ -183,55 +188,43 @@ def fused_multiply_add_rules() -> tuple[DescriptorRule, ...]:
                     emit=_fused_multiply_add_emits(instruction),
                 )
             )
-    rules.extend(contracted_multiply_add_fallback_rules())
+    rules.extend(glsl_fma_fallback_rules())
     return tuple(rules)
 
 
-def contracted_multiply_add_fallback_rules() -> tuple[DescriptorRule, ...]:
-    """Separately rounded multiply-add for sources that permit contraction."""
+def glsl_fma_fallback_rules() -> tuple[DescriptorRule, ...]:
+    """GLSL.std.450 Fma for every float fmaf source no native row admits."""
     rules = []
-    for value_type in (*ORDINARY_VECTOR_COMPONENT_TYPES, *ORDINARY_VECTOR_TYPES):
-        scalar = (
-            value_type.component_type
-            if isinstance(value_type, OrdinaryVectorType)
-            else value_type
-        )
-        if scalar.suffix not in _FLOAT_SUFFIXES:
+    for instruction in EXTENDED_MATH_INSTRUCTIONS:
+        if instruction.operation not in FUSED_MATH_OPERATIONS:
             continue
-        multiply = logical_core_descriptor(f"spirv.op_fmul.{value_type.suffix}")
-        add = logical_core_descriptor(f"spirv.op_fadd.{value_type.suffix}")
-        product = ValueRef.temporary("product")
-        emits = (
-            emit_descriptor_op(
-                descriptor=multiply,
-                operands={"lhs": ValueRef.operand("a"), "rhs": ValueRef.operand("b")},
-                results={"dst": product},
-                result_types={"dst": DescriptorResultType()},
-                immediates={"fastmath": _FALLBACK_FASTMATH},
-            ),
-            emit_descriptor_op(
-                descriptor=add,
-                operands={"lhs": product, "rhs": ValueRef.operand("c")},
-                results={"dst": ValueRef.result("result")},
-                immediates={"fastmath": _FALLBACK_FASTMATH},
-            ),
-        )
+        value_type = instruction.value_type
+        descriptor = logical_core_descriptor(instruction.descriptor_key)
         for source_op, source_type in _source_shapes(value_type):
-            rules.append(
-                DescriptorRule(
-                    source_op=source_op,
-                    descriptor=add,
-                    priority=0,
-                    guards=(
-                        Guard.value_type("a", source_type),
-                        Guard.instance_flags_has_all("fastmath", "contract"),
-                        *(
-                            Guard.value_type(name, source_type)
-                            for name in ("b", "c", "result")
+            for quiet_nan in (True, False):
+                rules.append(
+                    DescriptorRule(
+                        source_op=source_op,
+                        descriptor=descriptor,
+                        priority=(
+                            _GLSL_FMA_PRIORITY if quiet_nan else _GLSL_FMA_NNAN_PRIORITY
                         ),
-                        *descriptor_feature_guards(multiply, add),
-                    ),
-                    emit=emits,
+                        guards=(
+                            Guard.value_type("a", source_type),
+                            *(
+                                ()
+                                if quiet_nan
+                                else (Guard.instance_flags_has_all("fastmath", "nnan"),)
+                            ),
+                            *(
+                                Guard.value_type(name, source_type)
+                                for name in ("b", "c", "result")
+                            ),
+                            *descriptor_feature_guards(descriptor),
+                        ),
+                        emit=_quiet_fused_emits(
+                            instruction.descriptor_key, value_type, quiet_nan=quiet_nan
+                        ),
+                    )
                 )
-            )
     return tuple(rules)
