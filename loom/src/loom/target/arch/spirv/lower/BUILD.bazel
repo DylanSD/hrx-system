@@ -251,6 +251,13 @@ loom_check_test_suite(
 )
 
 loom_check_test_suite(
+    name = "portable_fragment_tests",
+    srcs = ["portable_fragment_test.loom-test"],
+    tags = ["hostonly"],
+    target_compatible_with = loom_config_compatible_with(["//loom/config/emit:spirv_binary"]),
+)
+
+loom_check_test_suite(
     name = "cooperative_arithmetic_tests",
     srcs = [
         "component_math_test.loom-test",
