@@ -311,6 +311,77 @@ TEST_P(TextHttpTest, LargeEscapedCallsSurvivePacketAndTransportGrowth) {
   EXPECT_EQ(response.find("data: [DONE]\n\n") != std::string::npos, GetParam());
 }
 
+// KS prefill progress: a streaming response carries the note as an SSE comment
+// between events; a non-streaming response is unchanged. Removing comment lines
+// leaves exactly the events a response without progress would carry.
+TEST_P(TextHttpTest, PrefillProgressIsOnlyAStreamComment) {
+  IREE_ASSERT_OK(
+      consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(
+      consumer_.vtable->prefill_progress(consumer_.self, 12288, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(iree_string_builder_append_cstring(&content_, "yes"));
+  ASSERT_NO_FATAL_FAILURE(
+      Append(LOOM_SERVE_TEXT_CHAT_OUTPUT_CONTENT, IREE_SV("yes")));
+  IREE_ASSERT_OK(consumer_.vtable->complete(consumer_.self, &response_,
+                                            &content_, &reasoning_, &calls_,
+                                            IREE_SV("stop"), &scratch_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish();
+  const auto body_at = response.find("\r\n\r\n");
+  ASSERT_NE(body_at, std::string::npos) << response;
+  std::string body = response.substr(body_at + 4);
+  if (!GetParam()) {
+    EXPECT_EQ(body.find(": prefill"), std::string::npos) << body;
+    EXPECT_NE(body.find(R"("content":"yes")"), std::string::npos) << body;
+    return;
+  }
+  // Chunked transfer framing aside, the stream holds the two notes in order,
+  // each a complete comment block, and no data field mentions them.
+  const auto first = body.find(": prefill 0/28977 0%\n\n");
+  const auto second = body.find(": prefill 12288/28977 42%\n\n");
+  ASSERT_NE(first, std::string::npos) << body;
+  ASSERT_NE(second, std::string::npos) << body;
+  EXPECT_LT(first, second);
+  EXPECT_LT(second, body.find(R"("content":"yes")"));
+  EXPECT_EQ(body.find("data: : prefill"), std::string::npos);
+  EXPECT_EQ(body.find("prefill",
+                      second + sizeof(": prefill 12288/28977 42%\n\n") - 1),
+            std::string::npos)
+      << body;
+}
+
+// KS prefill progress cadence: one note before the first epoch, then one per
+// epoch that crosses a 1024-token boundary; none once input is consumed.
+TEST(TextPrefillProgress, CadenceFollowsIntervalsNotEpochSize) {
+  auto count_notes = [](size_t retained, size_t total, size_t epoch,
+                        std::string* trace) {
+    size_t reported = IREE_HOST_SIZE_MAX, notes = 0;
+    for (size_t processed = retained;; processed += epoch) {
+      if (processed > total) processed = total;
+      if (loom_serve_text_prefill_progress_due(reported, processed, total)) {
+        ++notes;
+        reported = processed;
+        trace->append(std::to_string(processed) + " ");
+      }
+      if (processed == total) break;
+    }
+    return notes;
+  };
+  std::string trace;
+  EXPECT_EQ(count_notes(0, 28977, 1024, &trace), 29u) << trace;  // 0..28672
+  trace.clear();
+  EXPECT_EQ(count_notes(0, 28977, 4096, &trace), 8u) << trace;  // 0..28672
+  trace.clear();
+  EXPECT_EQ(count_notes(0, 28977, 512, &trace), 29u) << trace;  // one per 1k
+  trace.clear();
+  // A retained prefix counts as processed; a fully cached prompt has no note.
+  EXPECT_EQ(count_notes(28672, 28977, 4096, &trace), 1u) << trace;
+  trace.clear();
+  EXPECT_EQ(count_notes(100, 100, 4096, &trace), 0u) << trace;
+}
+
 INSTANTIATE_TEST_SUITE_P(Delivery, TextHttpTest, ::testing::Bool());
 
 struct RejectionCase {

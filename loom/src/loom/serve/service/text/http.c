@@ -284,6 +284,21 @@ static iree_status_t loom_serve_text_http_fail(
   return status;
 }
 
+// KS prefill progress: an SSE comment (RFC 8895 / WHATWG: a line starting with
+// ':' is ignored by conforming clients). It is not an event, carries no data
+// field, and is not counted as output.
+static iree_status_t loom_serve_text_http_prefill_progress(
+    void* self, iree_host_size_t processed, iree_host_size_t total) {
+  loom_serve_text_http_consumer_t* consumer = self;
+  if (!consumer->event_stream ||
+      consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE || !total) {
+    return iree_ok_status();
+  }
+  return iree_string_builder_append_format(
+      &consumer->packet, ": prefill %zu/%zu %zu%%\n\n", (size_t)processed,
+      (size_t)total, (size_t)(processed * 100 / total));
+}
+
 static iree_status_t loom_serve_text_http_begin_sequence(
     void* self, iree_string_view_t handle, iree_host_size_t position) {
   loom_serve_text_http_consumer_t* consumer = self;
@@ -435,6 +450,7 @@ static const loom_serve_text_consumer_vtable_t loom_serve_text_http_vtable = {
     .complete = loom_serve_text_http_complete,
     .fail = loom_serve_text_http_fail,
     .publish = loom_serve_text_http_publish,
+    .prefill_progress = loom_serve_text_http_prefill_progress,
     .reject = loom_serve_text_http_reject_consumer,
     .end = loom_serve_text_http_end,
 };
