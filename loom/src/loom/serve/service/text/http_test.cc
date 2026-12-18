@@ -6,6 +6,8 @@
 
 #include "loom/serve/service/text/http.h"
 
+#include <poll.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -41,18 +43,17 @@ class TextHttpFixture : public ::testing::Test {
         server_, &listener_options, iree_allocator_system(), &listener_));
     IREE_ASSERT_OK(http_.Initialize(server_, listener_));
     IREE_ASSERT_OK(
-        http_.Send("POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n"
-                   "Content-Length: 2\r\n\r\n{}",
+        http_.Send("POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n" +
+                       request_headers_ + "Content-Length: 2\r\n\r\n{}",
                    client_.put()));
-    const loom_serve_http_request_t* request = nullptr;
-    IREE_ASSERT_OK(http_.TakeRequest(client_.get(), &connection_, &request));
+    IREE_ASSERT_OK(http_.TakeRequest(client_.get(), &connection_, &request_));
     receipt_ = loom_serve_text_telemetry_begin(&telemetry_);
   }
 
-  void AllocateConsumer() {
+  void AllocateConsumer(bool keepalive = false) {
     auto status = loom_serve_text_http_consumer_allocate(
         connection_, &telemetry_, receipt_, LOOM_SERVE_TEXT_PROTOCOL_CHAT,
-        iree_allocator_system(), &consumer_);
+        keepalive, iree_allocator_system(), &consumer_);
     IREE_ASSERT_OK(status);
     connection_ = nullptr;
   }
@@ -114,6 +115,23 @@ class TextHttpFixture : public ::testing::Test {
     return response;
   }
 
+  // KS JSON keepalive: bytes the client can read now, without consuming them.
+  // Waits at most timeout_ms for the first byte; empty when none arrived.
+  std::string PeekAvailable(int timeout_ms) {
+    pollfd ready = {client_.get(), POLLIN, 0};
+    if (poll(&ready, 1, timeout_ms) <= 0) {
+      return std::string();
+    }
+    char bytes[4096];
+    const ssize_t length =
+        recv(client_.get(), bytes, sizeof(bytes), MSG_PEEK | MSG_DONTWAIT);
+    return length > 0 ? std::string(bytes, (size_t)length) : std::string();
+  }
+
+  // Extra request header lines (each ending in CRLF) sent by SetUp.
+  std::string request_headers_;
+  // Claimed request, borrowed until the claim is consumed.
+  const loom_serve_http_request_t* request_ = nullptr;
   // Real transport and manually serialized service-side publication.
   iree_async_proactor_pool_t* pool_ = nullptr;
   // Transport outlives its consumer claim and listener.
@@ -380,6 +398,164 @@ TEST(TextPrefillProgress, CadenceFollowsIntervalsNotEpochSize) {
   EXPECT_EQ(count_notes(28672, 28977, 4096, &trace), 1u) << trace;
   trace.clear();
   EXPECT_EQ(count_notes(100, 100, 4096, &trace), 0u) << trace;
+}
+
+// KS JSON keepalive: an opted-in non-streaming response commits its 200 head
+// and one newline at the first prefill note, before any output exists, so an
+// idle-timeout proxy sees bytes during a long prefill. The JSON body follows
+// the whitespace unchanged.
+TEST_F(TextHttpFixture, KeepaliveWritesWhitespaceBeforeTheJsonBody) {
+  ASSERT_NO_FATAL_FAILURE(AllocateConsumer(/*keepalive=*/true));
+  IREE_ASSERT_OK(consumer_.vtable->begin(consumer_.self, &response_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  EXPECT_EQ(PeekAvailable(200), "") << "nothing before the first note";
+  IREE_ASSERT_OK(consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  // The answer does not exist yet; the client already holds head + newline.
+  const std::string early = PeekAvailable(10000);
+  ASSERT_EQ(early.find("HTTP/1.1 200 OK\r\n"), 0u) << early;
+  EXPECT_NE(early.find("Content-Type: application/json\r\n"), std::string::npos)
+      << early;
+  const auto early_head_end = early.find("\r\n\r\n");
+  ASSERT_NE(early_head_end, std::string::npos) << early;
+  EXPECT_EQ(early.substr(early_head_end + 4), "\n");
+  IREE_ASSERT_OK(
+      consumer_.vtable->prefill_progress(consumer_.self, 4096, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(iree_string_builder_append_cstring(&content_, "yes"));
+  IREE_ASSERT_OK(consumer_.vtable->complete(consumer_.self, &response_,
+                                            &content_, &reasoning_, &calls_,
+                                            IREE_SV("stop"), &scratch_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish();
+  const auto head_end = response.find("\r\n\r\n");
+  ASSERT_NE(head_end, std::string::npos) << response;
+  const std::string body = response.substr(head_end + 4);
+  ASSERT_EQ(body.substr(0, 3), "\n\n{") << body;
+  EXPECT_NE(body.find(R"("content":"yes")"), std::string::npos) << body;
+  EXPECT_EQ(body.find("prefill"), std::string::npos) << body;
+  EXPECT_EQ(body.back(), '}') << body;
+}
+
+// KS JSON keepalive is opt-in: without it a prefill note writes nothing and the
+// response is the unchanged complete JSON reply.
+TEST_F(TextHttpFixture, KeepaliveOffWritesNothingExtra) {
+  ASSERT_NO_FATAL_FAILURE(AllocateConsumer(/*keepalive=*/false));
+  IREE_ASSERT_OK(consumer_.vtable->begin(consumer_.self, &response_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  EXPECT_EQ(PeekAvailable(300), "");
+  IREE_ASSERT_OK(iree_string_builder_append_cstring(&content_, "yes"));
+  IREE_ASSERT_OK(consumer_.vtable->complete(consumer_.self, &response_,
+                                            &content_, &reasoning_, &calls_,
+                                            IREE_SV("stop"), &scratch_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish();
+  const auto head_end = response.find("\r\n\r\n");
+  ASSERT_NE(head_end, std::string::npos) << response;
+  EXPECT_EQ(response.find("Cache-Control"), std::string::npos) << response;
+  EXPECT_EQ(response[head_end + 4], '{') << response;
+}
+
+// KS JSON keepalive: after the 200 head is committed a failure can no longer
+// change the status, so it arrives as the usual JSON error body.
+TEST_F(TextHttpFixture, KeepaliveFailureAfterCommitIsAJsonErrorBody) {
+  ASSERT_NO_FATAL_FAILURE(AllocateConsumer(/*keepalive=*/true));
+  IREE_ASSERT_OK(consumer_.vtable->begin(consumer_.self, &response_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(consumer_.vtable->fail(
+      consumer_.self, 0,
+      iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "invalid \"tool\"")));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish(IREE_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(response.find("HTTP/1.1 200 OK\r\n"), 0u) << response;
+  const auto head_end = response.find("\r\n\r\n");
+  ASSERT_NE(head_end, std::string::npos) << response;
+  EXPECT_EQ(
+      response.substr(head_end + 4),
+      "\n"
+      R"({"error":{"message":"invalid \"tool\"","code":"INVALID_ARGUMENT","type":"loom_output_error"}})");
+}
+
+// KS JSON keepalive: a failure before any keepalive byte was delivered still
+// replies with the error status; staged whitespace is discarded.
+TEST_F(TextHttpFixture, KeepaliveFailureBeforeCommitKeepsTheStatus) {
+  ASSERT_NO_FATAL_FAILURE(AllocateConsumer(/*keepalive=*/true));
+  IREE_ASSERT_OK(consumer_.vtable->begin(consumer_.self, &response_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  IREE_ASSERT_OK(consumer_.vtable->fail(
+      consumer_.self, 0,
+      iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "bad")));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish(IREE_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(response.find("HTTP/1.1 500 Internal Server Error\r\n"), 0u)
+      << response;
+  const auto head_end = response.find("\r\n\r\n");
+  ASSERT_NE(head_end, std::string::npos) << response;
+  EXPECT_EQ(response[head_end + 4], '{') << response;
+}
+
+// KS JSON keepalive: streamed responses keep the SSE comment and never get a
+// bare newline from the keepalive path.
+TEST_F(TextHttpFixture, KeepaliveDoesNotChangeEventStreams) {
+  ASSERT_NO_FATAL_FAILURE(AllocateConsumer(/*keepalive=*/true));
+  response_.flags = LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM;
+  IREE_ASSERT_OK(consumer_.vtable->begin(consumer_.self, &response_));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  IREE_ASSERT_OK(consumer_.vtable->prefill_progress(consumer_.self, 0, 28977));
+  ASSERT_NO_FATAL_FAILURE(Publish());
+  const auto response = Finish();
+  EXPECT_NE(response.find("text/event-stream"), std::string::npos);
+  EXPECT_NE(response.find("\n\n: prefill 0/28977 0%\n\n"), std::string::npos)
+      << response;
+}
+
+class TextHttpKeepaliveHeaderTest
+    : public TextHttpFixture,
+      public ::testing::WithParamInterface<std::pair<const char*, bool>> {
+ protected:
+  void SetUp() override {
+    unsetenv("LOOM_JSON_KEEPALIVE");
+    if (GetParam().first) {
+      request_headers_ =
+          std::string("X-Loom-Keepalive: ") + GetParam().first + "\r\n";
+    }
+    ASSERT_NO_FATAL_FAILURE(TextHttpFixture::SetUp());
+  }
+};
+
+TEST_P(TextHttpKeepaliveHeaderTest, HeaderSelectsKeepalive) {
+  EXPECT_EQ(loom_serve_text_http_keepalive_selected(request_),
+            GetParam().second);
+}
+
+// A present header overrides the server default either way.
+TEST_P(TextHttpKeepaliveHeaderTest, HeaderOverridesTheEnvironmentDefault) {
+  setenv("LOOM_JSON_KEEPALIVE", "1", 1);
+  EXPECT_EQ(loom_serve_text_http_keepalive_selected(request_),
+            GetParam().first ? GetParam().second : true);
+  unsetenv("LOOM_JSON_KEEPALIVE");
+}
+
+INSTANTIATE_TEST_SUITE_P(Values, TextHttpKeepaliveHeaderTest,
+                         ::testing::Values(std::make_pair(nullptr, false),
+                                           std::make_pair("1", true),
+                                           std::make_pair("true", true),
+                                           std::make_pair("0", false),
+                                           std::make_pair("off", false)));
+
+TEST(TextHttpKeepalive, EnvironmentSetsTheDefault) {
+  unsetenv("LOOM_JSON_KEEPALIVE");
+  EXPECT_FALSE(loom_serve_text_http_keepalive_selected(nullptr));
+  setenv("LOOM_JSON_KEEPALIVE", "1", 1);
+  EXPECT_TRUE(loom_serve_text_http_keepalive_selected(nullptr));
+  setenv("LOOM_JSON_KEEPALIVE", "0", 1);
+  EXPECT_FALSE(loom_serve_text_http_keepalive_selected(nullptr));
+  unsetenv("LOOM_JSON_KEEPALIVE");
 }
 
 INSTANTIATE_TEST_SUITE_P(Delivery, TextHttpTest, ::testing::Bool());

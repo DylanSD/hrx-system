@@ -6,6 +6,8 @@
 
 #include "loom/serve/service/text/http.h"
 
+#include <stdlib.h>
+
 #include "loom/serve/http/json_error.h"
 #include "loom/serve/service/text/completion.h"
 #include "loom/serve/service/text/sequence.h"
@@ -38,6 +40,38 @@ static loom_serve_http_response_head_t loom_serve_text_http_json_head(
       .status = status,
       .content_type = IREE_SV("application/json"),
   };
+}
+
+// KS JSON keepalive: the head committed by the first keepalive byte. The status
+// is final from here on; a later failure becomes an in-body JSON error.
+static loom_serve_http_response_head_t loom_serve_text_http_keepalive_head(
+    void) {
+  return (loom_serve_http_response_head_t){
+      .status = LOOM_SERVE_HTTP_STATUS_OK,
+      .content_type = IREE_SV("application/json"),
+      .fields = {IREE_ARRAYSIZE(loom_serve_text_http_no_cache),
+                 loom_serve_text_http_no_cache},
+  };
+}
+
+static bool loom_serve_text_http_keepalive_value(iree_string_view_t value) {
+  value = iree_string_view_trim(value);
+  return !(iree_string_view_equal(value, IREE_SV("0")) ||
+           iree_string_view_equal_case(value, IREE_SV("false")) ||
+           iree_string_view_equal_case(value, IREE_SV("off")) ||
+           iree_string_view_equal_case(value, IREE_SV("no")));
+}
+
+bool loom_serve_text_http_keepalive_selected(
+    const loom_serve_http_request_t* request) {
+  iree_string_view_t value;
+  if (request && loom_serve_http_request_lookup_header(
+                     request, IREE_SV("X-Loom-Keepalive"), &value)) {
+    return loom_serve_text_http_keepalive_value(value);
+  }
+  const char* env = getenv("LOOM_JSON_KEEPALIVE");
+  return env && env[0] &&
+         loom_serve_text_http_keepalive_value(iree_make_cstring_view(env));
 }
 
 // Error translation is an intentional status ownership boundary. Original
@@ -130,6 +164,14 @@ typedef struct loom_serve_text_http_consumer_t {
   loom_serve_text_protocol_t protocol;
   // True when published packets end on SSE event boundaries.
   bool event_stream;
+  // KS JSON keepalive: the request opted in (X-Loom-Keepalive or
+  // LOOM_JSON_KEEPALIVE). A non-streaming response then commits 200 and writes
+  // one whitespace byte per prefill progress note before its JSON body.
+  bool keepalive;
+  // KS JSON keepalive: the staged packet starts with keepalive whitespace and
+  // no response head has been committed yet, so publication starts a body
+  // stream instead of a complete reply.
+  bool keepalive_staged;
   // Finite response status selected before its one consuming publication.
   loom_serve_http_status_t response_status;
   // CPU-written stage, published only after its finite borrower retires.
@@ -155,6 +197,12 @@ static bool loom_serve_text_http_blocked(void* self) {
   }
   if (!consumer->claim) {
     return true;
+  }
+  if (consumer->keepalive_staged) {
+    const loom_serve_http_response_head_t head =
+        loom_serve_text_http_keepalive_head();
+    return !loom_serve_http_claim_can_start_stream(consumer->claim, &head,
+                                                   packet_length);
   }
   const loom_serve_http_response_head_t head =
       consumer->event_stream
@@ -261,6 +309,11 @@ static iree_status_t loom_serve_text_http_fail(
   const bool streaming =
       iree_any_bit_set(flags, LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM);
   consumer->response_status = LOOM_SERVE_HTTP_STATUS_INTERNAL_SERVER_ERROR;
+  // KS JSON keepalive: unpublished whitespace is discarded with the packet, so
+  // an uncommitted response still replies 500. Once keepalive committed 200,
+  // the same JSON error body follows the whitespace on that stream and the
+  // client recognizes it by its top-level "error" member.
+  consumer->keepalive_staged = false;
   if (!streaming) {
     return loom_serve_text_http_error(failure, IREE_SV("loom_output_error"),
                                       &consumer->packet);
@@ -290,8 +343,20 @@ static iree_status_t loom_serve_text_http_fail(
 static iree_status_t loom_serve_text_http_prefill_progress(
     void* self, iree_host_size_t processed, iree_host_size_t total) {
   loom_serve_text_http_consumer_t* consumer = self;
-  if (!consumer->event_stream ||
-      consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE || !total) {
+  if (!consumer->event_stream) {
+    // KS JSON keepalive: opted-in non-streaming JSON gets one whitespace byte
+    // per note (JSON permits leading whitespace). The first one commits the
+    // 200 head so an idle-timeout proxy sees bytes during a long prefill.
+    if (!consumer->keepalive ||
+        consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE) {
+      return iree_ok_status();
+    }
+    if (!consumer->stream) {
+      consumer->keepalive_staged = true;
+    }
+    return iree_string_builder_append_cstring(&consumer->packet, "\n");
+  }
+  if (consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE || !total) {
     return iree_ok_status();
   }
   return iree_string_builder_append_format(
@@ -333,6 +398,18 @@ static iree_status_t loom_serve_text_http_publish(void* self, bool* out_ready,
     iree_status_t status = iree_ok_status();
     if (consumer->stream) {
       status = loom_serve_http_stream_send(consumer->stream, &body, &delivery);
+    } else if (consumer->keepalive_staged) {
+      const loom_serve_http_response_head_t head =
+          loom_serve_text_http_keepalive_head();
+      loom_serve_http_stream_t* stream = NULL;
+      status = loom_serve_http_claim_start_body_stream(
+          consumer->claim, &head, &body, &stream, &delivery);
+      if (iree_status_is_ok(status) &&
+          delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED) {
+        consumer->claim = NULL;
+        consumer->stream = stream;
+        consumer->keepalive_staged = false;
+      }
     } else if (consumer->event_stream) {
       const loom_serve_http_response_head_t head =
           loom_serve_text_http_event_head();
@@ -469,7 +546,8 @@ static const loom_serve_text_consumer_vtable_t
 iree_status_t loom_serve_text_http_consumer_allocate(
     loom_serve_http_claim_t* claim, loom_serve_text_telemetry_t* telemetry,
     loom_serve_text_receipt_t receipt, loom_serve_text_protocol_t protocol,
-    iree_allocator_t host_allocator, loom_serve_text_consumer_t* out_consumer) {
+    bool keepalive, iree_allocator_t host_allocator,
+    loom_serve_text_consumer_t* out_consumer) {
   *out_consumer = (loom_serve_text_consumer_t){0};
   loom_serve_text_http_consumer_t* consumer = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(host_allocator, sizeof(*consumer),
@@ -481,6 +559,7 @@ iree_status_t loom_serve_text_http_consumer_allocate(
       .receipt = receipt,
       .protocol = protocol,
       .event_stream = protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE,
+      .keepalive = keepalive,
       .response_status = LOOM_SERVE_HTTP_STATUS_OK,
   };
   iree_string_builder_initialize(host_allocator, &consumer->packet);
