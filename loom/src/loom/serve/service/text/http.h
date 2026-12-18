@@ -21,7 +21,18 @@ extern "C" {
 iree_status_t loom_serve_text_http_consumer_allocate(
     loom_serve_http_claim_t* claim, loom_serve_text_telemetry_t* telemetry,
     loom_serve_text_receipt_t receipt, loom_serve_text_protocol_t protocol,
-    iree_allocator_t host_allocator, loom_serve_text_consumer_t* out_consumer);
+    bool keepalive, iree_allocator_t host_allocator,
+    loom_serve_text_consumer_t* out_consumer);
+
+// KS JSON keepalive opt-in for non-streaming responses. The request header
+// X-Loom-Keepalive decides when present ("0", "false", "off" or "no" disable;
+// any other value enables); otherwise the LOOM_JSON_KEEPALIVE environment
+// variable sets the server default (a rented seat behind an idle-timeout proxy
+// sets it). Off by default. When on, each prefill progress note writes one
+// newline after committing "200 application/json", and any later failure is a
+// JSON {"error":...} body under that 200.
+bool loom_serve_text_http_keepalive_selected(
+    const loom_serve_http_request_t* request);
 
 // Ends a rejected protocol receipt, consumes failure, and relinquishes its
 // request claim. Independent scratch permits rejection during CPU output;

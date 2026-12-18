@@ -369,7 +369,8 @@ static void loom_serve_text_enqueue(loom_serve_text_service_t* service,
   }
   loom_serve_text_consumer_t consumer;
   status = loom_serve_text_http_consumer_allocate(
-      claim, &service->telemetry, receipt, protocol, service->host_allocator,
+      claim, &service->telemetry, receipt, protocol,
+      loom_serve_text_http_keepalive_selected(request), service->host_allocator,
       &consumer);
   if (!iree_status_is_ok(status)) {
     loom_serve_text_http_reject(&service->telemetry, claim, receipt,
