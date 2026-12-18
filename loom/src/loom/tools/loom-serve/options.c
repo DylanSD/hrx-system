@@ -6,6 +6,8 @@
 
 #include "loom/tools/loom-serve/options.h"
 
+#include <stdlib.h>
+
 #include "iree/base/internal/json.h"
 #include "iree/base/internal/path.h"
 #include "iree/base/tooling/flags.h"
@@ -177,6 +179,24 @@ iree_status_t loom_serve_device_configuration_initialize_from_options(
   return status;
 }
 
+iree_status_t loom_serve_check_vulkan_vendor(iree_string_view_t backend_id,
+                                             uint32_t vendor_id,
+                                             iree_string_view_t device_name,
+                                             iree_string_view_t override_value) {
+  if (!iree_string_view_equal(backend_id, IREE_SV("vulkan")) ||
+      vendor_id != LOOM_SERVE_VENDOR_ID_AMD ||
+      !iree_string_view_is_empty(override_value)) {
+    return iree_ok_status();
+  }
+  return iree_make_status(
+      IREE_STATUS_FAILED_PRECONDITION,
+      "Vulkan seat package is disabled on AMD (RADV) ('%.*s', vendor 0x%04x): "
+      "prefill > sliding window hangs the GPU in g_ink_attention_flash2_far; "
+      "see todo #321. Use --device=amdgpu (native) instead, or set "
+      "KS_ALLOW_VULKAN_AMD=1 to override.",
+      (int)device_name.size, device_name.data, vendor_id);
+}
+
 iree_status_t loom_serve_device_group_allocate_from_flags(
     loom_runtime_host_t* host, iree_hal_driver_registry_t* driver_registry,
     iree_allocator_t host_allocator,
@@ -244,6 +264,29 @@ iree_status_t loom_serve_device_group_allocate_from_flags(
   if (iree_status_is_ok(status)) {
     status = loom_runtime_device_group_allocate(
         host, out_configuration->count, options, host_allocator, out_group);
+  }
+  // Before any pool, profile or model touches the devices: a refused device
+  // has been opened but has run nothing.
+  if (iree_status_is_ok(status)) {
+    const char* override_env = getenv("KS_ALLOW_VULKAN_AMD");
+    const iree_string_view_t override_value =
+        override_env ? iree_make_cstring_view(override_env)
+                     : iree_string_view_empty();
+    for (iree_host_size_t i = 0;
+         i < loom_runtime_device_group_count(*out_group) &&
+         iree_status_is_ok(status);
+         ++i) {
+      const iree_hal_device_identity_spec_t* identity =
+          iree_hal_device_spec_identity(iree_hal_device_spec(
+              loom_runtime_device_handle(
+                  loom_runtime_device_group_at(*out_group, i))));
+      const iree_string_view_t name =
+          identity->physical_device_count
+              ? identity->physical_devices[0].identity.display_name
+              : identity->display_name;
+      status = loom_serve_check_vulkan_vendor(
+          identity->backend_id, identity->vendor_id, name, override_value);
+    }
   }
   if (iree_status_is_ok(status)) {
     status = iree_hal_begin_device_group_profiling_from_flags(

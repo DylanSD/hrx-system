@@ -15,6 +15,33 @@
 
 namespace {
 
+// KS fork: the Vulkan seat package must not run on an AMD GPU (todo #321).
+TEST(VulkanVendorGuardTest, RefusesAmdOnVulkanUnlessOverridden) {
+  const iree_string_view_t radv = IREE_SV("AMD Radeon 8060S Graphics (RADV)");
+  const iree::Status refused(loom_serve_check_vulkan_vendor(
+      IREE_SV("vulkan"), 0x1002u, radv, iree_string_view_empty()));
+  EXPECT_EQ(refused.code(), iree::StatusCode::kFailedPrecondition);
+  const std::string text = refused.ToString();
+  for (const char* part :
+       {"Vulkan seat package is disabled on AMD (RADV)",
+        "g_ink_attention_flash2_far", "see todo #321", "--device=amdgpu",
+        "KS_ALLOW_VULKAN_AMD=1", "8060S", "0x1002"}) {
+    EXPECT_NE(text.find(part), std::string::npos) << part << " in " << text;
+  }
+  // AMD with the override.
+  IREE_EXPECT_OK(loom_serve_check_vulkan_vendor(IREE_SV("vulkan"), 0x1002u,
+                                                radv, IREE_SV("1")));
+  // NVIDIA on Vulkan.
+  IREE_EXPECT_OK(loom_serve_check_vulkan_vendor(
+      IREE_SV("vulkan"), 0x10DEu, IREE_SV("NVIDIA A40"),
+      iree_string_view_empty()));
+  // The native AMD path and the host CPU are not Vulkan.
+  IREE_EXPECT_OK(loom_serve_check_vulkan_vendor(
+      IREE_SV("libamdf"), 0x1002u, IREE_SV("gfx1151"), iree_string_view_empty()));
+  IREE_EXPECT_OK(loom_serve_check_vulkan_vendor(
+      IREE_SV("task"), 0u, IREE_SV("cpu"), iree_string_view_empty()));
+}
+
 class DeviceConfigurationOptionsTest : public ::testing::Test {
  protected:
   void TearDown() override {

@@ -70,6 +70,20 @@ iree_status_t loom_serve_device_configuration_initialize_from_options(
 // has joined. The CLI installs stderr diagnostics and begins flag-selected HAL
 // profiling. On success the caller owns out_profiling and ends it after model
 // retirement, before freeing the group. On failure both outputs are NULL.
+// AMD's PCI vendor id, as Vulkan reports it in VkPhysicalDeviceProperties.
+#define LOOM_SERVE_VENDOR_ID_AMD 0x1002u
+
+// KS fork guard: refuses to serve through Vulkan on an AMD GPU. The KS Vulkan
+// seat package hangs the GPU there (prefill past the sliding window, in
+// g_ink_attention_flash2_far; KS todo #321), so the box's AMD GPU must use the
+// native --device=amdgpu path. Any other backend, any other vendor, or a
+// nonempty |override_value| (KS_ALLOW_VULKAN_AMD=1) passes. Pure: the caller
+// supplies the device facts, so it is tested without a GPU.
+iree_status_t loom_serve_check_vulkan_vendor(iree_string_view_t backend_id,
+                                             uint32_t vendor_id,
+                                             iree_string_view_t device_name,
+                                             iree_string_view_t override_value);
+
 iree_status_t loom_serve_device_group_allocate_from_flags(
     loom_runtime_host_t* host, iree_hal_driver_registry_t* driver_registry,
     iree_allocator_t host_allocator,
