@@ -64,6 +64,13 @@ typedef struct loom_serve_text_consumer_vtable_t {
   // means a stage was transferred or terminal delivery closed the destination.
   // Output pressure returns OK/false without changing either slot.
   iree_status_t (*publish)(void* self, bool* out_ready, bool* out_progress);
+  // KS prefill progress: optional owner-only note staged before publication
+  // while input is still being consumed. processed and total count prompt
+  // tokens, including retained ones. Only a streaming consumer encodes it, as
+  // protocol metadata outside the output (an SSE comment); null or a
+  // non-streaming receipt stages nothing.
+  iree_status_t (*prefill_progress)(void* self, iree_host_size_t processed,
+                                    iree_host_size_t total);
   // Consumes a rejected receipt and its failure after preparation borrowers
   // retire. Error-response allocation failure belongs to this receipt and is
   // consumed with it.
@@ -73,6 +80,21 @@ typedef struct loom_serve_text_consumer_vtable_t {
   // false discards undelivered output. code preserves failure/cancellation.
   void (*end)(void* self, bool complete, iree_status_code_t code);
 } loom_serve_text_consumer_vtable_t;
+
+// KS prefill progress: prompt tokens between progress notes. A note is due
+// before the first prefill epoch (reported == IREE_HOST_SIZE_MAX) and then
+// whenever processed crosses another multiple of this interval. Epochs are not
+// resized for it: an epoch that consumes several intervals yields one note.
+#define LOOM_SERVE_TEXT_PREFILL_PROGRESS_INTERVAL 1024
+
+static inline bool loom_serve_text_prefill_progress_due(
+    iree_host_size_t reported, iree_host_size_t processed,
+    iree_host_size_t total) {
+  if (processed >= total) return false;
+  if (reported == IREE_HOST_SIZE_MAX) return true;
+  return processed / LOOM_SERVE_TEXT_PREFILL_PROGRESS_INTERVAL >
+         reported / LOOM_SERVE_TEXT_PREFILL_PROGRESS_INTERVAL;
+}
 
 // Compact movable ownership. Immutable operations are shared by each delivery
 // implementation instead of copied into every queue entry and execution row.

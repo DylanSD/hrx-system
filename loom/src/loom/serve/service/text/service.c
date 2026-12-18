@@ -418,10 +418,31 @@ static iree_status_t loom_serve_text_prepare_ready(
     loom_serve_text_row_reset_retired(session->row);
     return iree_ok_status();
   }
+  // KS prefill progress: stage a protocol note (never output) ahead of the
+  // publication that precedes each prefill epoch, so a streaming client sees a
+  // first byte before prefill and another between epochs that cross an
+  // interval (an idle-timeout proxy then never waits a whole long prefill).
+  // It deliberately leaves publication.pending alone: first-output latency is
+  // still measured at the first token.
+  iree_status_t status = iree_ok_status();
+  if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+      consumer.vtable->prefill_progress) {
+    const iree_host_size_t processed =
+        session->request.retained_count + session->request.input.offset;
+    const iree_host_size_t total =
+        session->request.retained_count + session->request.input.count;
+    if (loom_serve_text_prefill_progress_due(
+            session->request.progress_reported, processed, total)) {
+      status =
+          consumer.vtable->prefill_progress(consumer.self, processed, total);
+      session->request.progress_reported = processed;
+    }
+  }
   bool ready = false;
   bool progress = false;
-  iree_status_t status =
-      consumer.vtable->publish(consumer.self, &ready, &progress);
+  if (iree_status_is_ok(status)) {
+    status = consumer.vtable->publish(consumer.self, &ready, &progress);
+  }
   if (!iree_status_is_ok(status)) {
     loom_serve_text_telemetry_diagnose(&service->telemetry,
                                        session->lifetime.serial, status);

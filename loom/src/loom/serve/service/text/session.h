@@ -110,6 +110,9 @@ typedef struct loom_serve_text_session_t {
     loom_serve_text_prefix_request_t prefix;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;
+    // KS prefill progress: prompt tokens processed at the last staged progress
+    // note, or IREE_HOST_SIZE_MAX before the first one.
+    iree_host_size_t progress_reported;
     // Selected output tokens, including EOS.
     iree_host_size_t output_count;
     // Terminal reason: stop, length, tool_calls, or error. NULL until
