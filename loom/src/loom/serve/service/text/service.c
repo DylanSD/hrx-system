@@ -36,6 +36,7 @@
 #include "loom/serve/service/text/pending_queue.h"
 #include "loom/serve/service/text/pending_request.h"
 #include "loom/serve/service/text/prefix_cache.h"
+#include "loom/serve/service/text/prefix_disk.h"
 #include "loom/serve/service/text/reconfiguration.h"
 #include "loom/serve/service/text/request_admission.h"
 #include "loom/serve/service/text/reservation.h"
@@ -776,6 +777,82 @@ static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
 
 // Capture at most one new frontier per retired epoch. Decode rows perform no
 // token lookup; capture adds no model traversal, prefill split or cohort hold.
+// batching/: sets the endpoint byte model from the model's storage geometry
+// once (captures and KS prefix_disk adoption both need it).
+void loom_serve_text_prefix_set_geometry(loom_serve_text_service_t* service) {
+  if (service->prefixes.memory.slot_bytes) return;
+  const loom_serve_text_storage_t* storage = &service->model->state.storage;
+  loom_serve_text_prefix_cache_set_geometry(
+      &service->prefixes, storage->recurrent.stride, storage->page_bytes,
+      storage->block_size);
+}
+
+// KS prefix_disk: queues the host copy of a just-captured text endpoint unless
+// the disk tier already holds that frontier. Updates |frontier| to cover it.
+static iree_status_t loom_serve_text_prefix_export_submit(
+    loom_serve_text_service_t* service, loom_serve_text_prefix_entry_t* entry,
+    loom_runtime_execution_frontier_t* frontier) {
+  if (!service->prefix_disk || !entry->state || entry->media.count ||
+      service->prefix_export.snapshot ||
+      loom_serve_text_prefix_disk_contains(service->prefix_disk,
+                                           entry->adapter, entry->count,
+                                           entry->tokens)) {
+    return iree_ok_status();
+  }
+  loom_runtime_snapshot_t* snapshot = NULL;
+  loom_runtime_execution_frontier_t export_frontier;
+  IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_submit_export(
+      entry->state, &snapshot, &export_frontier));
+  service->prefix_export.snapshot = snapshot;
+  service->prefix_export.entry = entry;
+  service->prefix_export.incarnation = entry->incarnation;
+  service->prefix_export.facts = loom_serve_text_checkpoint_facts(entry->state);
+  if (export_frontier.semaphores[0]) *frontier = export_frontier;
+  return iree_ok_status();
+}
+
+// KS prefix_disk: after the capture frontier succeeded, hands the image to the
+// disk writer (or drops it when stopping or when the entry changed).
+static void loom_serve_text_prefix_export_complete(
+    loom_serve_text_service_t* service, bool store) {
+  loom_runtime_snapshot_t* snapshot = service->prefix_export.snapshot;
+  if (!snapshot) return;
+  const loom_serve_text_prefix_entry_t* entry = service->prefix_export.entry;
+  service->prefix_export.snapshot = NULL;
+  service->prefix_export.entry = NULL;
+  if (store && entry->state &&
+      entry->incarnation == service->prefix_export.incarnation) {
+    loom_serve_text_prefix_disk_store(service->prefix_disk, entry->adapter,
+                                      entry->count, entry->tokens,
+                                      &service->prefix_export.facts, snapshot);
+  } else {
+    loom_runtime_snapshot_release(snapshot);
+  }
+}
+
+// KS prefix_disk: identity of everything the endpoint image layout depends on.
+static uint64_t loom_serve_text_prefix_layout_fingerprint(
+    loom_serve_text_service_t* service) {
+  const loom_serve_text_storage_t* storage = &service->model->state.storage;
+  const uint64_t facts[] = {
+      storage->block_size,      storage->page_bytes,
+      storage->carry_stride,    storage->recurrent.length,
+      storage->region_count,    storage->blocks_per_row,
+  };
+  uint64_t hash = loom_serve_text_prefix_disk_hash(
+      LOOM_SERVE_TEXT_PREFIX_DISK_HASH_SEED, facts, sizeof(facts));
+  // The exact image length at a few depths pins the plan's byte layout.
+  for (uint32_t blocks = 1; blocks <= 4; blocks *= 2) {
+    iree_host_size_t bytes = 0;
+    iree_status_t status = loom_serve_text_model_checkpoint_image_bytes(
+        service->model, (uint32_t)(blocks * storage->block_size), &bytes);
+    iree_status_ignore(status);
+    const uint64_t value = bytes;
+    hash = loom_serve_text_prefix_disk_hash(hash, &value, sizeof(value));
+  }
+  return hash;
+}
+
 static iree_status_t loom_serve_text_capture_prefix(
     loom_serve_text_service_t* service) {
   if (!service->prefixes.capacity ||
@@ -815,19 +892,28 @@ static iree_status_t loom_serve_text_capture_prefix(
          ++c) {
       force |= session->request.input.captures[c] == count;
     }
-    if (!service->prefixes.memory.slot_bytes) {
-      const loom_serve_text_storage_t* storage =
-          &service->model->state.storage;
-      loom_serve_text_prefix_cache_set_geometry(
-          &service->prefixes, storage->recurrent.stride, storage->page_bytes,
-          storage->block_size);
-    }
+    loom_serve_text_prefix_set_geometry(service);
+    const loom_serve_text_prefix_reference_t created_before =
+        session->request.prefix.created;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
         capture_start, extension_start, &session->request.prefix,
         service->pending.prepared.prefix, force, &evicted, &frontier);
     service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && frontier.semaphores[0]) {
+      // KS prefix_disk: write the new endpoint through, ordered after its pin
+      // on the same timeline so one frontier readies both.
+      const loom_serve_text_prefix_reference_t* created =
+          &session->request.prefix.created;
+      if (created->entry &&
+          (created->entry != created_before.entry ||
+           created->incarnation != created_before.incarnation)) {
+        status = loom_serve_text_prefix_export_submit(
+            service, (loom_serve_text_prefix_entry_t*)created->entry,
+            &frontier);
+      }
+    }
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
       loom_serve_text_observe(service, "prefix_capture");
@@ -903,6 +989,12 @@ static iree_status_t loom_serve_text_service_initialize(
       service->cache.capacity, service->host_allocator, &service->cache));
   IREE_RETURN_IF_ERROR(loom_serve_text_prefix_cache_initialize(
       service->prefixes.capacity, service->host_allocator, &service->prefixes));
+  if (service->prefixes.capacity &&
+      service->scheduling.model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_prefix_disk_create(
+        service->name, loom_serve_text_prefix_layout_fingerprint(service),
+        service->host_allocator, &service->prefix_disk));
+  }
   IREE_RETURN_IF_ERROR(loom_serve_text_pending_queue_initialize(
       service->model, &service->telemetry, service->pending.capacity,
       service->pending.admission.budget, service->host_allocator,
@@ -958,6 +1050,8 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
                                             terminal_code);
   loom_serve_text_session_cache_reset(&service->cache, &service->telemetry,
                                       terminal_code);
+  // Drops only this host reference; accepted queue copies hold their own.
+  loom_serve_text_prefix_export_complete(service, /*store=*/false);
   loom_serve_text_prefix_cache_reset(&service->prefixes, terminal_code);
   service->pool.trim.pending = false;
   loom_serve_text_observe(
@@ -1006,6 +1100,9 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
   loom_serve_text_checkpoint_registry_deinitialize(&service->checkpoints);
   loom_serve_text_session_cache_deinitialize(&service->cache);
   loom_serve_text_prefix_cache_deinitialize(&service->prefixes);
+  // Drains queued disk writes; their images are host copies.
+  loom_serve_text_prefix_disk_free(service->prefix_disk);
+  service->prefix_disk = NULL;
   loom_serve_text_epoch_deinitialize(&service->epoch);
   loom_serve_text_heartbeat_deinitialize(&service->heartbeat);
   loom_serve_text_telemetry_deinitialize(&service->telemetry);
@@ -1346,6 +1443,9 @@ static iree_status_t loom_serve_text_advance_work(
         loom_service_text_record(service->telemetry.stream,
                                  &LOOM_SERVICE_TEXT_PREFIX_CAPTURE, 0, &record,
                                  sizeof(record));
+        loom_serve_text_prefix_export_complete(
+            service,
+            !iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING));
         if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
           service->epoch.count = 0;
         } else {

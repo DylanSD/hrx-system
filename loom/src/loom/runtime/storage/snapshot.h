@@ -58,6 +58,22 @@ iree_status_t loom_runtime_snapshot_restore(
 iree_host_size_t loom_runtime_snapshot_size(
     const loom_runtime_snapshot_t* snapshot);
 
+// KS prefix_disk: packed payload bytes of a completed snapshot, for writing it
+// to a file. Valid only after the capture's execution frontier succeeded and
+// while the caller holds a reference. Null reports NULL.
+const uint8_t* loom_runtime_snapshot_data(
+    const loom_runtime_snapshot_t* snapshot);
+
+// KS prefix_disk: adds one caller reference. Null is accepted.
+void loom_runtime_snapshot_retain(loom_runtime_snapshot_t* snapshot);
+
+// KS prefix_disk: allocates a completed snapshot of |length| bytes for the
+// caller to fill through |out_data| (e.g. from a file) before any restore. The
+// caller owns one reference.
+iree_status_t loom_runtime_snapshot_allocate(
+    iree_host_size_t length, iree_allocator_t host_allocator,
+    loom_runtime_snapshot_t** out_snapshot, uint8_t** out_data);
+
 // Releases caller ownership without waiting for queued captures or restores.
 // The host payload is freed after its final queue/caller reference. Accepts
 // NULL.

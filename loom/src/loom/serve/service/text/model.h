@@ -16,6 +16,7 @@
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/program/variant_pool.h"
 #include "loom/runtime/storage/memory.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/service/text/adapter_pool.h"
 #include "loom/serve/service/text/cache_policy.h"
 #include "loom/serve/service/text/capture.h"
@@ -814,6 +815,38 @@ void loom_serve_text_checkpoint_retain(
 // Null is accepted. The last release invalidates the reusable handle.
 void loom_serve_text_checkpoint_release(
     loom_serve_text_checkpoint_t* checkpoint);
+
+// KS prefix_disk: an endpoint's frontier facts, for persisting its image.
+typedef struct loom_serve_text_checkpoint_facts_t {
+  uint32_t position;
+  uint32_t source_position;
+  bool has_prediction;
+  int32_t token;
+} loom_serve_text_checkpoint_facts_t;
+loom_serve_text_checkpoint_facts_t loom_serve_text_checkpoint_facts(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
+// KS prefix_disk: queues a host copy of a ready (or pending, ordered after its
+// pin) endpoint's image without changing it. The snapshot payload is usable
+// once the returned frontier succeeds. A cold endpoint returns its image.
+iree_status_t loom_serve_text_checkpoint_submit_export(
+    loom_serve_text_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+// KS prefix_disk: image byte length an endpoint at |position| must have.
+iree_status_t loom_serve_text_model_checkpoint_image_bytes(
+    loom_serve_text_model_t* model, uint32_t position,
+    iree_host_size_t* out_bytes);
+
+// KS prefix_disk: wraps a validated host image as a cold, ready endpoint (one
+// handle reference). The snapshot reference moves on success. Returns NULL
+// without error when no endpoint record is free; the caller keeps |snapshot|.
+iree_status_t loom_serve_text_model_import_checkpoint(
+    loom_serve_text_model_t* model,
+    const loom_serve_text_checkpoint_facts_t* facts,
+    loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_checkpoint_t** out_checkpoint);
 
 // Queues capture of immutable recurrence, target/draft KV and source-sized
 // carry into DRAM at a successfully completed model boundary. Source IDs stay

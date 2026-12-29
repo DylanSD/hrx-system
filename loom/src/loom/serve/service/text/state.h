@@ -446,6 +446,30 @@ void loom_serve_text_state_checkpoint_complete_suspend(
     loom_serve_text_state_checkpoint_t* checkpoint);
 void loom_serve_text_state_checkpoint_release(
     loom_serve_text_state_checkpoint_t* checkpoint);
+
+// KS prefix_disk: queues a copy of a resident endpoint's image (the same bytes
+// suspension would capture) into a new host snapshot, without releasing any
+// IDs or changing the endpoint. A cold endpoint returns its existing image
+// retained. The payload is usable after the execution frontier that follows
+// this call succeeds; the owner excludes mutation of the endpoint until then.
+iree_status_t loom_serve_text_state_checkpoint_submit_export(
+    loom_serve_text_state_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot);
+
+// KS prefix_disk: exact image byte length of an endpoint at |position|, from
+// the storage geometry alone. An imported payload must match it.
+iree_status_t loom_serve_text_state_checkpoint_image_bytes(
+    loom_serve_text_state_t* state, uint32_t position,
+    iree_host_size_t* out_bytes);
+
+// KS prefix_disk: adopts |snapshot| (one reference moved on success) as a cold
+// endpoint at the given frontier, holding no pool IDs until a reservation
+// restores it. Returns NULL without error when no endpoint record is free.
+// The caller validated the image length with checkpoint_image_bytes.
+iree_status_t loom_serve_text_state_checkpoint_import(
+    loom_serve_text_state_t* state, uint32_t position, uint32_t source_position,
+    loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_state_checkpoint_t** out_checkpoint);
 // Starts at a successfully completed model frontier and submits dead-backing
 // release. The owner excludes mutation until complete_trim finishes all phases;
 // old block ownership and backing remain live if accepted work fails.

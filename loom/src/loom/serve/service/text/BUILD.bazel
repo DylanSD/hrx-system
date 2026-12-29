@@ -1384,6 +1384,8 @@ loom_cc_library(
     srcs = [
         "adapter_http.c",
         "adapter_http.h",
+        "prefix_disk.c",
+        "prefix_disk.h",
         "request_admission.c",
         "request_admission.h",
         "service.c",

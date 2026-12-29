@@ -197,6 +197,60 @@ void loom_serve_text_checkpoint_release(
   checkpoint->state = NULL;
 }
 
+loom_serve_text_checkpoint_facts_t loom_serve_text_checkpoint_facts(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  return (loom_serve_text_checkpoint_facts_t){
+      .position = checkpoint->state->position,
+      .source_position = checkpoint->state->source_position,
+      .has_prediction = checkpoint->has_prediction,
+      .token = checkpoint->token};
+}
+
+iree_status_t loom_serve_text_checkpoint_submit_export(
+    loom_serve_text_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  *out_snapshot = NULL;
+  *out_frontier = (loom_runtime_execution_frontier_t){0};
+  IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_submit_export(
+      checkpoint->state, out_snapshot));
+  *out_frontier = loom_runtime_execution_frontier(checkpoint->model->execution);
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_model_checkpoint_image_bytes(
+    loom_serve_text_model_t* model, uint32_t position,
+    iree_host_size_t* out_bytes) {
+  return loom_serve_text_state_checkpoint_image_bytes(&model->state, position,
+                                                      out_bytes);
+}
+
+iree_status_t loom_serve_text_model_import_checkpoint(
+    loom_serve_text_model_t* model,
+    const loom_serve_text_checkpoint_facts_t* facts,
+    loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_checkpoint_t** out_checkpoint) {
+  *out_checkpoint = NULL;
+  loom_serve_text_state_checkpoint_t* state = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_import(
+      &model->state, facts->position, facts->source_position, snapshot,
+      &state));
+  if (!state) {
+    return iree_ok_status();
+  }
+  const iree_host_size_t index =
+      (iree_host_size_t)(state - model->state.checkpoints.values);
+  loom_serve_text_checkpoint_t* checkpoint = &model->checkpoints[index];
+  *checkpoint = (loom_serve_text_checkpoint_t){
+      .model = model,
+      .references = 1,
+      .state = state,
+      .has_prediction = facts->has_prediction,
+      .token = facts->token};
+  *out_checkpoint = checkpoint;
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_checkpoint_submit_suspend(
     loom_serve_text_checkpoint_t* checkpoint,
     loom_runtime_execution_frontier_t* out_frontier) {

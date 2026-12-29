@@ -10,6 +10,7 @@
 
 #include "iree/base/threading/mutex.h"
 #include "loom/serve/service/text/pending_continuation.h"
+#include "loom/serve/service/text/prefix_disk.h"
 #include "loom/serve/service/text/reservation.h"
 #include "loom/serve/service/text/retention.h"
 
@@ -426,6 +427,56 @@ void loom_serve_text_complete_retention(loom_serve_text_service_t* service) {
   service->pool.trim.pending = true;
 }
 
+// KS prefix_disk: when the disk tier holds a frontier at least min_gain tokens
+// deeper than the in-memory match, loads it as a cold endpoint and selects it.
+// Any refusal (no record, budget, bad file) leaves the in-memory match. A
+// failed load deletes the file, so retries of this request do not repeat it.
+static iree_status_t loom_serve_text_prefix_disk_adopt(
+    loom_serve_text_service_t* service,
+    loom_serve_text_pending_request_t* pending) {
+  loom_serve_text_prefix_disk_t* disk = service->prefix_disk;
+  if (!disk || !service->prefixes.capacity) return iree_ok_status();
+  const loom_serve_text_prefix_entry_t* selected =
+      service->pending.prepared.prefix;
+  const iree_host_size_t matched = selected ? selected->count : 0;
+  const iree_host_size_t gain = loom_serve_text_prefix_disk_min_gain(disk);
+  loom_serve_text_prefix_disk_match_t match;
+  loom_runtime_snapshot_t* snapshot = NULL;
+  // A refused file is deleted by load, so the next find returns the next
+  // shorter stored prefix (e.g. the shared system prompt). Bounded retries.
+  for (int attempt = 0; attempt < 3 && !snapshot; ++attempt) {
+    if (!loom_serve_text_prefix_disk_find(
+            disk, pending->chat.adapter_key, pending->input.count,
+            pending->input.tokens, matched + (gain ? gain - 1 : 0), &match)) {
+      return iree_ok_status();
+    }
+    if (match.facts.position != match.count || match.facts.has_prediction) {
+      return iree_ok_status();  // not a plain prefill frontier
+    }
+    iree_host_size_t expected = 0;
+    IREE_RETURN_IF_ERROR(loom_serve_text_model_checkpoint_image_bytes(
+        service->model, match.facts.position, &expected));
+    IREE_RETURN_IF_ERROR(loom_serve_text_prefix_disk_load(
+        disk, &match, expected, service->host_allocator, &snapshot));
+  }
+  if (!snapshot) return iree_ok_status();
+  loom_serve_text_checkpoint_t* checkpoint = NULL;
+  iree_status_t status = loom_serve_text_model_import_checkpoint(
+      service->model, &match.facts, snapshot, &checkpoint);
+  if (!iree_status_is_ok(status) || !checkpoint) {
+    loom_runtime_snapshot_release(snapshot);
+    return status;
+  }
+  loom_serve_text_prefix_set_geometry(service);
+  loom_serve_text_prefix_entry_t* entry = loom_serve_text_prefix_cache_adopt(
+      &service->prefixes, &pending->chat, match.count, pending->input.tokens,
+      checkpoint);
+  if (entry) {
+    service->pending.prepared.prefix = entry;
+  }
+  return iree_ok_status();
+}
+
 // Resolves prefix elision before starting the independent image component.
 // Image preparation holds logical consumer capacity, not language parameters.
 static iree_status_t loom_serve_text_prepare_media(
@@ -443,6 +494,9 @@ static iree_status_t loom_serve_text_prepare_media(
     service->pending.prepared.prefix = loom_serve_text_prefix_cache_find(
         &service->prefixes, &pending->chat, pending->input.count,
         pending->input.tokens);
+    if (!pending->input.media_span_count) {
+      IREE_RETURN_IF_ERROR(loom_serve_text_prefix_disk_adopt(service, pending));
+    }
   }
   const iree_host_size_t consumed =
       service->pending.prepared.prefix ? service->pending.prepared.prefix->count
