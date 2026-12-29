@@ -204,6 +204,16 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     const loom_serve_text_prefix_entry_t* protected_entry, bool force,
     bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier);
 
+// KS prefix_disk: inserts a ready endpoint loaded from the disk tier for an
+// exact text frontier of |count| tokens (no media) and returns its record, or
+// NULL when no record can be freed or the byte budget refuses it. Ownership of
+// |state| moves to the cache in both cases (it is released on refusal). The
+// new record is the most recently used and is eligible for normal eviction.
+loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_adopt(
+    loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
+    iree_host_size_t count, const int32_t* tokens,
+    loom_serve_text_checkpoint_t* state);
+
 // batching/: inserts a fresh text prompt into the adapter's radix tree and
 // writes up to LOOM_SERVE_TEXT_PREFIX_CAPTURES ascending capture boundaries:
 // the branch nodes on its path (where other prompts diverge) rounded down to

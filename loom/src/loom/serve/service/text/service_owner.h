@@ -16,6 +16,7 @@
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/input_count.h"
 #include "loom/serve/service/text/pending_queue.h"
+#include "loom/serve/service/text/prefix_disk.h"
 #include "loom/serve/service/text/scheduling_quantum.h"
 #include "loom/serve/service/text/service.h"
 #include "loom/serve/service/text/service_capacity.h"
@@ -144,6 +145,16 @@ struct loom_serve_text_service_t {
   loom_serve_text_session_cache_t cache;
   // Shared consumed-token frontiers, independent of completed chat histories.
   loom_serve_text_prefix_cache_t prefixes;
+  // KS prefix_disk: persistent tier under |prefixes|, or NULL when disabled.
+  loom_serve_text_prefix_disk_t* prefix_disk;
+  // KS prefix_disk: an endpoint image being copied to host for the disk tier,
+  // completed with the TEXT_WORK_PREFIX frontier that also readies the pin.
+  struct {
+    loom_runtime_snapshot_t* snapshot;
+    const loom_serve_text_prefix_entry_t* entry;
+    uint64_t incarnation;
+    loom_serve_text_checkpoint_facts_t facts;
+  } prefix_export;
   // Shared CPU encoding scratch, copied into consumer-owned staged output.
   iree_string_builder_t scratch;
   // Shared validated tool records used after complete source parsing.
@@ -177,5 +188,9 @@ iree_status_t loom_serve_text_sample(void* self,
 // Publishes owner-only model/session facts to the heartbeat snapshot.
 void loom_serve_text_observe(loom_serve_text_service_t* service,
                              const char* phase);
+
+// KS prefix_disk / batching/: sets the prefix cache's endpoint byte model
+// from the model's storage geometry once.
+void loom_serve_text_prefix_set_geometry(loom_serve_text_service_t* service);
 
 #endif  // LOOM_SERVE_SERVICE_TEXT_SERVICE_OWNER_H_

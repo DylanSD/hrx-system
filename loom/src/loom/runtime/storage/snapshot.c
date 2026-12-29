@@ -140,6 +140,35 @@ iree_host_size_t loom_runtime_snapshot_size(
   return snapshot ? snapshot->length : 0;
 }
 
+const uint8_t* loom_runtime_snapshot_data(
+    const loom_runtime_snapshot_t* snapshot) {
+  return snapshot ? snapshot->data : NULL;
+}
+
+void loom_runtime_snapshot_retain(loom_runtime_snapshot_t* snapshot) {
+  if (snapshot) iree_atomic_ref_count_inc(&snapshot->ref_count);
+}
+
+iree_status_t loom_runtime_snapshot_allocate(
+    iree_host_size_t length, iree_allocator_t host_allocator,
+    loom_runtime_snapshot_t** out_snapshot, uint8_t** out_data) {
+  *out_snapshot = NULL;
+  *out_data = NULL;
+  if (length > IREE_HOST_SIZE_MAX - sizeof(loom_runtime_snapshot_t)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "snapshot exceeds host address space");
+  }
+  loom_runtime_snapshot_t* snapshot = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_uninitialized(
+      host_allocator, sizeof(*snapshot) + length, (void**)&snapshot));
+  iree_atomic_ref_count_init(&snapshot->ref_count);
+  snapshot->host_allocator = host_allocator;
+  snapshot->length = length;
+  *out_snapshot = snapshot;
+  *out_data = snapshot->data;
+  return iree_ok_status();
+}
+
 void loom_runtime_snapshot_release(loom_runtime_snapshot_t* snapshot) {
   if (snapshot && iree_atomic_ref_count_dec(&snapshot->ref_count) == 1) {
     iree_allocator_free(snapshot->host_allocator, snapshot);

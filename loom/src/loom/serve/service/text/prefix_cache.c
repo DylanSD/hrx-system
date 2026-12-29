@@ -747,6 +747,93 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   return status;
 }
 
+loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_adopt(
+    loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
+    iree_host_size_t count, const int32_t* tokens,
+    loom_serve_text_checkpoint_t* state) {
+  if (!cache->capacity || !count) {
+    loom_serve_text_checkpoint_release(state);
+    return NULL;
+  }
+  // Byte budget, as for a capture: one slot plus the pages not shared with the
+  // deepest in-memory ancestor.
+  if (cache->memory.budget && cache->memory.slot_bytes) {
+    loom_serve_text_prefix_entry_t* ancestor =
+        loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
+    const iree_host_size_t shared = ancestor ? ancestor->count : 0;
+    const uint64_t added =
+        cache->memory.slot_bytes +
+        (uint64_t)iree_host_size_ceil_div(count - shared,
+                                          cache->memory.block_size) *
+            cache->memory.page_bytes;
+    loom_serve_text_prefix_measure(cache);
+    while (cache->memory.used + added > cache->memory.budget) {
+      loom_serve_text_prefix_entry_t* victim =
+          loom_serve_text_prefix_cache_oldest(cache, NULL, NULL);
+      if (!victim) break;
+      if (loom_serve_text_prefix_trace()) {
+        fprintf(stderr, "PTRACE evict budget count=%zu (disk adopt)\n",
+                (size_t)victim->count);
+      }
+      loom_serve_text_prefix_cache_release(cache, victim);
+      ++cache->stats.evict_budget;
+      loom_serve_text_prefix_measure(cache);
+    }
+    if (cache->memory.used + added > cache->memory.budget) {
+      loom_serve_text_checkpoint_release(state);
+      return NULL;
+    }
+  }
+  loom_serve_text_prefix_entry_t* entry = NULL;
+  for (iree_host_size_t i = 0; i < cache->capacity && !entry; ++i) {
+    if (!cache->entries[i].state) entry = &cache->entries[i];
+  }
+  if (!entry) {
+    entry = loom_serve_text_prefix_cache_oldest(cache, NULL, NULL);
+    if (!entry) {
+      loom_serve_text_checkpoint_release(state);
+      return NULL;
+    }
+    if (loom_serve_text_prefix_trace()) {
+      fprintf(stderr, "PTRACE evict capacity count=%zu (disk adopt)\n",
+              (size_t)entry->count);
+    }
+    loom_serve_text_prefix_cache_release(cache, entry);
+    ++cache->stats.evict_capacity;
+  }
+  int32_t* copy = NULL;
+  loom_serve_text_chat_media_identity_t media = {0};
+  iree_status_t status = iree_allocator_clone(
+      cache->host_allocator,
+      iree_make_const_byte_span(tokens, count * sizeof(*tokens)),
+      (void**)&copy);
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_text_chat_media_identity_initialize(
+        chat, cache->host_allocator, &media);
+  }
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    iree_allocator_free(cache->host_allocator, copy);
+    loom_serve_text_checkpoint_release(state);
+    return NULL;
+  }
+  entry->state = state;
+  entry->incarnation = loom_serve_text_prefix_cache_next_serial(cache);
+  entry->tokens = copy;
+  entry->count = count;
+  entry->media = media;
+  entry->adapter = chat->adapter_key;
+  entry->serial = entry->incarnation;
+  ++cache->count;
+  loom_serve_text_prefix_attach(cache, entry);
+  if (loom_serve_text_prefix_trace()) {
+    fprintf(stderr, "PTRACE adopt count=%zu entries=%zu node=%d\n",
+            (size_t)count, (size_t)cache->count, entry->node != NULL);
+  }
+  loom_serve_text_prefix_print_stats(cache, "adopt");
+  return entry;
+}
+
 iree_host_size_t loom_serve_text_prefix_cache_observe(
     loom_serve_text_prefix_cache_t* cache, uint64_t adapter,
     iree_host_size_t count, const int32_t* tokens, iree_host_size_t matched,

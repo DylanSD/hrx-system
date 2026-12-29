@@ -559,6 +559,99 @@ static iree_status_t loom_serve_text_checkpoint_plan_snapshot(
       state->host_allocator, out_count, out_ranges);
 }
 
+iree_status_t loom_serve_text_state_checkpoint_submit_export(
+    loom_serve_text_state_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot) {
+  *out_snapshot = NULL;
+  loom_serve_text_state_t* state = checkpoint->owner;
+  if (checkpoint->snapshot) {
+    loom_runtime_snapshot_retain(checkpoint->snapshot);
+    *out_snapshot = checkpoint->snapshot;
+    return iree_ok_status();
+  }
+  iree_host_size_t range_count = 0;
+  loom_runtime_snapshot_range_t* ranges = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_plan_snapshot(
+      checkpoint, &range_count, &ranges));
+  iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
+    buffers[i] = *loom_serve_text_state_allocation(state, i);
+  }
+  iree_status_t status = loom_runtime_snapshot_capture(
+      state->execution, IREE_ARRAYSIZE(buffers), buffers, range_count, ranges,
+      state->host_allocator, out_snapshot);
+  iree_allocator_free(state->host_allocator, ranges);
+  return status;
+}
+
+iree_status_t loom_serve_text_state_checkpoint_image_bytes(
+    loom_serve_text_state_t* state, uint32_t position,
+    iree_host_size_t* out_bytes) {
+  *out_bytes = 0;
+  if (!position || !state->checkpoints.values) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "no endpoint storage");
+  }
+  const uint32_t block_count =
+      (uint32_t)iree_host_size_ceil_div(position, state->storage.block_size);
+  if (block_count > state->storage.blocks_per_row) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "endpoint exceeds the row context");
+  }
+  // Lengths depend only on geometry: plan pages and carry over IDs 0..n-1 and
+  // record 0, then add one recurrent slot. Slot views are created lazily, so
+  // the slot length comes from the geometry, which is what a view spans.
+  uint32_t* blocks = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array_uninitialized(
+      state->host_allocator, block_count, sizeof(*blocks), (void**)&blocks));
+  for (uint32_t i = 0; i < block_count; ++i) blocks[i] = i;
+  iree_hal_buffer_t* views[5] = {0};
+  iree_host_size_t range_count = 0;
+  loom_runtime_snapshot_range_t* ranges = NULL;
+  iree_status_t status = loom_serve_text_storage_plan_snapshot(
+      &state->storage, state->row_count, views, true, 1,
+      &(loom_serve_text_storage_blocks_t){block_count, blocks},
+      state->host_allocator, &range_count, &ranges);
+  iree_host_size_t bytes = (iree_host_size_t)state->storage.recurrent.length;
+  for (iree_host_size_t i = 0; iree_status_is_ok(status) && i < range_count;
+       ++i) {
+    bytes += ranges[i].length;
+  }
+  iree_allocator_free(state->host_allocator, ranges);
+  iree_allocator_free(state->host_allocator, blocks);
+  if (iree_status_is_ok(status)) *out_bytes = bytes;
+  return status;
+}
+
+iree_status_t loom_serve_text_state_checkpoint_import(
+    loom_serve_text_state_t* state, uint32_t position, uint32_t source_position,
+    loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_state_checkpoint_t** out_checkpoint) {
+  *out_checkpoint = NULL;
+  if (!state->checkpoints.pool.available) {
+    return iree_ok_status();
+  }
+  const uint32_t block_count =
+      (uint32_t)iree_host_size_ceil_div(position, state->storage.block_size);
+  uint32_t* blocks = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array_uninitialized(
+      state->host_allocator, block_count, sizeof(*blocks), (void**)&blocks));
+  uint32_t index = 0;
+  loom_runtime_block_pool_acquire(&state->checkpoints.pool, 1, &index);
+  loom_serve_text_state_checkpoint_t* checkpoint =
+      &state->checkpoints.values[index];
+  // Same shape as a suspended endpoint: an image and no pool IDs.
+  checkpoint->position = position;
+  checkpoint->source_position = source_position;
+  checkpoint->recurrent_slot = UINT32_MAX;
+  checkpoint->block_count = 0;
+  checkpoint->blocks = blocks;
+  checkpoint->snapshot = snapshot;
+  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
+  *out_checkpoint = checkpoint;
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_state_checkpoint_submit_suspend(
     loom_serve_text_state_checkpoint_t* checkpoint) {
   loom_serve_text_state_t* state = checkpoint->owner;
