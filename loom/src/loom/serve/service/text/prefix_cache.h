@@ -44,6 +44,10 @@ typedef struct loom_serve_text_prefix_entry_t {
   loom_serve_text_prefix_node_t* node;
   // batching/: protected from every eviction until reset.
   bool pinned;
+  // KS conv-cache: a conversation-tail endpoint (just before a continued
+  // conversation's prompt end), bounded by the tail byte budget and replaced
+  // by the next step's tail on the same path.
+  bool tail;
 } loom_serve_text_prefix_entry_t;
 
 // batching/: one radix-tree node. The edge holds the tokens from the parent's
@@ -64,6 +68,9 @@ struct loom_serve_text_prefix_node_t {
   // Last insert or hit through this node (tree pruning LRU).
   uint64_t serial;
   uint64_t adapter;
+  // KS conv-cache: an admitted prompt ended exactly here. A later prompt whose
+  // path passes through such a node continues that conversation.
+  bool terminal;
 };
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -111,6 +118,12 @@ typedef struct loom_serve_text_prefix_cache_t {
     uint64_t used;
     iree_host_size_t unique_pages;
   } memory;
+  // KS conv-cache: conversation-tail endpoints. A zero budget disables them.
+  struct {
+    // Byte bound on tail endpoints: their recurrent slots plus the KV pages
+    // no other endpoint holds.
+    uint64_t budget;
+  } tail;
   // batching/: counters for the trace.
   struct {
     uint64_t lookups;
@@ -120,6 +133,8 @@ typedef struct loom_serve_text_prefix_cache_t {
     uint64_t evict_capacity;
     uint64_t evict_budget;
     uint64_t evict_pressure;
+    uint64_t tail_captures;
+    uint64_t evict_tail;
   } stats;
 } loom_serve_text_prefix_cache_t;
 
@@ -196,13 +211,17 @@ void loom_serve_text_prefix_request_initialize(
 // batching/: |force| captures this exact frontier (a requested shared-prefix
 // boundary) unless an entry with the same count and tokens already exists; it
 // may evict the oldest unprotected entry even when an ancestor exists.
+// KS conv-cache: |tail| marks a forced capture as a conversation tail: it
+// replaces the tail endpoint already on its path and stays within the tail
+// byte budget, evicting least recently used tails first.
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t capture_start, iree_host_size_t extension_start,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool force,
-    bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier);
+    bool tail, bool* out_evicted,
+    loom_runtime_execution_frontier_t* out_frontier);
 
 // KS prefix_disk: inserts a ready endpoint loaded from the disk tier for an
 // exact text frontier of |count| tokens (no media) and returns its record, or
@@ -220,10 +239,16 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_adopt(
 // the 16-token page, at least the configured minimum, leaving one input
 // token, and at least LOOM_PREFIX_MIN_GAIN tokens past |matched| (the reused
 // endpoint), any shallower endpoint on the path and the previous boundary. Media prompts are not inserted. Returns the count.
+// KS conv-cache: when the prompt continues an earlier prompt (its path passes
+// through a node where one ended), the last page boundary before its end is
+// added as the final boundary and returned in |out_tail| (else 0), under the
+// same minimum and gain rules. The next step of the conversation starts with
+// this whole prompt, so it restores there instead of replaying the tail.
 iree_host_size_t loom_serve_text_prefix_cache_observe(
     loom_serve_text_prefix_cache_t* cache, uint64_t adapter,
     iree_host_size_t count, const int32_t* tokens, iree_host_size_t matched,
-    bool has_media, iree_host_size_t* out_captures);
+    bool has_media, iree_host_size_t* out_captures,
+    iree_host_size_t* out_tail);
 
 // batching/: sets the endpoint byte model from the model's storage geometry.
 void loom_serve_text_prefix_cache_set_geometry(

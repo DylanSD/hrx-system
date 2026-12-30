@@ -271,6 +271,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
           request.captures[i];
     }
   }
+  session->request.input.tail_capture =
+      request.tail_capture > input_origin ? request.tail_capture : 0;
   loom_serve_text_prefix_request_initialize(prefix, &session->request.prefix);
   session->request.retained_count = retained_count;
   session->request.progress_reported = IREE_HOST_SIZE_MAX;

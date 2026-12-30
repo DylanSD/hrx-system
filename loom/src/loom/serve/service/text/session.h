@@ -105,6 +105,9 @@ typedef struct loom_serve_text_session_t {
       // where a prefill epoch ends so a shared prefix is captured.
       iree_host_size_t capture_count;
       iree_host_size_t captures[4];
+      // KS conv-cache: the boundary among captures that is a conversation
+      // tail, or zero.
+      iree_host_size_t tail_capture;
     } input;
     // Unowned cache provenance used only at serialized capture boundaries.
     loom_serve_text_prefix_request_t prefix;

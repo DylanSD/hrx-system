@@ -55,8 +55,8 @@ class PrefixCacheTest : public SourceTextServiceTest {
     loom_runtime_execution_frontier_t frontier;
     IREE_ASSERT_OK(loom_serve_text_prefix_cache_submit(
         &cache_, &chat_, row, count, tokens.data(), capture_start,
-        extension_start, request, protected_entry, /*force=*/false, out_evicted,
-        &frontier));
+        extension_start, request, protected_entry, /*force=*/false,
+        /*tail=*/false, out_evicted, &frontier));
     *out_submitted = frontier.semaphores[0] != nullptr;
     if (*out_submitted) {
       for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(frontier.semaphores);
