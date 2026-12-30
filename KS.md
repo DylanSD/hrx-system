@@ -20,10 +20,8 @@ Remotes in `ks-loom/hrx`: `origin` = this fork, `upstream` = ROCm/hrx-system.
 
 ## What is live
 
-As of 2026-12-29, live `loom-ks` runs 5fe20fc972 (`ks` through PR #5) plus PR #10. It was built from the
-`ks-prefix-disk` branch, **not from `ks` head**: PRs #6-#9 are merged into `ks` but were never deployed. Before
-deploying `ks` head, run the checks in [Before a deployment](#before-a-deployment). The current state is in
-`ks-loom/STATUS.md`.
+As of 2026-12-30, live `loom-ks` runs `ks` head through PR #11. The current state is in `ks-loom/STATUS.md`.
+Before deploying a later `ks` head, run the checks in [Before a deployment](#before-a-deployment).
 
 ## KS changes
 
@@ -48,6 +46,7 @@ merge each is one commit on `ks`.
 | Vulkan AMD guard | PR #8 | `loom-serve` refuses Vulkan on an AMD GPU (the seat package hangs RADV). |
 | JSON keepalive | PR #9 | Opt-in keepalive whitespace for long non-streamed requests behind idle-timeout proxies. |
 | disk prefix tier | PR #10 | Writes prefix-cache endpoints through to disk and reloads them after restarts or eviction (`LOOM_PREFIX_DISK_DIR`, `LOOM_PREFIX_DISK_TAG`, `LOOM_PREFIX_DISK_MB`). See `ks-loom/prefixdisk/RESULTS.md`. |
+| conversation cache | PR #11 | A conversation reuses its own earlier steps: row reuse keyed by adapter, and one prefix endpoint at the tail of each conversation (`LOOM_PREFIX_TAIL_MB`, default 1024). The ks-chat package marks replies reusable; such a package must not run on a build without this change. See `ks-loom/STATUS.md`. |
 
 KS code is marked in the source with `batching/:`, `KS ...:`, `hotswap:` or `KS prefix_disk:` comments.
 
