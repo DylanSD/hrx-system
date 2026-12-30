@@ -45,6 +45,9 @@ typedef struct loom_serve_text_pending_request_t {
   // end an epoch and capture a shared-prefix endpoint. Set at admission.
   iree_host_size_t capture_count;
   iree_host_size_t captures[4];
+  // KS conv-cache: the boundary among captures that is a conversation tail,
+  // or zero.
+  iree_host_size_t tail_capture;
   // Page-rounded completion requirement for the prepared history.
   iree_host_size_t reservation;
   // Cumulative CPU preparation time, excluding unchanged admission retries.

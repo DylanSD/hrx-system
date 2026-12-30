@@ -914,6 +914,9 @@ static iree_status_t loom_serve_text_capture_prefix(
          ++c) {
       force |= session->request.input.captures[c] == count;
     }
+    // KS conv-cache: this boundary is the request's conversation tail.
+    const bool tail =
+        force && session->request.input.tail_capture == count;
     loom_serve_text_prefix_set_geometry(service);
     const loom_serve_text_prefix_reference_t created_before =
         session->request.prefix.created;
@@ -921,14 +924,16 @@ static iree_status_t loom_serve_text_capture_prefix(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
         capture_start, extension_start, &session->request.prefix,
-        service->pending.prepared.prefix, force, &evicted, &frontier);
+        service->pending.prepared.prefix, force, tail, &evicted, &frontier);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       // KS prefix_disk: write the new endpoint through, ordered after its pin
       // on the same timeline so one frontier readies both.
       const loom_serve_text_prefix_reference_t* created =
           &session->request.prefix.created;
-      if (created->entry &&
+      // KS conv-cache: a tail is replaced on the conversation's next step, so
+      // it is not worth an endpoint-sized file.
+      if (created->entry && !created->entry->tail &&
           (created->entry != created_before.entry ||
            created->incarnation != created_before.incarnation)) {
         status = loom_serve_text_prefix_export_submit(

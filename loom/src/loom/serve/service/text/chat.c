@@ -1809,7 +1809,10 @@ void loom_serve_text_chat_completion_retain(
 bool loom_serve_text_chat_completion_is_prefix(
     const loom_serve_text_chat_completion_t* completion,
     const loom_serve_text_chat_t* chat) {
-  return iree_string_view_starts_with(iree_string_builder_view(&chat->prompt),
+  // KS conv-cache: the transcript alone does not identify device state; the
+  // adapter that produced it must be the adapter continuing it.
+  return completion->adapter_key == chat->adapter_key &&
+         iree_string_view_starts_with(iree_string_builder_view(&chat->prompt),
                                       completion->transcript) &&
          loom_serve_text_chat_media_identity_is_prefix(&completion->media,
                                                        chat);
@@ -1874,6 +1877,7 @@ static iree_status_t loom_serve_text_chat_checkpoint(
     out_completion->transcript =
         iree_make_string_view((const char*)bytes.data, bytes.data_length);
     out_completion->reusable = reusable != 0;
+    out_completion->adapter_key = chat->adapter_key;
   }
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(results));
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));

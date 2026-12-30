@@ -674,6 +674,7 @@ static iree_status_t loom_serve_text_admit_request(
                                        service->pending.prepared.prefix);
   }
   pending->capture_count = 0;
+  pending->tail_capture = 0;
   if (service->scheduling.model_mode != LOOM_SERVE_TEXT_MODE_ENCODE &&
       !pending->continuation.session && !pending->input.retained_count &&
       !pending->checkpoint) {
@@ -683,7 +684,8 @@ static iree_status_t loom_serve_text_admit_request(
         service->pending.prepared.prefix
             ? service->pending.prepared.prefix->count
             : 0,
-        pending->input.media_span_count != 0, pending->captures);
+        pending->input.media_span_count != 0, pending->captures,
+        &pending->tail_capture);
   }
   const iree_status_t status = loom_serve_text_pending_queue_admit(
       &service->pending, &service->cache, service->name);

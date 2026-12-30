@@ -294,7 +294,8 @@ static void loom_serve_text_prefix_print_stats(
           "PTRACE stats why=%s entries=%zu pinned=%zu nodes=%zu "
           "tree_tokens=%zu used_mb=%.1f slots_mb=%.1f kv_pages=%zu "
           "kv_mb=%.1f lookups=%llu hits=%llu hit_tokens=%llu captures=%llu "
-          "evict_capacity=%llu evict_budget=%llu evict_pressure=%llu\n",
+          "evict_capacity=%llu evict_budget=%llu evict_pressure=%llu "
+          "tail_captures=%llu evict_tail=%llu\n",
           why, (size_t)cache->count, (size_t)cache->pins.count,
           (size_t)cache->tree.nodes, (size_t)cache->tree.tokens,
           cache->memory.used / 1048576.0,
@@ -307,7 +308,68 @@ static void loom_serve_text_prefix_print_stats(
           (unsigned long long)cache->stats.captures,
           (unsigned long long)cache->stats.evict_capacity,
           (unsigned long long)cache->stats.evict_budget,
-          (unsigned long long)cache->stats.evict_pressure);
+          (unsigned long long)cache->stats.evict_pressure,
+          (unsigned long long)cache->stats.tail_captures,
+          (unsigned long long)cache->stats.evict_tail);
+}
+
+// KS conv-cache: bytes held by tail endpoints alone: one recurrent slot each
+// plus the KV pages that no non-tail endpoint also holds.
+static uint64_t loom_serve_text_prefix_tail_used(
+    loom_serve_text_prefix_cache_t* cache) {
+  uint32_t maximum = 0;
+  iree_host_size_t tails = 0;
+  for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+    const loom_serve_text_state_checkpoint_t* state =
+        loom_serve_text_prefix_state(&cache->entries[i]);
+    if (!cache->entries[i].state) continue;
+    if (cache->entries[i].tail) ++tails;
+    for (uint32_t j = 0; state && j < state->block_count; ++j) {
+      maximum = iree_max(maximum, state->blocks[j] + 1);
+    }
+  }
+  iree_host_size_t unique = 0;
+  uint8_t* seen = NULL;
+  if (tails && maximum &&
+      iree_status_is_ok(iree_allocator_malloc(
+          cache->host_allocator, (maximum + 7) / 8, (void**)&seen))) {
+    memset(seen, 0, (maximum + 7) / 8);
+    // Pages of non-tail endpoints first, then count what tails add.
+    for (int pass = 0; pass < 2; ++pass) {
+      for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+        const loom_serve_text_state_checkpoint_t* state =
+            loom_serve_text_prefix_state(&cache->entries[i]);
+        if (!cache->entries[i].state || cache->entries[i].tail != (pass == 1)) {
+          continue;
+        }
+        for (uint32_t j = 0; state && j < state->block_count; ++j) {
+          const uint32_t id = state->blocks[j];
+          if (!(seen[id / 8] & (1u << (id % 8)))) {
+            seen[id / 8] |= (uint8_t)(1u << (id % 8));
+            unique += pass;
+          }
+        }
+      }
+    }
+    iree_allocator_free(cache->host_allocator, seen);
+  }
+  return tails * cache->memory.slot_bytes + unique * cache->memory.page_bytes;
+}
+
+// KS conv-cache: least recently used tail endpoint that may be released.
+static loom_serve_text_prefix_entry_t* loom_serve_text_prefix_oldest_tail(
+    loom_serve_text_prefix_cache_t* cache,
+    const loom_serve_text_prefix_entry_t* protected_entry) {
+  loom_serve_text_prefix_entry_t* oldest = NULL;
+  for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+    loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
+    if (!entry->state || !entry->tail || entry->pending || entry->pinned ||
+        entry == protected_entry) {
+      continue;
+    }
+    if (!oldest || entry->serial < oldest->serial) oldest = entry;
+  }
+  return oldest;
 }
 
 //===----------------------------------------------------------------------===//
@@ -329,7 +391,8 @@ iree_status_t loom_serve_text_prefix_cache_initialize(
   // host tree (default 4M tokens). LOOM_PREFIX_PINS (default 1) and
   // LOOM_PREFIX_PIN_FANOUT (default 2) pin the topmost endpoint once that many
   // endpoints sit below it. LOOM_PREFIX_BUDGET_MB (default 0: capacity only)
-  // bounds endpoint bytes.
+  // bounds endpoint bytes. KS conv-cache: LOOM_PREFIX_TAIL_MB (default 1024,
+  // 0 = off) bounds conversation-tail endpoints.
   const char* split = getenv("LOOM_PREFIX_SPLIT");
   out_cache->tree.enabled = !split || split[0] != '0';
   out_cache->tree.minimum =
@@ -348,6 +411,9 @@ iree_status_t loom_serve_text_prefix_cache_initialize(
       (uint64_t)loom_serve_text_prefix_env("LOOM_PREFIX_BUDGET_MB", 0) *
       1048576u;
   out_cache->memory.block_size = 16;
+  out_cache->tail.budget =
+      (uint64_t)loom_serve_text_prefix_env("LOOM_PREFIX_TAIL_MB", 1024) *
+      1048576u;
   return iree_allocator_malloc_array(host_allocator, capacity,
                                      sizeof(*out_cache->entries),
                                      (void**)&out_cache->entries);
@@ -599,7 +665,8 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     iree_host_size_t capture_start, iree_host_size_t extension_start,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool force,
-    bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier) {
+    bool tail, bool* out_evicted,
+    loom_runtime_execution_frontier_t* out_frontier) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   // batching/: a requested shared-prefix boundary (force) is captured at its
@@ -629,6 +696,46 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   } else if (ancestor &&
              (count < extension_start || ancestor->count >= extension_start)) {
     return iree_ok_status();
+  }
+  if (tail && cache->memory.slot_bytes) {
+    // KS conv-cache: one tail per conversation. The tail already on this path
+    // is the previous step's; this frontier supersedes it.
+    if (ancestor && ancestor->tail &&
+        loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
+      if (loom_serve_text_prefix_trace()) {
+        fprintf(stderr, "PTRACE tail advance %zu -> %zu\n",
+                (size_t)ancestor->count, (size_t)count);
+      }
+      loom_serve_text_prefix_cache_release(cache, ancestor);
+      *out_evicted = true;
+      ancestor =
+          loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
+      predecessor = NULL;
+    }
+    // Tail byte budget: least recently used tails go first; a tail that does
+    // not fit on its own is not captured.
+    const iree_host_size_t shared = ancestor ? ancestor->count : 0;
+    const uint64_t added =
+        cache->memory.slot_bytes +
+        (uint64_t)iree_host_size_ceil_div(count - shared,
+                                          cache->memory.block_size) *
+            cache->memory.page_bytes;
+    while (loom_serve_text_prefix_tail_used(cache) + added >
+           cache->tail.budget) {
+      loom_serve_text_prefix_entry_t* victim =
+          loom_serve_text_prefix_oldest_tail(cache, protected_entry);
+      if (!victim) break;
+      if (loom_serve_text_prefix_trace()) {
+        fprintf(stderr, "PTRACE evict tail count=%zu\n",
+                (size_t)victim->count);
+      }
+      loom_serve_text_prefix_cache_release(cache, victim);
+      ++cache->stats.evict_tail;
+      *out_evicted = true;
+    }
+    if (loom_serve_text_prefix_tail_used(cache) + added > cache->tail.budget) {
+      return iree_ok_status();
+    }
   }
   // Byte budget: evict least recently used leaves until the new endpoint (one
   // recurrent slot plus the pages it does not share with its ancestor) fits.
@@ -731,12 +838,15 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->adapter = chat->adapter_key;
     entry->serial = entry->incarnation;
     ++cache->count;
+    entry->tail = tail;
     request->created = loom_serve_text_prefix_reference(entry);
     ++cache->stats.captures;
+    if (tail) ++cache->stats.tail_captures;
     loom_serve_text_prefix_attach(cache, entry);
     if (loom_serve_text_prefix_trace()) {
-      fprintf(stderr, "PTRACE capture count=%zu force=%d entries=%zu node=%d\n",
-              (size_t)count, (int)force, (size_t)cache->count,
+      fprintf(stderr,
+              "PTRACE capture count=%zu force=%d tail=%d entries=%zu node=%d\n",
+              (size_t)count, (int)force, (int)tail, (size_t)cache->count,
               entry->node != NULL);
     }
     loom_serve_text_prefix_print_stats(cache, "capture");
@@ -837,7 +947,9 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_adopt(
 iree_host_size_t loom_serve_text_prefix_cache_observe(
     loom_serve_text_prefix_cache_t* cache, uint64_t adapter,
     iree_host_size_t count, const int32_t* tokens, iree_host_size_t matched,
-    bool has_media, iree_host_size_t* out_captures) {
+    bool has_media, iree_host_size_t* out_captures,
+    iree_host_size_t* out_tail) {
+  *out_tail = 0;
   if (!cache->capacity || has_media || !count) {
     return 0;
   }
@@ -849,6 +961,17 @@ iree_host_size_t loom_serve_text_prefix_cache_observe(
     return 0;
   }
   iree_host_size_t found = 0;
+  // KS conv-cache: deepest endpoint on the path, and whether an earlier
+  // prompt ended on it (this prompt continues that conversation).
+  iree_host_size_t deepest_held = 0;
+  bool continued = false;
+  for (node_t* node = leaf->parent; node && node->parent; node = node->parent) {
+    if (node->entry && node->entry->state) {
+      deepest_held = iree_max(deepest_held, node->depth);
+    }
+    continued |= node->terminal && node->depth >= cache->tree.minimum;
+  }
+  leaf->terminal = true;
   if (cache->tree.enabled) {
     // Walk up from the prompt's end: every branch node on the path is a
     // boundary where other prompts diverge. Existing endpoints on the path
@@ -881,12 +1004,26 @@ iree_host_size_t loom_serve_text_prefix_cache_observe(
       out_captures[found++] = point;
       last = point;
     }
+    if (continued && cache->tail.budget) {
+      // KS conv-cache: the last page boundary that still leaves an input
+      // token, when it adds enough over what the path already holds.
+      const iree_host_size_t point =
+          (count - 1) & ~(iree_host_size_t)(cache->memory.block_size - 1);
+      iree_host_size_t held = iree_max(matched, deepest_held);
+      if (found) held = iree_max(held, out_captures[found - 1]);
+      if (point >= cache->tree.minimum && point >= held + cache->tree.gain) {
+        if (found == LOOM_SERVE_TEXT_PREFIX_CAPTURES) --found;
+        out_captures[found++] = point;
+        *out_tail = point;
+      }
+    }
   }
   if (loom_serve_text_prefix_trace()) {
     fprintf(stderr,
-            "PTRACE admit count=%zu adapter=%llx matched=%zu captures=%zu "
-            "[%zu %zu %zu %zu] nodes=%zu\n",
+            "PTRACE admit count=%zu adapter=%llx matched=%zu continued=%d "
+            "tail=%zu captures=%zu [%zu %zu %zu %zu] nodes=%zu\n",
             (size_t)count, (unsigned long long)adapter, (size_t)matched,
+            (int)continued, (size_t)*out_tail,
             (size_t)found, (size_t)(found > 0 ? out_captures[0] : 0),
             (size_t)(found > 1 ? out_captures[1] : 0),
             (size_t)(found > 2 ? out_captures[2] : 0),

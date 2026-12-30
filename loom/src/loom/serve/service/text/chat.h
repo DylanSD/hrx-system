@@ -294,6 +294,10 @@ typedef struct loom_serve_text_chat_completion_t {
   // Source authorization to reuse device state for this canonical transcript.
   // A truncated source construct can require replay despite valid wire output.
   bool reusable;
+  // KS conv-cache: adapter key (content hash, 0 = base model) of the request
+  // that produced this history. Device state computed under one adapter is
+  // never continued under another, so it is part of the continuation match.
+  uint64_t adapter_key;
   // Exact ordered media identity contributing to this completed history.
   loom_serve_text_chat_media_identity_t media;
 } loom_serve_text_chat_completion_t;
